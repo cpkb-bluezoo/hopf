@@ -13,6 +13,8 @@ use super::rtt::RttEstimator;
 /// [`LossDetector`](super::LossDetector).
 #[derive(Debug)]
 pub struct PathRecovery {
+    /// Distinguishes this path's packets from those of other paths.
+    pub(super) id: u64,
     pub(super) rtt: RttEstimator,
     pub(super) congestion: CongestionController,
     /// When the first RTT sample was taken: persistent congestion is only
@@ -21,13 +23,19 @@ pub struct PathRecovery {
 }
 
 impl PathRecovery {
-    /// Fresh state for a path, running `algorithm`.
-    pub fn new(max_datagram_size: usize, algorithm: CongestionAlgorithm) -> Self {
+    /// Fresh state for path number `id`, running `algorithm`.
+    pub fn new(id: u64, max_datagram_size: usize, algorithm: CongestionAlgorithm) -> Self {
         Self {
+            id,
             rtt: RttEstimator::new(),
             congestion: CongestionController::with_algorithm(max_datagram_size, algorithm),
             first_rtt_sample: None,
         }
+    }
+
+    /// The path's number.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// RTT estimator.

@@ -144,7 +144,7 @@
 </tr>
 <tr>
 <td>RFC 9000 §8-9</td>
-<td>Path validation, server-side migration after validation (NAT rebinding), client move to a server's <code>preferred_address</code>, spare connection IDs (<code>NEW_CONNECTION_ID</code> up to the peer's <code>active_connection_id_limit</code>)</td>
+<td>Path validation, server-side migration (NAT rebinding and client address changes), client move to a server's <code>preferred_address</code>, spare connection IDs (<code>NEW_CONNECTION_ID</code> up to the peer's <code>active_connection_id_limit</code>)</td>
 </tr>
 <tr>
 <td>RFC 9369 / 9368</td>
@@ -480,7 +480,7 @@ listen_h3(addr, server_cfg, factory, limits)?;   // HTTP/3 takes the same Arc&lt
 <li>No HTTP/2-style server push and no WebTransport. CONNECT-UDP and CONNECT-IP are provided by <a href="masque.html"><code>hopf-masque</code></a> on top of the RFC 9297 HTTP Datagram and Capsule plumbing here.</li>
 <li>0-RTT is off by default; enable via <code>QuicTlsOptions::with_early_data</code> (replay risk - see SECURITY.md). Plain <code>connect_quic</code> opens the first stream before <code>Event::Connected</code> when a session ticket makes <code>has_0rtt()</code> true; H3 hooks-mode still starts after the full handshake.</li>
 <li>Locally-initiated connection close (<code>LocallyClosed</code>) still calls <code>ProtocolHandler::disconnected</code> on this endpoint's streams; only the peer sees <code>QuicConnectionCloseError</code> via <code>error</code>. Use the return value of <code>close_connection</code> locally if you need the code you just sent.</li>
-<li>Migration is partial (RFC 9000 §9). A server validates a client's new address with <code>PATH_CHALLENGE</code> and moves to it once answered (NAT rebinding survives), resetting congestion state and switching to a spare connection ID; a client follows a server's <code>preferred_address</code>. A client moving of its own accord to a new local address is not implemented, the server always advertises <code>disable_active_migration</code>, there is no API to offer a <code>preferred_address</code>, and the <code>migration</code> hardening knob is not consulted.</li>
+<li>Migration is partial (RFC 9000 §9). A server follows a client to a new address and a client follows a server's <code>preferred_address</code>, but a client moving of its own accord to a new local address is not implemented, and there is no API for a server to offer a <code>preferred_address</code>. The <code>migration</code> hardening option sets <code>disable_active_migration</code>: off under <code>high_security()</code> (the default), allowed under <code>permissive()</code>.</li>
 <li>No <code>NEW_TOKEN</code> (§8.1.3): address validation is Retry-based only (§8.1.2); a client ignores tokens it receives.</li>
 </ul>
 <h2 id="implementation-status">Implementation status</h2>

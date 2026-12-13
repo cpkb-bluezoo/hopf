@@ -125,7 +125,7 @@ impl LossDetector {
         sent_bytes: usize,
         frames: Vec<RecoverableFrame>,
     ) {
-        let packet = SentPacket::new(
+        let mut packet = SentPacket::new(
             packet_number,
             now,
             ack_eliciting,
@@ -133,6 +133,7 @@ impl LossDetector {
             sent_bytes,
             frames,
         );
+        packet.path_id = path.id;
         let sp = self.space_mut(space);
         if ack_eliciting && in_flight {
             sp.ack_eliciting_in_flight += 1;
@@ -178,6 +179,7 @@ impl LossDetector {
 
         let largest_newly_acked = newly_acked.last().unwrap();
         if largest_newly_acked.packet_number == largest_acked
+            && largest_newly_acked.path_id == path.id
             && newly_acked.iter().any(|p| p.ack_eliciting)
         {
             let sample = now.saturating_duration_since(largest_newly_acked.time_sent);
@@ -193,7 +195,7 @@ impl LossDetector {
         self.on_packets_lost(path, &newly_lost, max_ack_delay, now);
 
         for acked in &newly_acked {
-            if acked.in_flight {
+            if acked.in_flight && acked.path_id == path.id {
                 path.congestion.on_packet_acked(
                     acked.time_sent,
                     acked.sent_bytes,
@@ -294,7 +296,7 @@ impl LossDetector {
         }
         let mut sent_time_of_last_loss: Option<Instant> = None;
         for packet in lost {
-            if packet.in_flight {
+            if packet.in_flight && packet.path_id == path.id {
                 path.congestion
                     .remove_from_bytes_in_flight(packet.sent_bytes);
                 sent_time_of_last_loss = Some(match sent_time_of_last_loss {
@@ -335,7 +337,7 @@ impl LossDetector {
 
         let mut run_first_ack_eliciting: Option<&SentPacket> = None;
         let mut previous: Option<&SentPacket> = None;
-        for packet in lost {
+        for packet in lost.iter().filter(|p| p.path_id == path.id) {
             if packet.time_sent <= first_rtt {
                 run_first_ack_eliciting = None;
                 previous = None;
@@ -546,9 +548,27 @@ impl LossDetector {
                 .map(|p| p.time_sent)
                 .max();
         }
-        if packet.in_flight {
+        if packet.in_flight && packet.path_id == path.id {
             path.congestion.remove_from_bytes_in_flight(packet.sent_bytes);
         }
+    }
+
+    /// Note that a packet went somewhere other than the current path, so
+    /// that no path learns from its fate (RFC 9000 section 9.4).
+    pub fn detach_from_path(&mut self, space: SpaceId, packet_number: u64) {
+        if let Some(packet) = self.space_mut(space).sent.get_mut(&packet_number) {
+            packet.path_id = u64::MAX;
+        }
+    }
+
+    /// Bytes still in flight of the packets sent on path `path_id`.
+    pub fn bytes_in_flight_on(&self, path_id: u64) -> u64 {
+        self.spaces
+            .iter()
+            .flat_map(|s| s.sent.values())
+            .filter(|p| p.in_flight && p.path_id == path_id)
+            .map(|p| p.sent_bytes as u64)
+            .sum()
     }
 
     /// Discard all tracked state for a packet number space (Appendix A.11).
@@ -557,7 +577,7 @@ impl LossDetector {
         let in_flight: Vec<usize> = sp
             .sent
             .values()
-            .filter(|p| p.in_flight)
+            .filter(|p| p.in_flight && p.path_id == path.id)
             .map(|p| p.sent_bytes)
             .collect();
         sp.sent.clear();
@@ -601,7 +621,7 @@ mod tests {
     use crate::transport::recovery::CongestionAlgorithm;
 
     fn detector() -> (LossDetector, PathRecovery) {
-        (LossDetector::new(), PathRecovery::new(1200, CongestionAlgorithm::NewReno))
+        (LossDetector::new(), PathRecovery::new(0, 1200, CongestionAlgorithm::NewReno))
     }
 
     fn base() -> Instant {

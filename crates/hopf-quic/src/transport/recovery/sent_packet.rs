@@ -110,6 +110,9 @@ pub struct SentPacket {
     pub sent_bytes: usize,
     /// Recoverable frames carried for retransmission on loss.
     pub frames: Vec<RecoverableFrame>,
+    /// Which path it was sent on: only that path's RTT and congestion state
+    /// learn anything from its fate (RFC 9000 section 9.4).
+    pub path_id: u64,
 }
 
 impl SentPacket {
@@ -129,6 +132,7 @@ impl SentPacket {
             in_flight,
             sent_bytes,
             frames,
+            path_id: 0,
         }
     }
 }

@@ -261,6 +261,12 @@ impl CongestionController {
         self.bytes_in_flight + bytes as u64 <= self.congestion_window
     }
 
+    /// Set the bytes in flight, for a path returned to after packets sent
+    /// on it were settled while another was in use.
+    pub(crate) fn restore_bytes_in_flight(&mut self, bytes: u64) {
+        self.bytes_in_flight = bytes;
+    }
+
     /// Record that an in-flight packet was sent (Appendix B.4).
     pub fn on_packet_sent(&mut self, sent_bytes: usize) {
         self.bytes_in_flight += sent_bytes as u64;

@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 
 use crate::transport::recovery::{CongestionAlgorithm, CongestionController, Pacer, PathRecovery};
+use crate::transport::types::ConnectionId;
 
 /// The path to the peer.
 #[derive(Debug)]
@@ -24,25 +25,38 @@ pub(crate) struct Path {
     /// validated; sends are capped at three times the receipts.
     unvalidated_bytes_received: u64,
     unvalidated_bytes_sent: u64,
+    /// The connection ID of ours the peer last sent a non-probing packet to
+    /// here: a different one on a new address means it moved on purpose.
+    pub(crate) dcid_received: Option<ConnectionId>,
 }
 
 impl Path {
-    /// A validated path to `remote` with no history.
-    pub(crate) fn new(remote: SocketAddr, max_datagram_size: usize, congestion: CongestionAlgorithm) -> Self {
+    /// A validated path to `remote` with no history, numbered `id`.
+    pub(crate) fn new(id: u64, remote: SocketAddr, max_datagram_size: usize, congestion: CongestionAlgorithm) -> Self {
         Self {
             remote,
-            recovery: PathRecovery::new(max_datagram_size, congestion),
+            recovery: PathRecovery::new(id, max_datagram_size, congestion),
             pacer: Pacer::new(max_datagram_size, CongestionController::initial_window(max_datagram_size)),
             validated: true,
             unvalidated_bytes_received: 0,
             unvalidated_bytes_sent: 0,
+            dcid_received: None,
         }
     }
 
     /// Whether `bytes` more may be sent: always once validated, else within
     /// the anti-amplification limit (RFC 9000 section 8.1).
     pub(crate) fn amplification_allows(&self, bytes: usize) -> bool {
-        self.validated || self.unvalidated_bytes_sent + bytes as u64 <= 3 * self.unvalidated_bytes_received
+        bytes <= self.amplification_budget()
+    }
+
+    /// How many more bytes may be sent under that limit.
+    pub(crate) fn amplification_budget(&self) -> usize {
+        if self.validated {
+            return usize::MAX;
+        }
+        let left = (3 * self.unvalidated_bytes_received).saturating_sub(self.unvalidated_bytes_sent);
+        usize::try_from(left).unwrap_or(usize::MAX)
     }
 
     /// Count a datagram received on this path.
