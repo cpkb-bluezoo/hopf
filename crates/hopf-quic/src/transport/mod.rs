@@ -9,6 +9,7 @@ pub mod connection;
 pub mod endpoint;
 pub mod frame;
 pub mod packet;
+pub(crate) mod path;
 pub mod quic_lb;
 pub mod recovery;
 pub mod stream;

@@ -4,11 +4,13 @@
 
 mod congestion;
 mod loss_detector;
+mod path_recovery;
 mod rtt;
 mod sent_packet;
 
 pub use congestion::{CongestionAlgorithm, CongestionController};
 pub use loss_detector::LossDetector;
+pub use path_recovery::PathRecovery;
 pub use sent_packet::{RecoverableFrame, SentPacket};
 pub mod pacer;
 pub use pacer::Pacer;

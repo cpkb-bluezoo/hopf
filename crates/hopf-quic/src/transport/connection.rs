@@ -32,7 +32,8 @@ use crate::transport::packet::version_negotiation;
 use crate::transport::version::{self, QuicVersion};
 use crate::transport::packet::transport_params::VersionInformation;
 use crate::transport::packet::TransportParameters;
-use crate::transport::recovery::{CongestionAlgorithm, CongestionController, LossDetector, Pacer, RecoverableFrame};
+use crate::transport::path::Path;
+use crate::transport::recovery::{CongestionAlgorithm, LossDetector, RecoverableFrame};
 use crate::transport::stream::{RecvStream, SendStream, StreamReassembler};
 use crate::transport::tls_bridge::{self, OutboundCrypto, TlsBridge, TlsBridgeEvents};
 use crate::transport::types::{
@@ -175,7 +176,8 @@ pub struct Connection {
     /// (RFC 9368 section 4: further ones are ignored, and the server's
     /// `version_information` must then be present and consistent).
     reacted_to_version_negotiation: bool,
-    remote: SocketAddr,
+    /// The path to the peer.
+    path: Path,
     /// Our local CID (SCID we advertise).
     local_cid: ConnectionId,
     /// Peer's CID (DCID we send to).
@@ -254,13 +256,6 @@ pub struct Connection {
     peer_uni_opened: u64,
     /// Streams the driver has retired that the wire is not yet done with.
     retiring: Vec<StreamId>,
-    /// Server: the client's address is validated (RFC 9000 section 8.1),
-    /// by a Retry token or by a packet protected with Handshake keys.
-    client_address_validated: bool,
-    /// Server: bytes received from, and sent to, the client's address while
-    /// it was unvalidated; sends are capped at three times the receipts.
-    unvalidated_bytes_received: u64,
-    unvalidated_bytes_sent: u64,
     /// Our connection IDs, sequence number 0 first.
     local_cids: Vec<LocalCid>,
     /// Sequence number the next issued ID gets.
@@ -274,8 +269,6 @@ pub struct Connection {
     /// Destination ID of the packet being processed, for the rule that a
     /// peer may not retire the ID it is using (RFC 9000 section 19.16).
     rx_dcid: Option<ConnectionId>,
-    /// Spreads stream data over the round trip (RFC 9002 section 7.7).
-    pacer: Pacer,
     /// The packet being built carries paced stream data: charge the pacer.
     pacing_charge: bool,
     /// Token for Initial (usually empty; set after Retry).
@@ -427,7 +420,7 @@ impl Connection {
         sp.pending_ack.clear();
         sp.received.clear();
         self.pto_ping_pending[space_index(space)] = false;
-        self.loss.discard_packet_number_space(space);
+        self.loss.discard_packet_number_space(&mut self.path.recovery, space);
     }
 
     fn space(&self, id: SpaceId) -> &Space {
@@ -508,7 +501,7 @@ impl Connection {
             client_versions: preference.to_vec(),
             client_restart: Some(restart),
             reacted_to_version_negotiation: false,
-            remote,
+            path: Path::new(remote, MAX_DATAGRAM_SIZE, congestion),
             local_cid: local_cid.clone(),
             rem_cid: initial_dcid.clone(),
             initial_dcid: initial_dcid.clone(),
@@ -554,16 +547,12 @@ impl Connection {
             peer_bi_opened: 0,
             peer_uni_opened: 0,
             retiring: Vec::new(),
-            client_address_validated: true,
-            unvalidated_bytes_received: 0,
-            unvalidated_bytes_sent: 0,
             local_cids: vec![LocalCid { seq: 0, cid: local_cid.clone(), reset_token: None, retired: false }],
             next_local_cid_seq: 1,
             local_cids_requested: 0,
             pending_new_cids: Vec::new(),
             endpoint_events: VecDeque::new(),
             rx_dcid: None,
-            pacer: Pacer::new(MAX_DATAGRAM_SIZE, CongestionController::initial_window(MAX_DATAGRAM_SIZE)),
             pacing_charge: false,
             flow,
             token: Vec::new(),
@@ -576,7 +565,7 @@ impl Connection {
             datagram_rx: VecDeque::new(),
             datagram_tx: VecDeque::new(),
             peer_max_datagram: 0,
-            loss: LossDetector::with_algorithm(MAX_DATAGRAM_SIZE, congestion),
+            loss: LossDetector::new(),
             pto_ping_pending: [false; 3],
             probe_bypass: false,
             gso_pad_to: None,
@@ -669,7 +658,7 @@ impl Connection {
             client_versions: Vec::new(),
             client_restart: None,
             reacted_to_version_negotiation: false,
-            remote,
+            path: Path::new(remote, MAX_DATAGRAM_SIZE, congestion),
             local_cid: local_cid.clone(),
             rem_cid: client_src_cid.clone(),
             initial_dcid: initial_dcid.clone(),
@@ -715,16 +704,12 @@ impl Connection {
             peer_bi_opened: 0,
             peer_uni_opened: 0,
             retiring: Vec::new(),
-            client_address_validated: true,
-            unvalidated_bytes_received: 0,
-            unvalidated_bytes_sent: 0,
             local_cids: vec![LocalCid { seq: 0, cid: local_cid.clone(), reset_token: None, retired: false }],
             next_local_cid_seq: 1,
             local_cids_requested: 0,
             pending_new_cids: Vec::new(),
             endpoint_events: VecDeque::new(),
             rx_dcid: None,
-            pacer: Pacer::new(MAX_DATAGRAM_SIZE, CongestionController::initial_window(MAX_DATAGRAM_SIZE)),
             pacing_charge: false,
             flow,
             token: Vec::new(),
@@ -737,7 +722,7 @@ impl Connection {
             datagram_rx: VecDeque::new(),
             datagram_tx: VecDeque::new(),
             peer_max_datagram: 0,
-            loss: LossDetector::with_algorithm(MAX_DATAGRAM_SIZE, congestion),
+            loss: LossDetector::new(),
             pto_ping_pending: [false; 3],
             probe_bypass: false,
             gso_pad_to: None,
@@ -756,7 +741,7 @@ impl Connection {
         conn.short_cid_len = conn.rem_cid.len();
         // RFC 9000 section 8.1: a Retry token validates the address; without
         // one, sends are limited until a Handshake packet arrives.
-        conn.client_address_validated = conn.local_tp.retry_src_cid.is_some();
+        conn.path.validated = conn.local_tp.retry_src_cid.is_some();
         conn.spaces[0].secrets = Some(crate::transport::packet::protection::initial_secrets(
             version,
             initial_dcid.as_slice(),
@@ -802,10 +787,10 @@ impl Connection {
             return;
         }
         self.qlog_started = true;
-        let local_addr = SocketAddr::new(self.remote.ip(), 0);
+        let local_addr = SocketAddr::new(self.path.remote.ip(), 0);
         let data = build_connection_started(
             local_addr,
-            self.remote,
+            self.path.remote,
             self.local_cid.as_slice(),
             self.rem_cid.as_slice(),
         );
@@ -816,8 +801,8 @@ impl Connection {
         if !self.qlog_enabled() {
             return;
         }
-        let rtt = self.loss.rtt();
-        let cc = self.loss.congestion();
+        let rtt = self.path.recovery.rtt();
+        let cc = self.path.recovery.congestion();
         let min = rtt.min_rtt().as_micros() as i64;
         let smoothed = rtt.smoothed_rtt().as_micros() as i64;
         let latest = rtt.latest_rtt().as_micros() as i64;
@@ -863,7 +848,7 @@ impl Connection {
 
     /// Peer address.
     pub fn remote_address(&self) -> SocketAddr {
-        self.remote
+        self.path.remote
     }
 
     /// Local CID.
@@ -908,7 +893,7 @@ impl Connection {
         }
         let idle = self.last_activity + self.idle_timeout;
         let mut next = idle;
-        if let Some(paced) = self.pacer.deadline() {
+        if let Some(paced) = self.path.pacer.deadline() {
             next = next.min(paced);
         }
         if let Some(probe) = self.probe_deadline() {
@@ -920,6 +905,7 @@ impl Connection {
             }
         }
         let loss = self.loss.loss_detection_timeout(
+            &self.path.recovery,
             self.at_amplification_limit(),
             self.peer_address_validated(),
             self.spaces[1].secrets.is_some(),
@@ -953,6 +939,7 @@ impl Connection {
         let loss_due = self
             .loss
             .loss_detection_timeout(
+                &self.path.recovery,
                 self.at_amplification_limit(),
                 self.peer_address_validated(),
                 self.spaces[1].secrets.is_some(),
@@ -963,10 +950,14 @@ impl Connection {
             .unwrap_or(false);
 
         if loss_due {
+            let peer_validated = self.peer_address_validated();
+            let has_handshake_keys = self.spaces[1].secrets.is_some();
+            let max_ack_delay = self.peer_max_ack_delay();
             let result = self.loss.on_loss_detection_timeout(
-                self.peer_address_validated(),
-                self.spaces[1].secrets.is_some(),
-                self.peer_max_ack_delay(),
+                &mut self.path.recovery,
+                peer_validated,
+                has_handshake_keys,
+                max_ack_delay,
                 now,
             );
             if let Some(space) = result.loss_space {
@@ -1060,13 +1051,13 @@ impl Connection {
     /// 1-RTT packets from, and counts its bytes while unvalidated; a client
     /// takes packets only from the server address it uses.
     pub fn handle_datagram_from(&mut self, now: Instant, remote: SocketAddr, data: &[u8]) {
-        if remote != self.remote && self.side == Side::Client {
+        if remote != self.path.remote && self.side == Side::Client {
             return;
         }
         self.rx_remote = Some(remote);
         self.handle_packet(now, data);
         self.rx_remote = None;
-        if remote != self.remote {
+        if remote != self.path.remote {
             if let Some(probe) = self.probe.as_mut().filter(|p| p.remote == remote) {
                 probe.bytes_received += data.len() as u64;
             }
@@ -1088,14 +1079,14 @@ impl Connection {
         // The family of the current path if it is offered, else the other.
         let v4 = pa.v4.map(SocketAddr::V4);
         let v6 = pa.v6.map(SocketAddr::V6);
-        let target = match self.remote {
+        let target = match self.path.remote {
             SocketAddr::V4(_) => v4.or(v6),
             SocketAddr::V6(_) => v6.or(v4),
         };
         let Some(target) = target else {
             return;
         };
-        if target == self.remote {
+        if target == self.path.remote {
             return;
         }
         if self.peer_cids.is_empty() {
@@ -1104,8 +1095,8 @@ impl Connection {
         if !self.peer_cids.iter().any(|c| c.seq == 1) {
             self.peer_cids.push(PeerCid { seq: 1, cid: pa.cid.clone(), reset_token: Some(pa.reset_token) });
         }
-        let fallback = (self.remote, self.rem_cid.clone());
-        self.remote = target;
+        let fallback = (self.path.remote, self.rem_cid.clone());
+        self.path.remote = target;
         self.rem_cid = pa.cid;
         self.short_cid_len = self.rem_cid.len();
         self.probe = Some(PathProbe {
@@ -1124,7 +1115,7 @@ impl Connection {
     /// validating it (RFC 9000 section 9.3); the path is used only once
     /// the PATH_RESPONSE arrives.
     fn note_packet_from_new_address(&mut self, remote: SocketAddr) {
-        if self.side != Side::Server || remote == self.remote {
+        if self.side != Side::Server || remote == self.path.remote {
             return;
         }
         if self.probe.as_ref().is_some_and(|p| p.remote == remote) {
@@ -1150,9 +1141,9 @@ impl Connection {
             return;
         };
         if self.side == Side::Server {
-            self.remote = probe.remote;
+            self.path.remote = probe.remote;
             // Section 9.4: the new path's congestion state is unknown.
-            self.loss.congestion_mut().reset();
+            self.path.recovery.congestion_mut().reset();
             self.switch_to_spare_peer_cid();
         } else if let Some((_, old_cid)) = probe.fallback {
             if let Some(old) = self.peer_cids.iter().find(|c| c.cid == old_cid).map(|c| c.seq) {
@@ -1187,7 +1178,7 @@ impl Connection {
     /// is sent again, and after enough of them the path is given up: a
     /// server forgets the candidate, a client returns to its old path.
     fn probe_timeout(&self) -> Duration {
-        let rtt = self.loss.rtt();
+        let rtt = self.path.recovery.rtt();
         rtt.smoothed_rtt() + (4 * rtt.rtt_var()).max(Duration::from_millis(1)) + self.peer_max_ack_delay()
     }
 
@@ -1213,7 +1204,7 @@ impl Connection {
         }
         let abandoned = self.probe.take().unwrap();
         if let Some((remote, cid)) = abandoned.fallback {
-            self.remote = remote;
+            self.path.remote = remote;
             self.rem_cid = cid;
             self.short_cid_len = self.rem_cid.len();
         }
@@ -1237,9 +1228,7 @@ impl Connection {
             return;
         }
         self.last_activity = now;
-        if self.side == Side::Server && !self.client_address_validated {
-            self.unvalidated_bytes_received += data.len() as u64;
-        }
+        self.path.on_datagram_received(data.len());
         let mut rest = data;
         while !rest.is_empty() {
             let consumed = self.handle_one_packet(rest, now);
@@ -1353,7 +1342,7 @@ impl Connection {
         // validates the client's address (RFC 9000 section 8.1).
         if space == SpaceId::Handshake && self.side == Side::Server {
             self.discard_space(SpaceId::Initial);
-            self.client_address_validated = true;
+            self.path.validated = true;
         }
         packet_len
     }
@@ -1406,7 +1395,7 @@ impl Connection {
         let preference = self.client_versions.clone();
         let mut fresh = Connection::new_client(
             now,
-            self.remote,
+            self.path.remote,
             &ctx.server_name,
             ctx.handshake,
             self.local_cid.clone(),
@@ -1468,7 +1457,7 @@ impl Connection {
         // path, so this is not a congestion event.
         let sent: Vec<Sent0Rtt> = self.pending_0rtt_retransmit.drain(..).collect();
         for sent in sent {
-            self.loss.discard_packet(SpaceId::Data, sent.packet_number);
+            self.loss.discard_packet(&mut self.path.recovery, SpaceId::Data, sent.packet_number);
             if let Some(st) = self.streams.get_mut(&sent.id) {
                 st.send.requeue(sent.offset, sent.data, sent.fin);
             }
@@ -1578,6 +1567,7 @@ impl Connection {
                 let peer_validated = self.peer_address_validated();
                 let max_ack_delay = self.peer_max_ack_delay();
                 let result = self.loss.on_ack_received(
+                    &mut self.path.recovery,
                     space,
                     largest,
                     ack_delay,
@@ -1727,7 +1717,7 @@ impl Connection {
                 self.request_spare_cids();
             }
             Frame::PathChallenge { data } => {
-                let from = self.rx_remote.unwrap_or(self.remote);
+                let from = self.rx_remote.unwrap_or(self.path.remote);
                 self.pending_path_responses.push_back((data, from));
             }
             Frame::PathResponse { data } => {
@@ -2326,16 +2316,16 @@ impl Connection {
     /// window, or as the one packet a Probe Timeout may send beyond it
     /// (RFC 9002 section 7.5).
     fn can_send_data(&self, bytes: usize) -> bool {
-        self.probe_bypass || self.loss.congestion().can_send(bytes)
+        self.probe_bypass || self.path.recovery.congestion().can_send(bytes)
     }
 
     /// Whether the pacer lets one more datagram of stream data leave now.
     fn pacer_allows(&mut self, now: Instant) -> bool {
-        let cc = self.loss.congestion();
+        let cc = self.path.recovery.congestion();
         let (cwnd, in_flight, slow_start) = (cc.congestion_window(), cc.bytes_in_flight(), cc.in_slow_start());
-        let rtt = self.loss.rtt();
+        let rtt = self.path.recovery.rtt();
         let (srtt, has_sample) = (rtt.smoothed_rtt(), rtt.has_rtt_sample());
-        self.pacer.allow(now, MAX_DATAGRAM_SIZE, cwnd, srtt, slow_start, in_flight, has_sample)
+        self.path.pacer.allow(now, MAX_DATAGRAM_SIZE, cwnd, srtt, slow_start, in_flight, has_sample)
     }
 
     /// RFC 9000 section 8.1: until the client's address is validated a
@@ -2343,9 +2333,7 @@ impl Connection {
     /// Whether `bytes` more fit under that limit (always, once validated or
     /// as a client).
     fn amplification_allows(&self, bytes: usize) -> bool {
-        self.side == Side::Client
-            || self.client_address_validated
-            || self.unvalidated_bytes_sent + bytes as u64 <= 3 * self.unvalidated_bytes_received
+        self.side == Side::Client || self.path.amplification_allows(bytes)
     }
 
     /// Whether the server is held at the anti-amplification limit: nothing
@@ -2366,7 +2354,7 @@ impl Connection {
         if self.spaces[2].secrets.is_none() {
             return;
         }
-        let two_rtt = self.loss.rtt().smoothed_rtt() * 2;
+        let two_rtt = self.path.recovery.rtt().smoothed_rtt() * 2;
         if self.local_max_data.saturating_sub(self.conn_consumed) < self.conn_recv_window / 2 {
             if now.saturating_duration_since(self.conn_window_opened_at) <= two_rtt {
                 self.conn_recv_window = (self.conn_recv_window * 2)
@@ -2517,13 +2505,13 @@ impl Connection {
             writer::path_response(&mut payload, &data);
             // On the path the challenge came from, expanded to 1200 bytes
             // unless that path's amplification limit allows less.
-            let pad = match self.probe.as_ref().filter(|p| p.remote == to && to != self.remote) {
+            let pad = match self.probe.as_ref().filter(|p| p.remote == to && to != self.path.remote) {
                 Some(p) => self.probe_pad_to(p),
                 None => MIN_INITIAL_DATAGRAM_SIZE,
             };
             let previous = self.gso_pad_to;
             self.gso_pad_to = Some(previous.unwrap_or(0).max(pad));
-            self.tx_destination = (to != self.remote).then_some(to);
+            self.tx_destination = (to != self.path.remote).then_some(to);
             // Not recoverable: the peer sends a new challenge if it needs one.
             let queued = self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now);
             self.tx_destination = None;
@@ -2549,7 +2537,7 @@ impl Connection {
             let pad = self.probe_pad_to(&probe);
             let previous = self.gso_pad_to;
             self.gso_pad_to = Some(previous.unwrap_or(0).max(pad));
-            self.tx_destination = (probe.remote != self.remote).then_some(probe.remote);
+            self.tx_destination = (probe.remote != self.path.remote).then_some(probe.remote);
             let queued = self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now);
             self.tx_destination = None;
             self.gso_pad_to = previous;
@@ -2865,6 +2853,7 @@ self.version,
         local_keys.protect_header(pn_offset, &mut packet, true);
 
         self.loss.on_packet_sent(
+            &mut self.path.recovery,
             space,
             pn,
             now,
@@ -2890,7 +2879,7 @@ self.version,
             self.qlog_emit(PACKET_SENT, data);
         }
 
-        let destination = self.tx_destination.unwrap_or(self.remote);
+        let destination = self.tx_destination.unwrap_or(self.path.remote);
         let tx = Transmit {
             destination,
             ecn: None,
@@ -2898,16 +2887,14 @@ self.version,
             segment_size: None,
             src_ip: None,
         };
-        if self.side == Side::Server && !self.client_address_validated {
-            self.unvalidated_bytes_sent += tx.size as u64;
-        }
-        if destination != self.remote {
+        self.path.on_datagram_sent(tx.size);
+        if destination != self.path.remote {
             if let Some(p) = self.probe.as_mut().filter(|p| p.remote == destination) {
                 p.bytes_sent += tx.size as u64;
             }
         }
         if self.pacing_charge {
-            self.pacer.on_sent(tx.size);
+            self.path.pacer.on_sent(tx.size);
         }
         self.transmits.push_back((tx, packet));
         // RFC 9001 section 4.9.1: a client discards Initial keys when it
@@ -3868,7 +3855,7 @@ mod tests {
     /// tests about other things.
     fn test_server(version: QuicVersion, server_versions: &[QuicVersion]) -> Connection {
         let mut conn = test_server_unvalidated(version, server_versions);
-        conn.client_address_validated = true;
+        conn.path.validated = true;
         conn
     }
 
@@ -4433,7 +4420,7 @@ mod tests {
         };
         let before = drain_frames(&mut conn, now);
         assert!(before.iter().any(|(ty, fr)| *ty == Some(TYPE_0RTT) && fr.iter().any(is_early_payload)));
-        assert!(conn.loss.congestion().bytes_in_flight() > 0);
+        assert!(conn.path.recovery.congestion().bytes_in_flight() > 0);
 
         let retry_scid = ConnectionId::from_slice(&[0x5a; 8]);
         let retry = retry::build_packet(
@@ -4458,7 +4445,7 @@ mod tests {
             "stream data not resent as 0-RTT after the Retry: {after:?}"
         );
         // Only the packets sent after the Retry are still in flight.
-        assert_eq!(conn.loss.congestion().bytes_in_flight(), sent_after as u64);
+        assert_eq!(conn.path.recovery.congestion().bytes_in_flight(), sent_after as u64);
     }
 
     /// RFC 9002 section 7.8: an acknowledgement must not grow the window
@@ -4471,13 +4458,13 @@ mod tests {
         let id = conn.open_bi().expect("stream");
         conn.write_stream(id, b"tiny").unwrap();
         assert_eq!(drain_lens(&mut conn, now).len(), 1);
-        let before = conn.loss.congestion().congestion_window();
+        let before = conn.path.recovery.congestion().congestion_window();
         conn.handle_frame(
             SpaceId::Data,
             Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)] },
             now + Duration::from_millis(20),
         );
-        let after = conn.loss.congestion().congestion_window();
+        let after = conn.path.recovery.congestion().congestion_window();
         assert_eq!(after, before, "window grew from {before} to {after} while app-limited");
     }
 
@@ -4491,13 +4478,13 @@ mod tests {
         conn.streams.get_mut(&id).unwrap().send.max_data = u64::MAX;
         conn.write_stream(id, &vec![0xab; 200_000]).unwrap();
         assert!(drain_lens(&mut conn, now).len() > 4);
-        let before = conn.loss.congestion().congestion_window();
+        let before = conn.path.recovery.congestion().congestion_window();
         conn.handle_frame(
             SpaceId::Data,
             Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)] },
             now + Duration::from_millis(20),
         );
-        assert!(conn.loss.congestion().congestion_window() > before);
+        assert!(conn.path.recovery.congestion().congestion_window() > before);
     }
 
     /// RFC 9002 section 6.2.4: a Probe Timeout probe carries unacknowledged
@@ -4555,7 +4542,7 @@ mod tests {
         conn.streams.get_mut(&id).unwrap().send.max_data = u64::MAX;
         conn.write_stream(id, &vec![0xab; 200_000]).unwrap();
         assert!(drain_lens(&mut conn, now).len() > 4);
-        assert!(!conn.loss.congestion().can_send(MAX_DATAGRAM_SIZE), "window is full");
+        assert!(!conn.path.recovery.congestion().can_send(MAX_DATAGRAM_SIZE), "window is full");
         let later = now + Duration::from_secs(2);
         conn.handle_timeout(later);
         let probe = drain_frames(&mut conn, later);
@@ -4789,7 +4776,7 @@ mod tests {
     fn connection_level_send_limit_caps_stream_data_until_max_data_arrives() {
         let now = Instant::now();
         let mut conn = test_client(now);
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         conn.conn_max_data = 65_536;
         let ids: Vec<StreamId> = (0..8).map(|_| conn.open_bi().expect("stream")).collect();
         for id in &ids {
@@ -4826,7 +4813,7 @@ mod tests {
     fn stream_level_send_limit_is_enforced_on_queued_data() {
         let now = Instant::now();
         let mut conn = test_client(now);
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         let id = conn.open_bi().expect("stream");
         conn.streams.get_mut(&id).unwrap().send.max_data = 4096;
         assert_eq!(conn.write_stream(id, &[0xab; 4000]).unwrap(), 4000);
@@ -4850,7 +4837,7 @@ mod tests {
     fn lost_data_blocked_is_sent_again_only_while_still_blocked() {
         let now = Instant::now();
         let mut conn = test_client(now);
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         conn.conn_max_data = 1024;
         let id = conn.open_bi().expect("stream");
         conn.write_stream(id, &[0xab; 2048]).unwrap();
@@ -5276,7 +5263,7 @@ mod tests {
     fn reset_stream_sends_reset_stream_with_the_real_final_size_and_no_more_data() {
         let now = Instant::now();
         let mut conn = test_client(now);
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         let id = conn.open_bi().expect("stream");
         conn.write_stream(id, &[1; 5000]).unwrap();
         assert_eq!(stream_bytes(&drain_frames(&mut conn, now)), 5000);
@@ -5407,7 +5394,7 @@ mod tests {
     fn finished_streams_are_released_once_acknowledged() {
         let now = Instant::now();
         let mut conn = test_client(now);
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         conn.peer_max_streams_bidi = u64::MAX;
         for _ in 0..1000 {
             exchange_and_retire(&mut conn, now);
@@ -5526,7 +5513,7 @@ mod tests {
         drain_frames(&mut conn, t1);
         // A delay field of 1000: 32 ms at exponent 5, 8 ms at exponent 3.
         conn.handle_frame(SpaceId::Data, Frame::Ack { largest: 1, delay: 1000, ranges: vec![(1, 1)] }, t1 + Duration::from_millis(200));
-        assert_eq!(conn.loss.rtt().smoothed_rtt(), Duration::from_millis(108), "latest 200 ms less a 32 ms ack delay, smoothed from 100 ms");
+        assert_eq!(conn.path.recovery.rtt().smoothed_rtt(), Duration::from_millis(108), "latest 200 ms less a 32 ms ack delay, smoothed from 100 ms");
     }
 
     /// RFC 9000 section 13.2.4: once the peer acknowledges a packet that
@@ -5704,7 +5691,7 @@ mod tests {
             test_server_unvalidated(QuicVersion::V1, &[QuicVersion::V1])
         };
         conn.spaces[2].secrets = Some(test_secrets());
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         conn.loss.set_handshake_confirmed(true);
         conn.handshake_done = true;
         conn.peer_max_datagram = 0;
@@ -5780,7 +5767,7 @@ mod tests {
             true,
         );
         conn.spaces[2].secrets = Some(test_secrets());
-        conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
         let id = conn.open_bi().expect("stream");
         conn.streams.get_mut(&id).unwrap().send.max_data = u64::MAX;
         conn.conn_max_data = u64::MAX;
@@ -5809,8 +5796,8 @@ mod tests {
         drain_frames(&mut conn, now);
         let t0 = now + Duration::from_millis(100);
         ack_everything(&mut conn, t0);
-        assert!(conn.loss.rtt().has_rtt_sample());
-        conn.loss.congestion_mut().set_congestion_window_for_tests(240_000);
+        assert!(conn.path.recovery.rtt().has_rtt_sample());
+        conn.path.recovery.congestion_mut().set_congestion_window_for_tests(240_000);
         conn.write_stream(id, &vec![0xab; 200_000]).unwrap();
         (conn, t0)
     }
@@ -5862,7 +5849,7 @@ mod tests {
     #[test]
     fn connections_run_cubic_by_default() {
         let conn = test_client(Instant::now());
-        assert_eq!(conn.loss.congestion().algorithm(), CongestionAlgorithm::Cubic);
+        assert_eq!(conn.path.recovery.congestion().algorithm(), CongestionAlgorithm::Cubic);
     }
 
     /// An established server whose client allows four active connection

@@ -7,8 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::transport::types::{SpaceId, StreamId};
 
-use super::congestion::{CongestionAlgorithm, CongestionController};
-use super::rtt::RttEstimator;
+use super::path_recovery::PathRecovery;
 use super::sent_packet::{RecoverableFrame, SentPacket};
 
 /// RFC 9002 §6.1.1: reordering tolerance in packets.
@@ -64,36 +63,33 @@ impl SpaceState {
     }
 }
 
-/// Loss detector driving one [`RttEstimator`] and one [`CongestionController`].
+/// Loss detector: the packets in flight, per space. The round-trip and
+/// congestion state they feed belongs to the path, passed in as
+/// [`PathRecovery`].
 #[derive(Debug)]
 pub struct LossDetector {
     spaces: [SpaceState; 3],
-    rtt: RttEstimator,
-    congestion: CongestionController,
     pto_count: u32,
     handshake_confirmed: bool,
-    first_rtt_sample: Option<Instant>,
     /// RFC 9002 section 7.8: the last flush ran out of data (or the peer's
     /// flow control held it back) rather than being limited by the
     /// congestion window, so acknowledgements must not grow the window.
     app_limited: bool,
 }
 
-impl LossDetector {
-    /// Create a loss detector running NewReno.
-    pub fn new(max_datagram_size: usize) -> Self {
-        Self::with_algorithm(max_datagram_size, CongestionAlgorithm::NewReno)
+impl Default for LossDetector {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    /// Create a loss detector running `algorithm`.
-    pub fn with_algorithm(max_datagram_size: usize, algorithm: CongestionAlgorithm) -> Self {
+impl LossDetector {
+    /// Create a loss detector with nothing in flight.
+    pub fn new() -> Self {
         Self {
             spaces: [SpaceState::new(), SpaceState::new(), SpaceState::new()],
-            rtt: RttEstimator::new(),
-            congestion: CongestionController::with_algorithm(max_datagram_size, algorithm),
             pto_count: 0,
             handshake_confirmed: false,
-            first_rtt_sample: None,
             app_limited: false,
         }
     }
@@ -103,21 +99,6 @@ impl LossDetector {
     /// the peer's flow control, false when the congestion window stopped it.
     pub fn set_app_limited(&mut self, app_limited: bool) {
         self.app_limited = app_limited;
-    }
-
-    /// RTT estimator.
-    pub fn rtt(&self) -> &RttEstimator {
-        &self.rtt
-    }
-
-    /// Congestion controller.
-    pub fn congestion(&self) -> &CongestionController {
-        &self.congestion
-    }
-
-    /// Mutable congestion controller (for `can_send` gating).
-    pub fn congestion_mut(&mut self) -> &mut CongestionController {
-        &mut self.congestion
     }
 
     /// Record that the handshake is confirmed (RFC 9001 §4.1.2).
@@ -135,6 +116,7 @@ impl LossDetector {
     #[allow(clippy::too_many_arguments)]
     pub fn on_packet_sent(
         &mut self,
+        path: &mut PathRecovery,
         space: SpaceId,
         packet_number: u64,
         now: Instant,
@@ -160,7 +142,7 @@ impl LossDetector {
         }
         sp.sent.insert(packet_number, packet);
         if in_flight {
-            self.congestion.on_packet_sent(sent_bytes);
+            path.congestion.on_packet_sent(sent_bytes);
         }
     }
 
@@ -169,6 +151,7 @@ impl LossDetector {
     #[allow(clippy::too_many_arguments)]
     pub fn on_ack_received(
         &mut self,
+        path: &mut PathRecovery,
         space: SpaceId,
         largest_acked: u64,
         ack_delay: Duration,
@@ -198,25 +181,25 @@ impl LossDetector {
             && newly_acked.iter().any(|p| p.ack_eliciting)
         {
             let sample = now.saturating_duration_since(largest_newly_acked.time_sent);
-            self.rtt
+            path.rtt
                 .on_rtt_sample(sample, ack_delay, max_ack_delay, self.handshake_confirmed);
-            self.congestion.on_rtt_sample(self.rtt.latest_rtt());
-            if self.first_rtt_sample.is_none() {
-                self.first_rtt_sample = Some(now);
+            path.congestion.on_rtt_sample(path.rtt.latest_rtt());
+            if path.first_rtt_sample.is_none() {
+                path.first_rtt_sample = Some(now);
             }
         }
 
-        let newly_lost = self.detect_and_remove_lost(space, now);
-        self.on_packets_lost(&newly_lost, max_ack_delay, now);
+        let newly_lost = self.detect_and_remove_lost(path, space, now);
+        self.on_packets_lost(path, &newly_lost, max_ack_delay, now);
 
         for acked in &newly_acked {
             if acked.in_flight {
-                self.congestion.on_packet_acked(
+                path.congestion.on_packet_acked(
                     acked.time_sent,
                     acked.sent_bytes,
                     self.app_limited,
                     now,
-                    self.rtt.smoothed_rtt(),
+                    path.rtt.smoothed_rtt(),
                 );
             }
         }
@@ -256,14 +239,14 @@ impl LossDetector {
         newly_acked.into_values().collect()
     }
 
-    fn detect_and_remove_lost(&mut self, space: SpaceId, now: Instant) -> Vec<SentPacket> {
+    fn detect_and_remove_lost(&mut self, path: &PathRecovery, space: SpaceId, now: Instant) -> Vec<SentPacket> {
         let largest_acked = match self.space(space).largest_acked {
             Some(v) => v,
             None => return Vec::new(),
         };
 
-        let latest = self.rtt.latest_rtt();
-        let smoothed = self.rtt.smoothed_rtt();
+        let latest = path.rtt.latest_rtt();
+        let smoothed = path.rtt.smoothed_rtt();
         let base_ms = latest.max(smoothed).as_millis() as f64;
         let loss_delay =
             Duration::from_millis((K_TIME_THRESHOLD * base_ms).max(1.0) as u64).max(K_GRANULARITY);
@@ -301,6 +284,7 @@ impl LossDetector {
 
     fn on_packets_lost(
         &mut self,
+        path: &mut PathRecovery,
         lost: &[SentPacket],
         max_ack_delay: Duration,
         now: Instant,
@@ -311,7 +295,7 @@ impl LossDetector {
         let mut sent_time_of_last_loss: Option<Instant> = None;
         for packet in lost {
             if packet.in_flight {
-                self.congestion
+                path.congestion
                     .remove_from_bytes_in_flight(packet.sent_bytes);
                 sent_time_of_last_loss = Some(match sent_time_of_last_loss {
                     Some(t) => t.max(packet.time_sent),
@@ -320,27 +304,28 @@ impl LossDetector {
             }
         }
         if let Some(sent) = sent_time_of_last_loss {
-            self.congestion.on_congestion_event(sent, now);
+            path.congestion.on_congestion_event(sent, now);
         }
 
-        if self.first_rtt_sample.is_none() {
+        if path.first_rtt_sample.is_none() {
             return;
         }
-        if self.is_in_persistent_congestion(lost, max_ack_delay) {
-            self.congestion.on_persistent_congestion();
+        if self.is_in_persistent_congestion(path, lost, max_ack_delay) {
+            path.congestion.on_persistent_congestion();
         }
     }
 
     fn is_in_persistent_congestion(
         &self,
+        path: &PathRecovery,
         lost: &[SentPacket],
         max_ack_delay: Duration,
     ) -> bool {
-        let Some(first_rtt) = self.first_rtt_sample else {
+        let Some(first_rtt) = path.first_rtt_sample else {
             return false;
         };
-        let smoothed_ms = self.rtt.smoothed_rtt().as_millis() as u64;
-        let rttvar_ms = self.rtt.rtt_var().as_millis() as u64;
+        let smoothed_ms = path.rtt.smoothed_rtt().as_millis() as u64;
+        let rttvar_ms = path.rtt.rtt_var().as_millis() as u64;
         let gran_ms = K_GRANULARITY.as_millis() as u64;
         let max_ack_ms = max_ack_delay.as_millis() as u64;
         let duration_threshold = Duration::from_millis(
@@ -384,6 +369,7 @@ impl LossDetector {
     /// When the loss detection timer should next fire (Appendix A.8).
     pub fn loss_detection_timeout(
         &self,
+        path: &PathRecovery,
         server_at_anti_amplification_limit: bool,
         peer_address_validated: bool,
         has_handshake_keys: bool,
@@ -399,7 +385,7 @@ impl LossDetector {
         if !self.has_ack_eliciting_in_flight() && peer_address_validated {
             return None;
         }
-        self.pto_time_and_space(peer_address_validated, has_handshake_keys, max_ack_delay, now)
+        self.pto_time_and_space(path, peer_address_validated, has_handshake_keys, max_ack_delay, now)
             .0
     }
 
@@ -434,13 +420,14 @@ impl LossDetector {
 
     fn pto_time_and_space(
         &self,
+        path: &PathRecovery,
         _peer_address_validated: bool,
         has_handshake_keys: bool,
         max_ack_delay: Duration,
         now: Instant,
     ) -> (Option<Instant>, SpaceId) {
-        let smoothed_ms = self.rtt.smoothed_rtt().as_millis() as u64;
-        let rttvar_ms = self.rtt.rtt_var().as_millis() as u64;
+        let smoothed_ms = path.rtt.smoothed_rtt().as_millis() as u64;
+        let rttvar_ms = path.rtt.rtt_var().as_millis() as u64;
         let gran_ms = K_GRANULARITY.as_millis() as u64;
         let base_ms = smoothed_ms + (4 * rttvar_ms).max(gran_ms);
         let duration = Duration::from_millis(base_ms << self.pto_count.min(16));
@@ -482,6 +469,7 @@ impl LossDetector {
     /// Handle loss detection timer expiry (Appendix A.9).
     pub fn on_loss_detection_timeout(
         &mut self,
+        path: &mut PathRecovery,
         peer_address_validated: bool,
         has_handshake_keys: bool,
         max_ack_delay: Duration,
@@ -489,8 +477,8 @@ impl LossDetector {
     ) -> TimeoutResult {
         if self.earliest_loss_time().is_some() {
             let space = self.earliest_loss_space();
-            let lost = self.detect_and_remove_lost(space, now);
-            self.on_packets_lost(&lost, max_ack_delay, now);
+            let lost = self.detect_and_remove_lost(path, space, now);
+            self.on_packets_lost(path, &lost, max_ack_delay, now);
             return TimeoutResult {
                 newly_lost: lost,
                 loss_space: Some(space),
@@ -499,7 +487,7 @@ impl LossDetector {
         }
 
         let (_, probe_space) =
-            self.pto_time_and_space(peer_address_validated, has_handshake_keys, max_ack_delay, now);
+            self.pto_time_and_space(path, peer_address_validated, has_handshake_keys, max_ack_delay, now);
         self.pto_count = self.pto_count.saturating_add(1);
         TimeoutResult {
             newly_lost: Vec::new(),
@@ -544,7 +532,7 @@ impl LossDetector {
     /// congestion event. For packets the peer is known to have discarded
     /// rather than dropped on the path, such as 0-RTT packets sent before a
     /// Retry (RFC 9000 section 17.2.5.2).
-    pub fn discard_packet(&mut self, space: SpaceId, packet_number: u64) {
+    pub fn discard_packet(&mut self, path: &mut PathRecovery, space: SpaceId, packet_number: u64) {
         let sp = self.space_mut(space);
         let Some(packet) = sp.sent.remove(&packet_number) else {
             return;
@@ -559,12 +547,12 @@ impl LossDetector {
                 .max();
         }
         if packet.in_flight {
-            self.congestion.remove_from_bytes_in_flight(packet.sent_bytes);
+            path.congestion.remove_from_bytes_in_flight(packet.sent_bytes);
         }
     }
 
     /// Discard all tracked state for a packet number space (Appendix A.11).
-    pub fn discard_packet_number_space(&mut self, space: SpaceId) {
+    pub fn discard_packet_number_space(&mut self, path: &mut PathRecovery, space: SpaceId) {
         let sp = self.space_mut(space);
         let in_flight: Vec<usize> = sp
             .sent
@@ -577,7 +565,7 @@ impl LossDetector {
         sp.time_of_last_ack_eliciting = None;
         sp.loss_time = None;
         for bytes in in_flight {
-            self.congestion.remove_from_bytes_in_flight(bytes);
+            path.congestion.remove_from_bytes_in_flight(bytes);
         }
         self.pto_count = 0;
     }
@@ -610,6 +598,11 @@ fn index_to_space(i: usize) -> SpaceId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::recovery::CongestionAlgorithm;
+
+    fn detector() -> (LossDetector, PathRecovery) {
+        (LossDetector::new(), PathRecovery::new(1200, CongestionAlgorithm::NewReno))
+    }
 
     fn base() -> Instant {
         Instant::now()
@@ -621,18 +614,19 @@ mod tests {
 
     #[test]
     fn on_packet_sent_tracks_bytes_in_flight() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 100), true, true, 500, vec![]);
-        assert_eq!(d.congestion().bytes_in_flight(), 500);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 100), true, true, 500, vec![]);
+        assert_eq!(p.congestion().bytes_in_flight(), 500);
     }
 
     #[test]
     fn ack_acknowledges_packet_and_takes_rtt_sample() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 100), true, true, 500, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 100), true, true, 500, vec![]);
         let result = d.on_ack_received(
+            &mut p,
             SpaceId::Data,
             0,
             Duration::ZERO,
@@ -644,16 +638,17 @@ mod tests {
         assert_eq!(result.newly_acked.len(), 1);
         assert_eq!(result.newly_acked[0].packet_number, 0);
         assert!(result.newly_lost.is_empty());
-        assert_eq!(d.rtt().latest_rtt(), Duration::from_millis(50));
-        assert_eq!(d.congestion().bytes_in_flight(), 0);
+        assert_eq!(p.rtt().latest_rtt(), Duration::from_millis(50));
+        assert_eq!(p.congestion().bytes_in_flight(), 0);
     }
 
     #[test]
     fn packet_threshold_loss_detection() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Initial, 0, at(b, 0), true, true, 50, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Initial, 0, at(b, 0), true, true, 50, vec![]);
         d.on_ack_received(
+            &mut p,
             SpaceId::Initial,
             0,
             Duration::ZERO,
@@ -663,12 +658,13 @@ mod tests {
             true,
         );
 
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
-        d.on_packet_sent(SpaceId::Data, 1, at(b, 1000), true, true, 100, vec![]);
-        d.on_packet_sent(SpaceId::Data, 2, at(b, 1000), true, true, 100, vec![]);
-        d.on_packet_sent(SpaceId::Data, 3, at(b, 1005), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 1, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 2, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 3, at(b, 1005), true, true, 100, vec![]);
 
         let result = d.on_ack_received(
+            &mut p,
             SpaceId::Data,
             3,
             Duration::ZERO,
@@ -684,10 +680,11 @@ mod tests {
 
     #[test]
     fn time_threshold_loss_detection() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Initial, 0, at(b, 0), true, true, 50, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Initial, 0, at(b, 0), true, true, 50, vec![]);
         d.on_ack_received(
+            &mut p,
             SpaceId::Initial,
             0,
             Duration::ZERO,
@@ -697,11 +694,12 @@ mod tests {
             true,
         );
 
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
-        d.on_packet_sent(SpaceId::Data, 1, at(b, 1000), true, true, 100, vec![]);
-        d.on_packet_sent(SpaceId::Data, 2, at(b, 1300), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 1, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 2, at(b, 1300), true, true, 100, vec![]);
 
         let result = d.on_ack_received(
+            &mut p,
             SpaceId::Data,
             2,
             Duration::ZERO,
@@ -719,45 +717,46 @@ mod tests {
 
     #[test]
     fn no_timeout_when_nothing_ack_eliciting_in_flight() {
-        let d = LossDetector::new(1200);
+        let (d, p) = detector();
         let b = base();
         assert!(d
-            .loss_detection_timeout(false, true, true, Duration::from_millis(25), at(b, 1000))
+            .loss_detection_timeout(&p, false, true, true, Duration::from_millis(25), at(b, 1000))
             .is_none());
     }
 
     #[test]
     fn pto_timeout_computation_and_backoff() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
         d.set_handshake_confirmed(true);
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
 
         let first = d
-            .loss_detection_timeout(false, true, true, Duration::from_millis(25), at(b, 1000))
+            .loss_detection_timeout(&p, false, true, true, Duration::from_millis(25), at(b, 1000))
             .unwrap();
         assert_eq!(first, at(b, 2022));
 
         let result =
-            d.on_loss_detection_timeout(true, true, Duration::from_millis(25), at(b, 2022));
+            d.on_loss_detection_timeout(&mut p, true, true, Duration::from_millis(25), at(b, 2022));
         assert!(result.newly_lost.is_empty());
         assert_eq!(result.probe_space, Some(SpaceId::Data));
 
         let second = d
-            .loss_detection_timeout(false, true, true, Duration::from_millis(25), at(b, 2022))
+            .loss_detection_timeout(&p, false, true, true, Duration::from_millis(25), at(b, 2022))
             .unwrap();
         assert_eq!(second, at(b, 3044));
     }
 
     #[test]
     fn discard_packet_number_space_clears_state() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Initial, 0, at(b, 1000), true, true, 300, vec![]);
-        assert_eq!(d.congestion().bytes_in_flight(), 300);
-        d.discard_packet_number_space(SpaceId::Initial);
-        assert_eq!(d.congestion().bytes_in_flight(), 0);
+        d.on_packet_sent(&mut p, SpaceId::Initial, 0, at(b, 1000), true, true, 300, vec![]);
+        assert_eq!(p.congestion().bytes_in_flight(), 300);
+        d.discard_packet_number_space(&mut p, SpaceId::Initial);
+        assert_eq!(p.congestion().bytes_in_flight(), 0);
         let result = d.on_ack_received(
+            &mut p,
             SpaceId::Initial,
             0,
             Duration::ZERO,
@@ -771,36 +770,37 @@ mod tests {
 
     #[test]
     fn oldest_ack_eliciting_frames_skips_probes_and_takes_the_frames_once() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 100), true, true, 50, vec![RecoverableFrame::Ping]);
-        d.on_packet_sent(SpaceId::Data, 1, at(b, 100), false, false, 50, vec![]);
-        d.on_packet_sent(SpaceId::Data, 2, at(b, 200), true, true, 500, vec![RecoverableFrame::HandshakeDone]);
-        d.on_packet_sent(SpaceId::Data, 3, at(b, 300), true, true, 500, vec![RecoverableFrame::HandshakeDone]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 100), true, true, 50, vec![RecoverableFrame::Ping]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 1, at(b, 100), false, false, 50, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 2, at(b, 200), true, true, 500, vec![RecoverableFrame::HandshakeDone]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 3, at(b, 300), true, true, 500, vec![RecoverableFrame::HandshakeDone]);
         let frames = d.oldest_ack_eliciting_frames(SpaceId::Data).expect("pn 2 has data");
         assert!(matches!(frames[..], [RecoverableFrame::HandshakeDone]));
         // pn 2 stays in flight but has nothing left to repeat; pn 3 is next.
-        assert_eq!(d.congestion().bytes_in_flight(), 1050);
+        assert_eq!(p.congestion().bytes_in_flight(), 1050);
         assert!(d.oldest_ack_eliciting_frames(SpaceId::Data).is_some());
         assert!(d.oldest_ack_eliciting_frames(SpaceId::Data).is_none());
     }
 
     #[test]
     fn discard_packet_forgets_it_without_a_congestion_event() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 100), true, true, 500, vec![]);
-        d.on_packet_sent(SpaceId::Data, 1, at(b, 200), true, true, 300, vec![]);
-        d.discard_packet(SpaceId::Data, 0);
-        assert_eq!(d.congestion().bytes_in_flight(), 300);
-        assert_eq!(d.congestion().congestion_window(), 12_000);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 100), true, true, 500, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 1, at(b, 200), true, true, 300, vec![]);
+        d.discard_packet(&mut p, SpaceId::Data, 0);
+        assert_eq!(p.congestion().bytes_in_flight(), 300);
+        assert_eq!(p.congestion().congestion_window(), 12_000);
         assert!(d.has_ack_eliciting_in_flight());
-        d.discard_packet(SpaceId::Data, 1);
-        assert_eq!(d.congestion().bytes_in_flight(), 0);
+        d.discard_packet(&mut p, SpaceId::Data, 1);
+        assert_eq!(p.congestion().bytes_in_flight(), 0);
         assert!(!d.has_ack_eliciting_in_flight());
         // Unknown packet numbers are ignored.
-        d.discard_packet(SpaceId::Data, 7);
+        d.discard_packet(&mut p, SpaceId::Data, 7);
         let result = d.on_ack_received(
+            &mut p,
             SpaceId::Data,
             0,
             Duration::ZERO,
@@ -814,10 +814,11 @@ mod tests {
 
     #[test]
     fn loss_detection_timeout_notifies_congestion_controller() {
-        let mut d = LossDetector::new(1200);
+        let (mut d, mut p) = detector();
         let b = base();
-        d.on_packet_sent(SpaceId::Initial, 0, at(b, 0), true, true, 50, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Initial, 0, at(b, 0), true, true, 50, vec![]);
         d.on_ack_received(
+            &mut p,
             SpaceId::Initial,
             0,
             Duration::ZERO,
@@ -827,9 +828,10 @@ mod tests {
             true,
         );
 
-        d.on_packet_sent(SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
-        d.on_packet_sent(SpaceId::Data, 1, at(b, 1050), false, true, 50, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 0, at(b, 1000), true, true, 100, vec![]);
+        d.on_packet_sent(&mut p, SpaceId::Data, 1, at(b, 1050), false, true, 50, vec![]);
         d.on_ack_received(
+            &mut p,
             SpaceId::Data,
             1,
             Duration::ZERO,
@@ -840,11 +842,11 @@ mod tests {
         );
 
         let result =
-            d.on_loss_detection_timeout(true, true, Duration::from_millis(25), at(b, 1300));
+            d.on_loss_detection_timeout(&mut p, true, true, Duration::from_millis(25), at(b, 1300));
         assert_eq!(result.newly_lost.len(), 1);
         // Initial ACK grew the window by 50 (unlike Gumdrop's millis-0
         // InCongestionRecovery quirk), then pn1's ACK grew by another 50:
         // 12000+50+50=12100, halved on loss -> 6050.
-        assert_eq!(d.congestion().congestion_window(), 6050);
+        assert_eq!(p.congestion().congestion_window(), 6050);
     }
 }
