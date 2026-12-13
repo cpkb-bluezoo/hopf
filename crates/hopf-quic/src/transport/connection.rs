@@ -6036,6 +6036,23 @@ mod tests {
         assert!(challenge_sent_to(&out, new_addr).is_some());
     }
 
+    /// A peer that sends no limits has granted nothing: no streams, and no
+    /// connection-level data.
+    #[test]
+    fn a_peer_that_omits_its_limits_grants_no_streams_or_data() {
+        let mut conn = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        conn.spaces[2].secrets = Some(test_secrets());
+        // Only initial_source_connection_id (0x0f), which is mandatory.
+        let mut encoded = vec![0x0f, CLIENT_SCID.len() as u8];
+        encoded.extend_from_slice(&CLIENT_SCID);
+        receive_peer_tp(&mut conn, &TransportParameters::decode(&encoded).unwrap());
+        conn.maybe_establish();
+        assert_eq!(closed_with(&mut conn), None);
+        assert_eq!(conn.conn_max_data, 0);
+        assert!(conn.open_bi().is_none());
+        assert!(conn.open_uni().is_none());
+    }
+
     /// disable_active_migration restricts the peer's migration to the
     /// address used in the handshake; a client has no reason to send it.
     #[test]

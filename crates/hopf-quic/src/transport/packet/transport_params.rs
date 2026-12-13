@@ -63,7 +63,37 @@ pub struct TransportParameters {
     pub version_information_invalid: bool,
 }
 
+impl TransportParameters {
+    /// What RFC 9000 section 18.2 (and RFC 9221 section 3) says each
+    /// parameter means when the peer omits it: where decoding starts from.
+    /// [`Default`] is something else, what this endpoint advertises.
+    fn omitted_by_peer() -> Self {
+        Self {
+            initial_max_data: 0,
+            initial_max_stream_data_bidi_local: 0,
+            initial_max_stream_data_bidi_remote: 0,
+            initial_max_stream_data_uni: 0,
+            initial_max_streams_bidi: 0,
+            initial_max_streams_uni: 0,
+            max_idle_timeout: 0,
+            max_udp_payload_size: 65527,
+            ack_delay_exponent: 3,
+            max_ack_delay: 25,
+            disable_active_migration: false,
+            active_connection_id_limit: 2,
+            initial_src_cid: None,
+            original_dst_cid: None,
+            retry_src_cid: None,
+            preferred_address: None,
+            max_datagram_frame_size: None,
+            version_information: None,
+            version_information_invalid: false,
+        }
+    }
+}
+
 impl Default for TransportParameters {
+    /// What this endpoint advertises unless configured otherwise.
     fn default() -> Self {
         Self {
             initial_max_data: 10 * 1024 * 1024,
@@ -260,11 +290,7 @@ impl TransportParameters {
 
     /// Decode from TLS extension payload (unknown IDs skipped).
     pub fn decode(mut buf: &[u8]) -> Option<Self> {
-        // Omitted means peer does not support DATAGRAM (RFC 9221).
-        let mut tp = Self {
-            max_datagram_frame_size: None,
-            ..Self::default()
-        };
+        let mut tp = Self::omitted_by_peer();
         while !buf.is_empty() {
             let id = varint::decode(&mut buf)?;
             let len = varint::decode(&mut buf)? as usize;
@@ -360,6 +386,25 @@ mod tests {
     #[test]
     fn an_absent_disable_active_migration_means_migration_is_allowed() {
         assert!(!TransportParameters::decode(&[]).unwrap().disable_active_migration);
+    }
+
+    /// RFC 9000 section 18.2: what an omitted parameter means is fixed by
+    /// the protocol, whatever this endpoint would advertise itself.
+    #[test]
+    fn absent_parameters_take_the_rfc_9000_defaults() {
+        let tp = TransportParameters::decode(&[]).unwrap();
+        assert_eq!(tp.max_idle_timeout, 0, "no idle timeout");
+        assert_eq!(tp.max_udp_payload_size, 65527);
+        assert_eq!(tp.initial_max_data, 0);
+        assert_eq!(tp.initial_max_stream_data_bidi_local, 0);
+        assert_eq!(tp.initial_max_stream_data_bidi_remote, 0);
+        assert_eq!(tp.initial_max_stream_data_uni, 0);
+        assert_eq!(tp.initial_max_streams_bidi, 0);
+        assert_eq!(tp.initial_max_streams_uni, 0);
+        assert_eq!(tp.ack_delay_exponent, 3);
+        assert_eq!(tp.max_ack_delay, 25);
+        assert_eq!(tp.active_connection_id_limit, 2);
+        assert_eq!(tp.max_datagram_frame_size, None);
     }
 
     #[test]

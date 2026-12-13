@@ -69,16 +69,17 @@ pub struct RememberedTransportLimits {
 }
 
 impl RememberedTransportLimits {
-    /// RFC 9000 defaults when a parameter is omitted from the blob.
+    /// RFC 9000 section 18.2 defaults, for a parameter omitted from the
+    /// blob: no limit has been granted.
     pub fn default_missing() -> Self {
         Self {
             active_connection_id_limit: 2,
-            initial_max_data: 10 * 1024 * 1024,
-            initial_max_stream_data_bidi_local: 1024 * 1024,
-            initial_max_stream_data_bidi_remote: 1024 * 1024,
-            initial_max_stream_data_uni: 1024 * 1024,
-            initial_max_streams_bidi: 100,
-            initial_max_streams_uni: 100,
+            initial_max_data: 0,
+            initial_max_stream_data_bidi_local: 0,
+            initial_max_stream_data_bidi_remote: 0,
+            initial_max_stream_data_uni: 0,
+            initial_max_streams_bidi: 0,
+            initial_max_streams_uni: 0,
         }
     }
 
@@ -216,6 +217,25 @@ pub fn decode_initial_max_data(encoded: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 9000 section 18.2: an omitted limit is zero, and an omitted
+    /// active_connection_id_limit is 2.
+    #[test]
+    fn omitted_remembered_limits_take_the_rfc_9000_defaults() {
+        let limits = RememberedTransportLimits::decode_from_tp_blob(&[]).unwrap();
+        assert_eq!(
+            limits,
+            RememberedTransportLimits {
+                active_connection_id_limit: 2,
+                initial_max_data: 0,
+                initial_max_stream_data_bidi_local: 0,
+                initial_max_stream_data_bidi_remote: 0,
+                initial_max_stream_data_uni: 0,
+                initial_max_streams_bidi: 0,
+                initial_max_streams_uni: 0,
+            }
+        );
+    }
 
     #[test]
     fn varint_roundtrip() {
