@@ -71,6 +71,9 @@ pub struct LossDetector {
     spaces: [SpaceState; 3],
     pto_count: u32,
     handshake_confirmed: bool,
+    /// When a packet was last sent or acknowledged: what a probe with
+    /// nothing in flight is timed from.
+    timer_base: Option<Instant>,
     /// RFC 9002 section 7.8: the last flush ran out of data (or the peer's
     /// flow control held it back) rather than being limited by the
     /// congestion window, so acknowledgements must not grow the window.
@@ -90,6 +93,7 @@ impl LossDetector {
             spaces: [SpaceState::new(), SpaceState::new(), SpaceState::new()],
             pto_count: 0,
             handshake_confirmed: false,
+            timer_base: None,
             app_limited: false,
         }
     }
@@ -134,6 +138,9 @@ impl LossDetector {
             frames,
         );
         packet.path_id = path.id;
+        if ack_eliciting && in_flight {
+            self.timer_base = Some(now);
+        }
         let sp = self.space_mut(space);
         if ack_eliciting && in_flight {
             sp.ack_eliciting_in_flight += 1;
@@ -176,6 +183,7 @@ impl LossDetector {
                 newly_lost: Vec::new(),
             };
         }
+        self.timer_base = Some(now);
 
         let largest_newly_acked = newly_acked.last().unwrap();
         if largest_newly_acked.packet_number == largest_acked
@@ -440,7 +448,10 @@ impl LossDetector {
             } else {
                 SpaceId::Initial
             };
-            return (Some(now + duration), space);
+            // Appendix A.8 sets the timer when something happens; here it is
+            // worked out when asked for, so a deadline counted from `now`
+            // would recede for ever.
+            return (Some(self.timer_base.unwrap_or(now) + duration), space);
         }
 
         let mut pto_timeout: Option<Instant> = None;

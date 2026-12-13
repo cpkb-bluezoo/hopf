@@ -1599,10 +1599,15 @@ impl Connection {
             }
         }
 
+        // RFC 9002 section 6.3: the Initial packets went the same way, so
+        // stop tracking them; none was lost.
+        self.loss.discard_packet_number_space(&mut self.path.recovery, SpaceId::Initial);
+
         // Requeue Initial CRYPTO (TLS transcript unchanged).
         let chunks = self.initial_crypto_chunks.clone();
         {
             let sp = self.space_mut(SpaceId::Initial);
+            sp.crypto_retransmit.clear();
             sp.crypto_pending.clear();
             sp.crypto_send_offset = 0;
             for chunk in chunks {
@@ -2270,9 +2275,16 @@ impl Connection {
                     let sp = self.space_mut(space);
                     sp.crypto_retransmit.pop_front()
                 };
-                let Some((offset, chunk)) = retransmit else {
+                let Some((offset, mut chunk)) = retransmit else {
                     break;
                 };
+                let room = self.crypto_room(space, offset);
+                if chunk.len() > room {
+                    let rest = chunk.split_off(room);
+                    self.space_mut(space)
+                        .crypto_retransmit
+                        .push_front((offset + room as u64, rest));
+                }
                 if space == SpaceId::Data && !self.can_send_data(MAX_DATAGRAM_SIZE) {
                     self.space_mut(space)
                         .crypto_retransmit
@@ -2285,11 +2297,7 @@ impl Connection {
                     offset,
                     data: chunk.clone(),
                 }];
-                let queued = if space == SpaceId::Initial {
-                    self.queue_packet_pad_initial(payload, frames, now)
-                } else {
-                    self.queue_packet(space, payload, frames, true, true, now)
-                };
+                let queued = self.queue_packet(space, payload, frames, true, true, now);
                 if !queued {
                     // Withheld (keys gone, or the amplification limit):
                     // keep it for the next flush.
@@ -2297,7 +2305,7 @@ impl Connection {
                     break;
                 }
             }
-            while let Some(chunk) = {
+            while let Some(mut chunk) = {
                 let sp = self.space_mut(space);
                 sp.crypto_pending.pop_front()
             } {
@@ -2306,17 +2314,18 @@ impl Connection {
                     break;
                 }
                 let offset = self.space(space).crypto_send_offset;
+                let room = self.crypto_room(space, offset);
+                if chunk.len() > room {
+                    let rest = chunk.split_off(room);
+                    self.space_mut(space).crypto_pending.push_front(rest);
+                }
                 let mut payload = Vec::new();
                 writer::crypto(&mut payload, offset, &chunk);
                 let frames = vec![RecoverableFrame::Crypto {
                     offset,
                     data: chunk.clone(),
                 }];
-                let queued = if space == SpaceId::Initial {
-                    self.queue_packet_pad_initial(payload, frames, now)
-                } else {
-                    self.queue_packet(space, payload, frames, true, true, now)
-                };
+                let queued = self.queue_packet(space, payload, frames, true, true, now);
                 if !queued {
                     self.space_mut(space).crypto_pending.push_front(chunk);
                     break;
@@ -2915,21 +2924,24 @@ self.version,
             .filter(|n| *n > 0)
     }
 
-    fn queue_packet_pad_initial(
-        &mut self,
-        payload: Vec<u8>,
-        frames: Vec<RecoverableFrame>,
-        now: Instant,
-    ) -> bool {
-        // RFC 9000 section 14.1: expand the datagram to at least 1200 octets.
-        // `queue_packet` knows the real header length (which varies with the
-        // CID lengths, token and packet number), so let it pad exactly.
-        let previous = self.gso_pad_to;
-        self.gso_pad_to = Some(previous.unwrap_or(0).max(MIN_INITIAL_DATAGRAM_SIZE));
-        // Padded Initial is in flight even beyond ack-eliciting frames.
-        let queued = self.queue_packet(SpaceId::Initial, payload, frames, true, true, now);
-        self.gso_pad_to = previous;
-        queued
+    /// How much handshake data at `offset` the next packet in `space` can
+    /// carry within [`Self::max_datagram_size`] (RFC 9000 section 14). A
+    /// ClientHello or certificate chain is often several times that.
+    fn crypto_room(&self, space: SpaceId, offset: u64) -> usize {
+        // So that handshake data still moves where a huge token leaves next
+        // to no room.
+        const FLOOR: usize = 128;
+        let sp = self.space(space);
+        let pn_len = pn::encoded_length(sp.next_pn, sp.largest_acked);
+        let long = 7 + self.rem_cid.len() + self.local_cid.len() + 2 + pn_len;
+        let header = match space {
+            SpaceId::Data => 1 + self.rem_cid.len() + pn_len,
+            SpaceId::Initial => long + varint::encoded_length(self.token.len() as u64) + self.token.len(),
+            SpaceId::Handshake => long,
+        };
+        // Frame type, offset and a two-octet length.
+        let frame = 1 + varint::encoded_length(offset) + 2;
+        self.max_datagram_size().saturating_sub(header + TAG_LEN + frame).max(FLOOR)
     }
 
     /// Build and enqueue a protected packet. Returns false if congestion-blocked (Data only).
@@ -2959,8 +2971,18 @@ self.version,
         let largest_acked = self.space(space).largest_acked;
         let pn_len = pn::encoded_length(pn, largest_acked);
 
-        // Pad with PADDING frames before AEAD when building a GSO batch.
-        if let Some(target) = self.gso_pad_to {
+        // RFC 9000 section 14.1: a client expands every datagram carrying an
+        // Initial to at least 1200 bytes, a server every one carrying an
+        // ack-eliciting Initial. A peer's anti-amplification allowance comes
+        // from what it receives.
+        let expand = space == SpaceId::Initial && (self.side == Side::Client || ack_eliciting);
+        let pad_to = if expand {
+            Some(self.gso_pad_to.unwrap_or(0).max(MIN_INITIAL_DATAGRAM_SIZE))
+        } else {
+            self.gso_pad_to
+        };
+        // Pad with PADDING frames before AEAD, for that or for a GSO batch.
+        if let Some(target) = pad_to {
             self.pad_payload_for_gso(space, pn_len, tag_len, target, &mut payload_frames);
         }
 
@@ -3110,35 +3132,23 @@ self.version,
                 }
             }
             SpaceId::Initial | SpaceId::Handshake => {
-                // Length varint size depends on protected length; iterate a few times.
-                for _ in 0..4 {
-                    let protected_len = payload.len() + tag_len;
-                    let header_len = match space {
-                        SpaceId::Initial => long_header::build_initial(
-self.version,
-&self.rem_cid,
-                            &self.local_cid,
-                            &self.token,
-                            0,
-                            pn_len,
-                            protected_len,
-                        )
-                        .len(),
-                        SpaceId::Handshake => long_header::build_handshake(
-self.version,
-&self.rem_cid,
-                            &self.local_cid,
-                            0,
-                            pn_len,
-                            protected_len,
-                        )
-                        .len(),
-                        SpaceId::Data => unreachable!(),
-                    };
-                    let want = target.saturating_sub(header_len + tag_len);
-                    if payload.len() >= want {
-                        break;
-                    }
+                // The header holds the length, whose own size depends on it:
+                // size it for the padded packet, which is what will be sent.
+                let header_len = match space {
+                    SpaceId::Initial => long_header::build_initial(
+                        self.version,
+                        &self.rem_cid,
+                        &self.local_cid,
+                        &self.token,
+                        0,
+                        pn_len,
+                        target,
+                    )
+                    .len(),
+                    _ => long_header::build_handshake(self.version, &self.rem_cid, &self.local_cid, 0, pn_len, target).len(),
+                };
+                let want = target.saturating_sub(header_len + tag_len);
+                if payload.len() < want {
                     writer::pad_to(payload, want);
                 }
             }
@@ -3304,9 +3314,11 @@ self.version,
         }
     }
 
+    /// Whether the peer is done validating our address (RFC 9002 section
+    /// 6.2.2.1), so that no anti-amplification limit of theirs can leave us
+    /// both waiting. A server never waits on a client for that.
     fn peer_address_validated(&self) -> bool {
-        // Echo milestone: treat established / handshake-done as validated.
-        self.established || self.handshake_done || self.retry_processed
+        self.side == Side::Server || self.established || self.handshake_done || self.retry_processed
     }
 
     fn peer_max_ack_delay(&self) -> Duration {
@@ -5519,6 +5531,131 @@ mod tests {
         assert!(!conn.amplification_allows(MAX_DATAGRAM_SIZE));
         conn.mark_address_validated();
         assert!(conn.amplification_allows(MAX_DATAGRAM_SIZE));
+    }
+
+    /// Handshake bytes are cut to fit the datagram, whatever the space and
+    /// however much room a token takes from the header.
+    #[test]
+    fn crypto_data_is_split_to_fit_each_datagram() {
+        let now = Instant::now();
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        for (space, token_len) in [(SpaceId::Initial, 0), (SpaceId::Initial, 900), (SpaceId::Handshake, 0), (SpaceId::Data, 0)] {
+            let mut conn = test_client(now);
+            conn.spaces[1].secrets = Some(test_secrets());
+            conn.token = vec![7; token_len];
+            conn.queue_crypto(space, Bytes::from(data.clone()));
+            let sent = drain_to(&mut conn, now);
+            let mut got = Vec::new();
+            for (_, size, frames) in &sent {
+                assert!(*size <= MAX_DATAGRAM_SIZE, "{space:?}, token {token_len}: a datagram of {size} bytes");
+                for frame in frames {
+                    if let Frame::Crypto { offset, data } = frame {
+                        assert_eq!(*offset, got.len() as u64);
+                        got.extend_from_slice(data);
+                    }
+                }
+            }
+            assert!(got == data, "{space:?}, token {token_len}: {} of {} bytes", got.len(), data.len());
+        }
+    }
+
+    /// RFC 9000 section 14.1: every datagram in which a client sends an
+    /// Initial is at least 1200 bytes, an acknowledgement or a probe too.
+    /// A server at its anti-amplification limit can send three times what
+    /// arrives, so a small probe leaves it unable to answer.
+    #[test]
+    fn a_client_pads_every_initial_datagram() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        conn.pto_ping_pending[space_index(SpaceId::Initial)] = true;
+        let probe = drain_to(&mut conn, now);
+        assert!(!probe.is_empty(), "no probe");
+        conn.on_decrypted(SpaceId::Initial, 0, &ping_frame(), now);
+        let ack = drain_to(&mut conn, now);
+        assert!(ack.iter().any(|(_, _, fr)| fr.iter().any(|f| matches!(f, Frame::Ack { .. }))), "no ACK: {ack:?}");
+        for (_, size, _) in probe.iter().chain(&ack) {
+            assert!(*size >= MIN_INITIAL_DATAGRAM_SIZE, "a datagram of {size} bytes");
+        }
+    }
+
+    /// The same for a server's ack-eliciting Initials.
+    #[test]
+    fn a_server_pads_an_initial_probe() {
+        let now = Instant::now();
+        let mut conn = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        conn.pto_ping_pending[space_index(SpaceId::Initial)] = true;
+        let sent = drain_to(&mut conn, now);
+        assert!(!sent.is_empty(), "no probe");
+        for (_, size, _) in &sent {
+            assert!(*size >= MIN_INITIAL_DATAGRAM_SIZE, "a datagram of {size} bytes");
+        }
+    }
+
+    /// Send five bytes of handshake data and have them acknowledged, leaving
+    /// nothing in flight. Then sleep until the connection's next deadline,
+    /// as the driver does, and return what that makes it send.
+    fn after_acknowledged_handshake_data(conn: &mut Connection, now: Instant) -> Vec<(SocketAddr, usize, Vec<Frame>)> {
+        conn.queue_crypto(SpaceId::Initial, Bytes::from_static(b"hello"));
+        drain_to(conn, now);
+        let mut ack = Vec::new();
+        writer::ack(&mut ack, 0, &[(0, conn.spaces[0].next_pn - 1)]);
+        conn.on_decrypted(SpaceId::Initial, 0, &ack, now);
+        assert!(drain_to(conn, now).is_empty());
+        let deadline = conn.poll_timeout().expect("no timer");
+        conn.handle_timeout(deadline);
+        drain_to(conn, deadline)
+    }
+
+    /// RFC 9002 section 6.2.2.1: until the handshake is done a client probes
+    /// even with nothing in flight, as the server may be waiting at its
+    /// anti-amplification limit for more from it.
+    #[test]
+    fn a_client_probes_with_nothing_in_flight_during_the_handshake() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let sent = after_acknowledged_handshake_data(&mut conn, now);
+        assert!(!sent.is_empty(), "no probe");
+    }
+
+    /// A server has no such reason to.
+    #[test]
+    fn a_server_with_nothing_in_flight_does_not_probe() {
+        let now = Instant::now();
+        let mut conn = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        // Free to send, so only the choice not to probe can keep it quiet.
+        conn.mark_address_validated();
+        let sent = after_acknowledged_handshake_data(&mut conn, now);
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// RFC 9002 section 6.3: the server discarded what was sent before its
+    /// Retry, so none of it was lost on the path and the congestion window
+    /// stays as it is.
+    #[test]
+    fn a_retry_is_not_a_congestion_event() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        conn.queue_crypto(SpaceId::Initial, Bytes::from(vec![0; 4000]));
+        drain_to(&mut conn, now);
+        let window = conn.path.recovery.congestion().congestion_window();
+        let retry = retry::build_packet(
+            QuicVersion::V1,
+            &conn.local_cid,
+            &ConnectionId::from_slice(&[5; 8]),
+            conn.initial_dcid.as_slice(),
+            b"token",
+        );
+        let first_again = conn.spaces[0].next_pn;
+        conn.handle_datagram_from(now, conn.path.remote, &retry);
+        assert!(conn.retry_processed);
+        let later = now + Duration::from_millis(100);
+        drain_to(&mut conn, later);
+        assert!(conn.spaces[0].next_pn - first_again >= 4, "not sent again");
+        // The server acknowledges everything that was sent again.
+        let mut ack = Vec::new();
+        writer::ack(&mut ack, 0, &[(first_again, conn.spaces[0].next_pn - 1)]);
+        conn.on_decrypted(SpaceId::Initial, 0, &ack, later + Duration::from_millis(100));
+        assert!(conn.path.recovery.congestion().congestion_window() >= window);
     }
 
     /// RFC 9000 section 19.7: a client must not send NEW_TOKEN.

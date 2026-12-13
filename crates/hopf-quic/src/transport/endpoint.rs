@@ -1077,18 +1077,42 @@ mod tests {
         assert!(reason.contains("11") || reason.contains("INVALID_TOKEN"), "{reason}");
     }
 
+    /// What happens to a handshake on the way.
+    #[derive(Clone, Copy, Default)]
+    struct Path {
+        /// The server demands address validation by Retry.
+        retry: bool,
+        /// The datagrams of each client burst arrive last first.
+        reorder: bool,
+    }
+
     /// Run a TLS handshake between a new client and `server` to completion.
     /// Returns the server's connection and the tokens it was given to send.
     fn handshake(server: &mut Endpoint, client_config: ClientConfig, now: Instant) -> (Connection, Vec<Bytes>) {
+        handshake_over(Path::default(), server, client_config, now)
+    }
+
+    fn handshake_over(path: Path, server: &mut Endpoint, client_config: ClientConfig, now: Instant) -> (Connection, Vec<Bytes>) {
+        // RFC 9000 section 14: nothing bigger until the path shows it can be.
+        let fits = |d: &Bytes| assert!(d.len() <= MIN_INITIAL_DATAGRAM, "a datagram of {} bytes", d.len());
         let mut client = endpoint(false);
         let (_, mut conn) = client.connect(now, client_config, remote(), "localhost").unwrap();
         let mut accepted: Option<(ConnectionHandle, Connection)> = None;
         let mut tokens = Vec::new();
         let mut buf = Vec::new();
         let mut connected = false;
-        for _ in 0..10 {
-            for datagram in datagrams(&mut conn, now) {
+        for _ in 0..30 {
+            let mut burst = datagrams(&mut conn, now);
+            burst.iter().for_each(fits);
+            if path.reorder {
+                burst.reverse();
+            }
+            for datagram in burst {
                 match server.handle(now, remote(), None, None, datagram.clone(), &mut buf) {
+                    Some(DatagramEvent::NewConnection(incoming)) if path.retry && !incoming.remote_address_validated() => {
+                        server.retry(incoming, &mut buf).unwrap();
+                        conn.handle_datagram_from(now, remote(), &buf);
+                    }
                     Some(DatagramEvent::NewConnection(incoming)) => {
                         accepted = Some(server.accept(incoming, now, &mut buf, None).unwrap());
                     }
@@ -1098,7 +1122,9 @@ mod tests {
                     other => panic!("unexpected: {other:?}"),
                 }
             }
-            let (handle, server_conn) = accepted.as_mut().expect("accepted");
+            let Some((handle, server_conn)) = accepted.as_mut() else {
+                continue;
+            };
             while let Some(event) = server_conn.poll_endpoint_events() {
                 if let Some(reply) = server.handle_event(*handle, event) {
                     if let ConnectionEvent::NewTokens(issued) = &reply {
@@ -1108,6 +1134,7 @@ mod tests {
                 }
             }
             for datagram in datagrams(server_conn, now) {
+                fits(&datagram);
                 conn.handle_datagram_from(now, remote(), &datagram);
             }
             while let Some(event) = conn.poll() {
@@ -1220,5 +1247,39 @@ mod tests {
         let transport = server.transport();
         assert_eq!(transport.validation_token_lifetime, Duration::from_secs(90));
         assert_eq!(transport.validation_tokens_sent, 5);
+    }
+
+    /// A client whose ClientHello needs several datagrams.
+    fn large_hello(mut client: ClientConfig) -> ClientConfig {
+        client.handshake.alpn.extend((0..12u8).map(|i| Bytes::from(vec![b'a' + i; 200])));
+        client
+    }
+
+    /// RFC 9000 section 14.1: a ClientHello too big for one datagram is split
+    /// across several, whether or not the server first sends Retry and in
+    /// whatever order they arrive.
+    #[test]
+    fn a_large_client_hello_is_split_into_datagrams_that_fit() {
+        for path in [Path::default(), Path { retry: true, reorder: false }, Path { retry: false, reorder: true }] {
+            let (config, client) = tls_pair();
+            handshake_over(path, &mut listening(config), large_hello(client), Instant::now());
+        }
+    }
+
+    /// A certificate chain larger than three datagrams: the server sends what
+    /// the anti-amplification limit allows and the rest once the client's
+    /// Handshake packets have proved its address.
+    #[test]
+    fn a_server_flight_larger_than_the_amplification_limit_completes() {
+        // Names that do not compress away.
+        let names: Vec<String> = (0..600u64)
+            .map(|i| format!("h{:016x}.localhost", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .chain(["localhost".to_string()])
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (server, pem) = crate::config::server_config_self_signed(&names, &[b"test"]).unwrap();
+        assert!(pem.len() > 16_000, "the certificate is only {} bytes", pem.len());
+        let client = crate::config::client_config_for_pem_bytes(&pem, &[b"test"]).unwrap();
+        handshake(&mut listening(server.transport()), client.transport(), Instant::now());
     }
 }
