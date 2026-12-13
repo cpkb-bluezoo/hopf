@@ -3755,13 +3755,11 @@ pub struct RecvStreamApi<'a> {
 
 impl RecvStreamApi<'_> {
     /// Begin reading (ordered chunks).
-    pub fn read(&mut self, _ordered: bool) -> Result<StreamChunks, ()> {
-        let (data, fin) = self.conn.read_stream(self.id, usize::MAX)?;
-        Ok(StreamChunks {
-            data: if data.is_empty() { None } else { Some(data) },
-            fin,
-            done: false,
-        })
+    pub fn read(&mut self, _ordered: bool) -> Result<StreamChunks<'_>, ()> {
+        if !self.conn.streams.contains_key(&self.id) {
+            return Err(());
+        }
+        Ok(StreamChunks { conn: &mut *self.conn, id: self.id })
     }
 
     /// STOP_SENDING.
@@ -3772,10 +3770,9 @@ impl RecvStreamApi<'_> {
 }
 
 /// Chunks iterator matching quinn's recv read API.
-pub struct StreamChunks {
-    data: Option<Bytes>,
-    fin: bool,
-    done: bool,
+pub struct StreamChunks<'a> {
+    conn: &'a mut Connection,
+    id: StreamId,
 }
 
 /// One stream chunk.
@@ -3784,17 +3781,19 @@ pub struct StreamChunk {
     pub bytes: Bytes,
 }
 
-impl StreamChunks {
-    /// Next chunk, or `None` on FIN.
-    pub fn next(&mut self, _max: usize) -> Result<Option<StreamChunk>, ()> {
-        if let Some(data) = self.data.take() {
-            return Ok(Some(StreamChunk { bytes: data }));
+impl StreamChunks<'_> {
+    /// The next chunk, of at most `max` bytes; `None` on FIN, and an error
+    /// when there is nothing to read for now. What is not asked for stays
+    /// in the stream, uncounted against flow control.
+    pub fn next(&mut self, max: usize) -> Result<Option<StreamChunk>, ()> {
+        let (data, fin) = self.conn.read_stream(self.id, max)?;
+        if !data.is_empty() {
+            Ok(Some(StreamChunk { bytes: data }))
+        } else if fin {
+            Ok(None)
+        } else {
+            Err(())
         }
-        if self.fin && !self.done {
-            self.done = true;
-            return Ok(None);
-        }
-        Err(())
     }
 
     /// Finalize read.
@@ -5293,6 +5292,41 @@ mod tests {
         f.extend_from_slice(&[7u8; 8]);
         f.extend_from_slice(&[9u8; 16]);
         f
+    }
+
+    /// A reader that asks for at most so many bytes gets no more, and the
+    /// rest waits for its next read. Regression: the whole block that a
+    /// late packet released was handed over at once, and what did not fit
+    /// the reader's buffer was lost.
+    #[test]
+    fn a_stream_read_gives_no_more_than_asked_and_keeps_the_rest() {
+        const ROOM: usize = 64 * 1024;
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let id = conn.open_bi().expect("stream");
+        let sent: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        // Everything but the first 1000 bytes arrives, then the gap fills.
+        for range in [1000..sent.len(), 0..1000] {
+            let frame = Frame::Stream {
+                id,
+                offset: range.start as u64,
+                data: Bytes::copy_from_slice(&sent[range]),
+                fin: false,
+            };
+            conn.handle_frame(SpaceId::Data, frame, now);
+        }
+        let mut got = Vec::new();
+        loop {
+            let mut recv = conn.recv_stream(id);
+            let mut chunks = recv.read(true).expect("stream");
+            let Ok(Some(chunk)) = chunks.next(ROOM) else {
+                break;
+            };
+            assert!(chunk.bytes.len() <= ROOM, "{} bytes for room of {ROOM}", chunk.bytes.len());
+            got.extend_from_slice(&chunk.bytes);
+        }
+        assert_eq!(got.len(), sent.len());
+        assert!(got == sent, "data out of order");
     }
 
     /// RFC 9000 section 12.4: a packet is processed frame by frame; one

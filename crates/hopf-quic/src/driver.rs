@@ -680,16 +680,19 @@ enum Pumped {
     /// The ring is full and the handler consumed none of it: what it waits
     /// for cannot fit.
     Stalled,
+    /// The handler asked for no more for now.
+    Paused,
 }
 
 /// Reads the stream into `ring` as far as the ring has room, handing what
-/// is in it to `deliver` after each read. `read` is asked for no more than
-/// the room, so the rest stays in the transport (flow control pushes back on
-/// the peer) until the handler has consumed some.
+/// is in it to `deliver` after each read, until `deliver` returns `false`.
+/// `read` is asked for no more than the room and must give no more, so the
+/// rest stays in the transport (flow control pushes back on the peer) until
+/// the handler has consumed some.
 fn pump_stream(
     ring: &mut LoopBuf,
     mut read: impl FnMut(usize) -> ReadStep,
-    mut deliver: impl FnMut(&mut LoopBuf),
+    mut deliver: impl FnMut(&mut LoopBuf) -> bool,
 ) -> Pumped {
     loop {
         let room = ring.spare_len();
@@ -700,13 +703,16 @@ fn pump_stream(
             ReadStep::Data(bytes) => {
                 ring.extend_from_slice(&bytes);
                 let before = ring.len();
-                deliver(ring);
+                let more = deliver(ring);
                 if ring.is_full() && ring.len() == before {
                     return Pumped::Stalled;
                 }
                 if ring.is_empty() {
                     // Back to the start, so the same few pages are used.
                     ring.clear();
+                }
+                if !more {
+                    return Pumped::Paused;
                 }
             }
             ReadStep::Fin => return Pumped::Finished,
@@ -779,10 +785,11 @@ mod residual_tests {
         let pumped = pump_stream(&mut ring, |r| src.read(r), |ring| {
             let (a, b) = ring.readable_spans();
             if a.len() + b.len() < 9 {
-                return; // not enough yet - consume nothing
+                return true; // not enough yet - consume nothing
             }
             seen = Some([a, b].concat());
             ring.advance(ring.len());
+            true
         });
         assert_eq!(pumped, Pumped::Drained);
         assert_eq!(seen.as_deref(), Some(&b"PING-1234"[..]));
@@ -802,6 +809,7 @@ mod residual_tests {
                 got.push([a, b].concat()[..3].to_vec());
                 ring.advance(3);
             }
+            true
         });
         assert_eq!(got, vec![b"ABC".to_vec(), b"DEF".to_vec(), b"GHI".to_vec()]);
         assert!(ring.is_empty());
@@ -813,7 +821,7 @@ mod residual_tests {
         // is asked for at most the 8 the ring holds, and keeps the rest.
         let mut ring = LoopBuf::with_capacity(8);
         let mut src = Source::new(&[b"0123456789abcdef"], false);
-        let pumped = pump_stream(&mut ring, |r| src.read(r), |_| {});
+        let pumped = pump_stream(&mut ring, |r| src.read(r), |_| true);
         assert_eq!(pumped, Pumped::Stalled);
         assert_eq!(src.asked, vec![8]);
         assert_eq!(src.chunks.front().map(Vec::len), Some(8), "the rest stays in the transport");
@@ -823,9 +831,24 @@ mod residual_tests {
     fn a_token_longer_than_the_ring_stalls_instead_of_hanging_or_dropping() {
         let mut ring = LoopBuf::with_capacity(4);
         let mut src = Source::new(&[b"ab", b"cd", b"ef"], false);
-        let pumped = pump_stream(&mut ring, |r| src.read(r), |_| {});
+        let pumped = pump_stream(&mut ring, |r| src.read(r), |_| true);
         assert_eq!(pumped, Pumped::Stalled);
         assert_eq!(ring.readable_spans().0, b"abcd");
+    }
+
+    #[test]
+    fn a_handler_that_pauses_is_given_no_more() {
+        let mut ring = LoopBuf::with_capacity(16);
+        let mut src = Source::new(&[b"one", b"two"], true);
+        let mut got = Vec::new();
+        let pumped = pump_stream(&mut ring, |r| src.read(r), |ring| {
+            got.extend_from_slice(ring.readable_spans().0);
+            ring.advance(ring.len());
+            false
+        });
+        assert_eq!(pumped, Pumped::Paused);
+        assert_eq!(got, b"one");
+        assert_eq!(src.chunks.len(), 1, "the rest stays in the transport");
     }
 
     #[test]
@@ -836,6 +859,7 @@ mod residual_tests {
         let pumped = pump_stream(&mut ring, |r| src.read(r), |ring| {
             total.extend_from_slice(ring.readable_spans().0);
             ring.advance(ring.len());
+            true
         });
         assert_eq!(pumped, Pumped::Finished);
         assert_eq!(total, b"bye");
@@ -1954,7 +1978,10 @@ impl Driver {
                     Ok(None) => ReadStep::Fin,
                     Err(_) => ReadStep::Nothing,
                 },
-                |ring| handler.receive(endpoint, ring),
+                |ring| {
+                    handler.receive(endpoint, ring);
+                    !endpoint.is_read_paused()
+                },
             );
             let _ = chunks.finalize();
             if pumped == Pumped::Stalled && !endpoint.is_read_paused() && !stream.app_notified {
