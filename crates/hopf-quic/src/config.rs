@@ -29,8 +29,6 @@ pub struct QuicServerConfig {
     pub(crate) inner: TransportServerConfig,
     /// Stored hardening knobs (applied by driver / ignored for echo).
     pub(crate) max_incoming: Option<usize>,
-    /// Placeholder validation token settings (echo milestone).
-    pub validation_token: ValidationTokenConfig,
 }
 
 impl QuicServerConfig {
@@ -39,7 +37,6 @@ impl QuicServerConfig {
         Self {
             inner: TransportServerConfig::new(handshake),
             max_incoming: None,
-            validation_token: ValidationTokenConfig,
         }
     }
 
@@ -62,6 +59,30 @@ impl QuicServerConfig {
     /// Retry token lifetime.
     pub fn retry_token_lifetime(&mut self, d: Duration) {
         self.inner.retry_token_lifetime = d;
+    }
+
+    /// How long a NEW_TOKEN token lets its client skip address validation on
+    /// later connections (default: 24 hours).
+    pub fn validation_token_lifetime(&mut self, d: Duration) {
+        self.inner.validation_token_lifetime = d;
+    }
+
+    /// NEW_TOKEN tokens sent to each client once its address is validated
+    /// (default: 2; 0 sends none).
+    pub fn validation_tokens_sent(&mut self, n: u32) {
+        self.inner.validation_tokens_sent = n;
+    }
+
+    /// The secret that seals Retry and NEW_TOKEN tokens, and derives
+    /// stateless reset tokens. By default it is random, so tokens do not
+    /// survive a restart; set the same one on every server behind a load
+    /// balancer for each to accept the others'. Keep it as secret as a
+    /// private key: whoever holds it can forge address validation.
+    ///
+    /// The record of NEW_TOKEN tokens already used is kept per process, so
+    /// servers sharing a key can each accept the same token once.
+    pub fn token_key(&mut self, key: [u8; 32]) {
+        self.inner.token_key = key;
     }
 
     /// Issue QUIC-LB connection IDs (draft-ietf-quic-load-balancers-21) that
@@ -99,11 +120,6 @@ impl QuicServerConfig {
         self.inner.allow_migration = allow;
     }
 
-    /// Validation token config (no-op for echo).
-    pub fn validation_token_config(&mut self, tokens: ValidationTokenConfig) {
-        self.validation_token = tokens;
-    }
-
     /// Apply transport options (no-op for echo).
     pub fn transport_config(&mut self, _t: Arc<()>) {}
 }
@@ -129,17 +145,6 @@ impl Default for QuicServerConfig {
             ..Default::default()
         })
     }
-}
-
-/// Placeholder validation token settings.
-#[derive(Clone, Debug, Default)]
-pub struct ValidationTokenConfig;
-
-impl ValidationTokenConfig {
-    /// Lifetime (no-op).
-    pub fn lifetime(&mut self, _d: Duration) {}
-    /// Tokens sent (no-op).
-    pub fn sent(&mut self, _n: u32) {}
 }
 
 /// Quinn-compatible client config wrapping in-tree handshake settings.
@@ -275,7 +280,7 @@ pub struct QuicListenHardening {
     pub migration: Option<bool>,
     /// NEW_TOKEN lifetime.
     pub validation_token_lifetime: Option<Duration>,
-    /// NEW_TOKEN frames issued when a path is validated.
+    /// NEW_TOKEN frames issued when a client's address is validated.
     pub validation_tokens_sent: Option<u32>,
 }
 
@@ -350,7 +355,7 @@ impl QuicListenHardening {
         self
     }
 
-    /// Number of NEW_TOKEN frames to send on path validation.
+    /// Number of NEW_TOKEN frames to send on address validation.
     pub fn validation_tokens_sent(mut self, value: u32) -> Self {
         self.validation_tokens_sent = Some(value);
         self
@@ -380,6 +385,12 @@ pub fn apply_listen_hardening(
     }
     if let Some(d) = hardening.retry_token_lifetime {
         cfg.retry_token_lifetime(d);
+    }
+    if let Some(d) = hardening.validation_token_lifetime {
+        cfg.validation_token_lifetime(d);
+    }
+    if let Some(n) = hardening.validation_tokens_sent {
+        cfg.validation_tokens_sent(n);
     }
     if let Some(m) = hardening.migration {
         cfg.migration(m);

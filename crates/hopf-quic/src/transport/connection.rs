@@ -275,6 +275,8 @@ pub struct Connection {
     local_cids_requested: usize,
     /// Sequence numbers whose NEW_CONNECTION_ID is due (new or lost).
     pending_new_cids: Vec<u64>,
+    /// Server: NEW_TOKEN tokens not yet sent (or lost).
+    pending_new_tokens: Vec<Bytes>,
     /// Events for the endpoint (routing changes).
     endpoint_events: VecDeque<EndpointEvent>,
     /// Destination ID of the packet being processed, for the rule that a
@@ -589,6 +591,7 @@ impl Connection {
             next_local_cid_seq: 1,
             local_cids_requested: 0,
             pending_new_cids: Vec::new(),
+            pending_new_tokens: Vec::new(),
             endpoint_events: VecDeque::new(),
             rx_dcid: None,
             pacing_charge: false,
@@ -751,6 +754,7 @@ impl Connection {
             next_local_cid_seq: 1,
             local_cids_requested: 0,
             pending_new_cids: Vec::new(),
+            pending_new_tokens: Vec::new(),
             endpoint_events: VecDeque::new(),
             rx_dcid: None,
             pacing_charge: false,
@@ -1057,6 +1061,10 @@ impl Connection {
     pub fn handle_event(&mut self, now: Instant, ev: ConnectionEvent) {
         match ev {
             ConnectionEvent::Datagram { datagram, remote } => self.handle_datagram_from(now, remote, &datagram),
+            ConnectionEvent::NewTokens(tokens) => {
+                self.pending_new_tokens = tokens;
+                self.flush_pending_packets(now);
+            }
             ConnectionEvent::LocalConnectionIds(issued) => {
                 self.local_cids_requested = self.local_cids_requested.saturating_sub(issued.len());
                 for (cid, reset_token) in issued {
@@ -1202,6 +1210,21 @@ impl Connection {
         });
     }
 
+    /// Server: ask the endpoint for tokens the client can use to prove this
+    /// address on a later connection (RFC 9000 section 8.1.3).
+    fn request_new_tokens(&mut self) {
+        self.endpoint_events.push_back(EndpointEvent::NeedNewTokens {
+            client_ip: self.path.remote.ip(),
+            version: self.version,
+        });
+    }
+
+    /// Server: the client's address was proved by the token it sent, so the
+    /// anti-amplification limit does not apply.
+    pub(crate) fn mark_address_validated(&mut self) {
+        self.path.validated = true;
+    }
+
     /// Server: give up on the address being validated and return to the
     /// last validated path (RFC 9000 section 9.3.2).
     fn abandon_migration(&mut self) {
@@ -1237,6 +1260,10 @@ impl Connection {
             let Some(previous) = self.previous_path.take() else {
                 return;
             };
+            if previous.path.remote.ip() != self.path.remote.ip() {
+                // Tokens are good for one address only (section 8.1.3).
+                self.request_new_tokens();
+            }
             if previous.rem_cid == self.rem_cid {
                 let old = self.rem_cid.clone();
                 if self.use_spare_peer_cid() {
@@ -2032,6 +2059,7 @@ impl Connection {
             if self.side == Side::Server {
                 self.handshake_done_pending = true;
                 self.maybe_establish();
+                self.request_new_tokens();
             } else {
                 // Client waits for HANDSHAKE_DONE, but can establish for streams after TLS done
                 // once we have 1-RTT keys — still wait for HANDSHAKE_DONE per RFC.
@@ -2688,6 +2716,17 @@ impl Connection {
                 }
             }
         }
+        if !self.pending_new_tokens.is_empty() && self.spaces[2].secrets.is_some() {
+            let mut payload = Vec::new();
+            let mut frames = Vec::new();
+            for token in &self.pending_new_tokens {
+                writer::new_token(&mut payload, token);
+                frames.push(RecoverableFrame::NewToken { token: token.clone() });
+            }
+            if self.queue_packet(SpaceId::Data, payload, frames, true, true, now) {
+                self.pending_new_tokens.clear();
+            }
+        }
         if !self.pending_retire_cids.is_empty() {
             let mut payload = Vec::new();
             let mut frames = Vec::new();
@@ -3128,6 +3167,9 @@ self.version,
                         st.send.requeue(*offset, data.clone(), *fin);
                     }
                 }
+                RecoverableFrame::NewToken { token } => {
+                    self.pending_new_tokens.push(token.clone());
+                }
                 RecoverableFrame::Ping => {
                     // PTO PINGs are not retransmitted as such; a later PTO
                     // will send a fresh probe if still needed.
@@ -3206,6 +3248,7 @@ self.version,
                 }
                 RecoverableFrame::HandshakeDone => self.handshake_done_pending = true,
                 RecoverableFrame::Ping => {}
+                RecoverableFrame::NewToken { token } => self.pending_new_tokens.push(token),
                 RecoverableFrame::DataBlocked { max } => {
                     if self.data_blocked_sent_at == Some(max) {
                         self.data_blocked_sent_at = None;
@@ -5412,6 +5455,70 @@ mod tests {
         assert_eq!(closed_with(&mut conn), None);
         conn.handle_frame(SpaceId::Data, Frame::NewConnectionId { seq: 2, retire_prior_to: 0, cid: ConnectionId::from_slice(&[2; 8]), reset_token: [0; 16] }, now);
         assert_eq!(closed_with(&mut conn), Some(CONNECTION_ID_LIMIT_ERROR));
+    }
+
+    fn new_tokens_sent(packets: &[(SocketAddr, usize, Vec<Frame>)]) -> Vec<Bytes> {
+        packets
+            .iter()
+            .flat_map(|(_, _, frames)| frames.iter())
+            .filter_map(|f| match f {
+                Frame::NewToken { token } => Some(token.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// RFC 9000 section 13.3: a lost NEW_TOKEN is sent again.
+    #[test]
+    fn new_tokens_are_sent_and_sent_again_when_lost() {
+        let now = Instant::now();
+        let mut conn = established_server(now);
+        let tokens = vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")];
+        conn.handle_event(now, ConnectionEvent::NewTokens(tokens.clone()));
+        assert_eq!(new_tokens_sent(&drain_to(&mut conn, now)), tokens);
+        let lost = conn.spaces[2].next_pn - 1;
+        // Three later packets, then an acknowledgement of the last alone.
+        for _ in 0..3 {
+            conn.pto_ping_pending[space_index(SpaceId::Data)] = true;
+            drain_to(&mut conn, now);
+        }
+        let last = conn.spaces[2].next_pn - 1;
+        let mut ack = Vec::new();
+        writer::ack(&mut ack, 0, &[(last, last)]);
+        let from = conn.remote_address();
+        let later = now + Duration::from_millis(50);
+        conn.handle_datagram_from(later, from, &peer_1rtt_packet(&conn, 1, &ack, 60));
+        assert!(lost + 3 <= last);
+        assert_eq!(new_tokens_sent(&drain_to(&mut conn, later)), tokens);
+    }
+
+    /// Section 8.1.3: tokens are good for one address, so a client that has
+    /// proved a new one is sent more; a change of port needs none.
+    #[test]
+    fn a_validated_new_host_is_sent_new_tokens() {
+        for (new_addr, expected) in [("192.0.2.7:50000", true), ("127.0.0.1:50120", false)] {
+            let now = Instant::now();
+            let mut conn = established_server(now);
+            while conn.poll_endpoint_events().is_some() {}
+            let new_addr = addr(new_addr);
+            conn.handle_datagram_from(now, new_addr, &peer_1rtt_packet(&conn, 1, &ping_frame(), 1200));
+            let challenge = challenge_sent_to(&drain_to(&mut conn, now), new_addr).expect("challenge");
+            conn.handle_datagram_from(now, new_addr, &peer_1rtt_packet(&conn, 2, &response_frame(challenge), 1200));
+            let mut asked = false;
+            while let Some(event) = conn.poll_endpoint_events() {
+                asked |= matches!(event, EndpointEvent::NeedNewTokens { client_ip, .. } if client_ip == new_addr.ip());
+            }
+            assert_eq!(asked, expected, "{new_addr}");
+        }
+    }
+
+    /// An address proved by a token is not subject to the 3x limit.
+    #[test]
+    fn a_token_validated_connection_is_not_amplification_limited() {
+        let mut conn = test_server_unvalidated(QuicVersion::V1, &[QuicVersion::V1]);
+        assert!(!conn.amplification_allows(MAX_DATAGRAM_SIZE));
+        conn.mark_address_validated();
+        assert!(conn.amplification_allows(MAX_DATAGRAM_SIZE));
     }
 
     /// RFC 9000 section 19.7: a client must not send NEW_TOKEN.

@@ -13,15 +13,33 @@ use hopf_core::tls::HandshakeConfig;
 use crate::transport::cid::CidMap;
 use crate::transport::connection::Connection;
 use crate::transport::packet::long_header::{self, TYPE_INITIAL};
+use crate::transport::frame::writer;
+use crate::transport::packet::protection;
 use crate::transport::packet::retry;
+use crate::transport::token::{self, TokenKind, UsedTokens};
 use crate::transport::packet::version_negotiation as vn;
 use crate::transport::version::QuicVersion;
 use crate::transport::quic_lb::{ConnectionIdGenerator, RandomConnectionIdGenerator};
 use crate::transport::recovery::CongestionAlgorithm;
 use crate::transport::types::{
     ConnectionEvent, ConnectionHandle, ConnectionId, DatagramEvent, EndpointConfig, EndpointEvent,
-    FlowControlLimits, Incoming, Transmit,
+    FlowControlLimits, Incoming, Side, Transmit,
 };
+
+/// RFC 9000 section 20.1.
+const INVALID_TOKEN: u64 = 0x0b;
+
+/// What the token on a client's first Initial amounts to.
+enum InitialToken {
+    /// No token, or one that counts for nothing.
+    Unvalidated,
+    /// A NEW_TOKEN token proved the address.
+    NewToken,
+    /// A Retry token did, naming the original Destination Connection ID.
+    Retry(ConnectionId),
+    /// A Retry token that cannot be accepted.
+    InvalidRetry,
+}
 
 /// Server crypto + transport settings.
 #[derive(Clone)]
@@ -30,10 +48,17 @@ pub struct ServerConfig {
     pub handshake: HandshakeConfig,
     /// Transport options (idle timeout etc. — applied as defaults for now).
     pub transport: Arc<()>,
-    /// AES-256 key for sealing Retry Tokens.
-    pub retry_token_key: [u8; 32],
+    /// AES-256 key for sealing address validation tokens. Servers that
+    /// share it accept each other's.
+    pub token_key: [u8; 32],
     /// Maximum age of a Retry Token.
     pub retry_token_lifetime: Duration,
+    /// Maximum age of a NEW_TOKEN token.
+    pub validation_token_lifetime: Duration,
+    /// How many NEW_TOKEN tokens to send a client. 0 sends none.
+    pub validation_tokens_sent: u32,
+    /// NEW_TOKEN tokens already used, shared by clones of this config.
+    pub(crate) used_tokens: Arc<UsedTokens>,
     /// Local `max_datagram_frame_size` (`None` = DATAGRAM disabled).
     pub max_datagram_frame_size: Option<u64>,
     /// Local `max_idle_timeout` override (`None` = transport default).
@@ -61,13 +86,17 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Build with handshake config (fresh random Retry key, 10s lifetime).
+    /// Build with handshake config: a fresh random token key, Retry tokens
+    /// good for 10 s, and two NEW_TOKEN tokens good for a day.
     pub fn new(handshake: HandshakeConfig) -> Self {
         Self {
             handshake,
             transport: Arc::new(()),
-            retry_token_key: retry::generate_token_key(),
+            token_key: token::generate_key(),
             retry_token_lifetime: Duration::from_secs(10),
+            validation_token_lifetime: Duration::from_secs(24 * 60 * 60),
+            validation_tokens_sent: 2,
+            used_tokens: Arc::new(UsedTokens::default()),
             max_datagram_frame_size: Some(1452),
             max_idle_timeout: None,
             initial_max_streams_bidi: None,
@@ -160,8 +189,8 @@ impl Endpoint {
             .unwrap_or_else(|| Arc::new(RandomConnectionIdGenerator::new(if config.cid_len == 0 { 8 } else { config.cid_len })));
         let reset_token_key = server
             .as_ref()
-            .map(|s| s.retry_token_key)
-            .unwrap_or_else(retry::generate_token_key);
+            .map(|s| s.token_key)
+            .unwrap_or_else(token::generate_key);
         Self {
             config: EndpointConfig { cid_len: cid_generator.cid_len() },
             cid_generator,
@@ -283,7 +312,18 @@ impl Endpoint {
             if prefix.packet_type == TYPE_INITIAL {
                 self.server.as_ref()?;
                 let (address_validated, orig_dst_cid, retry_local_cid) =
-                    self.validate_initial_token(&prefix.token, remote, &prefix.dst_cid, prefix.version);
+                    match self.check_initial_token(&prefix.token, remote, prefix.version) {
+                        InitialToken::Unvalidated => (false, prefix.dst_cid.clone(), None),
+                        InitialToken::NewToken => (true, prefix.dst_cid.clone(), None),
+                        InitialToken::Retry(original) => (true, original, Some(prefix.dst_cid.clone())),
+                        InitialToken::InvalidRetry => {
+                            if data.len() < vn::MIN_INITIAL_DATAGRAM_LEN {
+                                return None;
+                            }
+                            let tx = self.close_invalid_token(prefix.version, &prefix.dst_cid, &prefix.src_cid, remote, send_buf);
+                            return Some(DatagramEvent::Response(tx));
+                        }
+                    };
                 return Some(DatagramEvent::NewConnection(Incoming {
                     remote,
                     dst_cid: prefix.dst_cid.clone(),
@@ -356,32 +396,55 @@ impl Endpoint {
         self.server.as_ref().is_none_or(|s| s.versions.contains(&version))
     }
 
-    fn validate_initial_token(
-        &self,
-        token: &[u8],
-        remote: SocketAddr,
-        packet_dst_cid: &ConnectionId,
-        version: QuicVersion,
-    ) -> (bool, ConnectionId, Option<ConnectionId>) {
-        if token.is_empty() {
-            return (false, packet_dst_cid.clone(), None);
-        }
+    /// What the token on a client's first Initial proves.
+    fn check_initial_token(&self, token: &[u8], remote: SocketAddr, version: QuicVersion) -> InitialToken {
         let Some(server) = self.server.as_ref() else {
-            return (false, packet_dst_cid.clone(), None);
+            return InitialToken::Unvalidated;
         };
-        match retry::unseal_token(
-            &server.retry_token_key,
-            version,
-            token,
-            remote.ip(),
-            server.retry_token_lifetime,
-        ) {
-            Some(odcid) => (
-                true,
-                ConnectionId::from_slice(&odcid),
-                Some(packet_dst_cid.clone()),
-            ),
-            None => (false, packet_dst_cid.clone(), None),
+        let open = |kind, max_age| token::open(&server.token_key, kind, version, token, remote.ip(), max_age);
+        match token::kind_of(token) {
+            // RFC 9000 section 8.1.2: the client followed a Retry and will
+            // not follow another, so a bad token ends the attempt.
+            Some(TokenKind::Retry) => match open(TokenKind::Retry, server.retry_token_lifetime) {
+                Some(opened) => InitialToken::Retry(ConnectionId::from_slice(&opened.original_dst_cid)),
+                None => InitialToken::InvalidRetry,
+            },
+            // Section 8.1.3: a bad one is as good as none.
+            Some(TokenKind::NewToken) => match open(TokenKind::NewToken, server.validation_token_lifetime) {
+                Some(opened) if server.used_tokens.claim(&opened) => InitialToken::NewToken,
+                _ => InitialToken::Unvalidated,
+            },
+            None => InitialToken::Unvalidated,
+        }
+    }
+
+    /// An Initial packet closing with INVALID_TOKEN, sent without keeping
+    /// any state for the client that provoked it.
+    fn close_invalid_token(
+        &self,
+        version: QuicVersion,
+        dst_cid: &ConnectionId,
+        client_cid: &ConnectionId,
+        remote: SocketAddr,
+        send_buf: &mut Vec<u8>,
+    ) -> Transmit {
+        const PN_LEN: usize = 2;
+        let keys = protection::initial_keys(version, dst_cid.as_slice(), Side::Server).local;
+        let mut payload = Vec::new();
+        writer::connection_close(&mut payload, INVALID_TOKEN, b"");
+        let header = long_header::build_initial(version, client_cid, dst_cid, &[], 0, PN_LEN, payload.len() + keys.tag_len());
+        let pn_offset = header.len() - PN_LEN;
+        keys.encrypt(0, &header, &mut payload);
+        send_buf.clear();
+        send_buf.extend_from_slice(&header);
+        send_buf.append(&mut payload);
+        keys.protect_header(pn_offset, send_buf, true);
+        Transmit {
+            destination: remote,
+            ecn: None,
+            size: send_buf.len(),
+            segment_size: None,
+            src_ip: None,
         }
     }
 
@@ -433,8 +496,17 @@ impl Endpoint {
             server.congestion,
             server.allow_migration,
         );
+        if incoming.address_validated {
+            conn.mark_address_validated();
+        }
         let handle = self.alloc_handle();
         self.cids.insert(local_cid, handle);
+        // RFC 9000 section 7.2: the client addresses the ID it chose until
+        // it hears from us, so the rest of its first flight, and any
+        // retransmission of it, must find this connection.
+        if self.cids.get(&incoming.dst_cid).is_none() {
+            self.cids.insert(incoming.dst_cid.clone(), handle);
+        }
         conn.handle_packet(now, &incoming.packet);
         Ok((handle, conn))
     }
@@ -447,8 +519,8 @@ impl Endpoint {
     ) -> Result<Transmit, ()> {
         let server = self.server.as_ref().ok_or(())?;
         let retry_scid = self.new_local_cid();
-        let token = retry::seal_token(
-            &server.retry_token_key,
+        let token = token::seal_retry(
+            &server.token_key,
             incoming.version,
             incoming.orig_dst_cid.as_slice(),
             incoming.remote.ip(),
@@ -492,6 +564,13 @@ impl Endpoint {
                     })
                     .collect();
                 Some(ConnectionEvent::LocalConnectionIds(issued))
+            }
+            EndpointEvent::NeedNewTokens { client_ip, version } => {
+                let server = self.server.as_ref()?;
+                let tokens: Vec<Bytes> = (0..server.validation_tokens_sent)
+                    .map(|_| Bytes::from(token::seal_new_token(&server.token_key, version, client_ip, SystemTime::now())))
+                    .collect();
+                (!tokens.is_empty()).then_some(ConnectionEvent::NewTokens(tokens))
             }
             EndpointEvent::RetireConnectionId(cid) => {
                 if self.cids.get(&cid) == Some(handle) {
@@ -540,6 +619,7 @@ pub enum AcceptError {
 mod tests {
     use super::*;
     use crate::transport::packet::long_header;
+    use crate::transport::types::Event;
     use hopf_core::tls::{HandshakeMode, HandshakeRole};
 
     const UNKNOWN_VERSION: u32 = 0xbabababa;
@@ -914,5 +994,231 @@ mod tests {
         datagram.extend_from_slice(&[0u8; 40]);
         let mut buf = Vec::new();
         assert!(ep.handle(Instant::now(), remote(), None, None, Bytes::from(datagram), &mut buf).is_none(), "retired ID still routed");
+    }
+
+    fn client_config(alpn: Vec<Bytes>) -> ClientConfig {
+        ClientConfig::new(HandshakeConfig {
+            role: HandshakeRole::Client,
+            mode: HandshakeMode::Quic,
+            alpn,
+            server_name: Some("localhost".into()),
+            ..Default::default()
+        })
+    }
+
+    /// Every datagram `conn` has to send now.
+    fn datagrams(conn: &mut Connection, now: Instant) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        while conn.poll_transmit(now, &mut buf).is_some() {
+            out.push(Bytes::from(std::mem::take(&mut buf)));
+        }
+        out
+    }
+
+    /// RFC 9000 section 7.2: until the client hears from the server it keeps
+    /// addressing the ID it chose, so a retransmission, or the next datagram
+    /// of a first flight too big for one, belongs to the connection already
+    /// made.
+    #[test]
+    fn further_datagrams_to_the_first_connection_id_stay_with_the_connection() {
+        let now = Instant::now();
+        let mut server = endpoint(true);
+        let mut client = endpoint(false);
+        let (_, mut conn) = client.connect(now, client_config(Vec::new()), remote(), "localhost").unwrap();
+        let first = datagrams(&mut conn, now).remove(0);
+        let mut buf = Vec::new();
+        let Some(DatagramEvent::NewConnection(incoming)) = server.handle(now, remote(), None, None, first.clone(), &mut buf) else {
+            panic!("no connection offered");
+        };
+        let (handle, _) = server.accept(incoming, now, &mut buf, None).unwrap();
+        match server.handle(now, remote(), None, None, first, &mut buf) {
+            Some(DatagramEvent::ConnectionEvent(h, _)) => assert_eq!(h, handle),
+            other => panic!("a second connection was offered: {other:?}"),
+        }
+    }
+
+    /// RFC 9000 section 8.1.2: a client given an invalid Retry token will
+    /// not accept another Retry, so the server closes with INVALID_TOKEN
+    /// rather than leave it to time out.
+    #[test]
+    fn an_invalid_retry_token_closes_the_connection() {
+        let now = Instant::now();
+        let mut server = endpoint(true);
+        let mut client = endpoint(false);
+        let (_, mut conn) = client.connect(now, client_config(Vec::new()), remote(), "localhost").unwrap();
+        let mut buf = Vec::new();
+        let first = datagrams(&mut conn, now).remove(0);
+        let Some(DatagramEvent::NewConnection(incoming)) = server.handle(now, remote(), None, None, first, &mut buf) else {
+            panic!("no connection offered");
+        };
+        server.retry(incoming, &mut buf).expect("Retry");
+        conn.handle_datagram_from(now, remote(), &buf);
+        let second = datagrams(&mut conn, now).remove(0);
+
+        // The token was sealed to another address.
+        let elsewhere: SocketAddr = "198.51.100.9:4433".parse().unwrap();
+        let mut buf = Vec::new();
+        let close = match server.handle(now, elsewhere, None, None, second, &mut buf) {
+            Some(DatagramEvent::Response(tx)) => {
+                assert_eq!((tx.destination, tx.size), (elsewhere, buf.len()));
+                buf.clone()
+            }
+            other => panic!("expected a close: {other:?}"),
+        };
+        conn.handle_datagram_from(now, remote(), &close);
+        let mut reason = None;
+        while let Some(ev) = conn.poll() {
+            if let Event::ConnectionLost { reason: r } = ev {
+                reason = Some(format!("{r:?}"));
+            }
+        }
+        let reason = reason.expect("the client did not see the close");
+        assert!(reason.contains("11") || reason.contains("INVALID_TOKEN"), "{reason}");
+    }
+
+    /// Run a TLS handshake between a new client and `server` to completion.
+    /// Returns the server's connection and the tokens it was given to send.
+    fn handshake(server: &mut Endpoint, client_config: ClientConfig, now: Instant) -> (Connection, Vec<Bytes>) {
+        let mut client = endpoint(false);
+        let (_, mut conn) = client.connect(now, client_config, remote(), "localhost").unwrap();
+        let mut accepted: Option<(ConnectionHandle, Connection)> = None;
+        let mut tokens = Vec::new();
+        let mut buf = Vec::new();
+        let mut connected = false;
+        for _ in 0..10 {
+            for datagram in datagrams(&mut conn, now) {
+                match server.handle(now, remote(), None, None, datagram.clone(), &mut buf) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        accepted = Some(server.accept(incoming, now, &mut buf, None).unwrap());
+                    }
+                    Some(DatagramEvent::ConnectionEvent(..)) => {
+                        accepted.as_mut().unwrap().1.handle_datagram_from(now, remote(), &datagram);
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+            let (handle, server_conn) = accepted.as_mut().expect("accepted");
+            while let Some(event) = server_conn.poll_endpoint_events() {
+                if let Some(reply) = server.handle_event(*handle, event) {
+                    if let ConnectionEvent::NewTokens(issued) = &reply {
+                        tokens.extend(issued.iter().cloned());
+                    }
+                    server_conn.handle_event(now, reply);
+                }
+            }
+            for datagram in datagrams(server_conn, now) {
+                conn.handle_datagram_from(now, remote(), &datagram);
+            }
+            while let Some(event) = conn.poll() {
+                connected |= matches!(event, Event::Connected);
+            }
+        }
+        assert!(connected, "handshake did not complete");
+        (accepted.unwrap().1, tokens)
+    }
+
+    /// A listening endpoint and a client configuration that trusts it.
+    fn tls_pair() -> (ServerConfig, ClientConfig) {
+        let (server, pem) = crate::config::server_config_self_signed(&["localhost"], &[b"test"]).unwrap();
+        let client = crate::config::client_config_for_pem_bytes(&pem, &[b"test"]).unwrap();
+        (server.transport(), client.transport())
+    }
+
+    fn listening(config: ServerConfig) -> Endpoint {
+        Endpoint::new(EndpointConfig::default(), Some(config), false, None)
+    }
+
+    /// What the server makes of a client's first Initial carrying `token`,
+    /// sent from `from` in `version`.
+    fn offer(server: &mut Endpoint, token: &[u8], from: SocketAddr, version: QuicVersion, dcid: u8) -> Incoming {
+        let mut datagram = long_header::build_initial(
+            version,
+            &ConnectionId::from_slice(&[dcid; 8]),
+            &ConnectionId::from_slice(&[2; 8]),
+            token,
+            0,
+            2,
+            32,
+        );
+        datagram.resize(MIN_INITIAL_DATAGRAM, 0);
+        match server.handle(Instant::now(), from, None, None, Bytes::from(datagram), &mut Vec::new()) {
+            Some(DatagramEvent::NewConnection(incoming)) => incoming,
+            other => panic!("no connection offered: {other:?}"),
+        }
+    }
+
+    /// The same host as `remote()`, as a client's next connection would be.
+    fn same_host() -> SocketAddr {
+        SocketAddr::new(remote().ip(), 50_000)
+    }
+
+    /// RFC 9000 section 8.1.3: a token from NEW_TOKEN spares a later
+    /// connection from the same address the validation round trip, once.
+    #[test]
+    fn a_new_token_validates_the_next_connection_once() {
+        let now = Instant::now();
+        let (config, client) = tls_pair();
+        let mut server = listening(config);
+        let (_, tokens) = handshake(&mut server, client, now);
+        assert_eq!(tokens.len(), 2);
+        assert_ne!(tokens[0], tokens[1]);
+
+        for (i, token) in tokens.iter().enumerate() {
+            let first = offer(&mut server, token, same_host(), QuicVersion::V1, 10 + i as u8);
+            assert!(first.remote_address_validated());
+            assert!(first.retry_local_cid.is_none(), "not a Retry");
+        }
+        // Replayed (section 8.1.4): as good as no token, so Retry applies.
+        let again = offer(&mut server, &tokens[0], same_host(), QuicVersion::V1, 20);
+        assert!(!again.remote_address_validated());
+    }
+
+    /// Section 8.1.3: what cannot be accepted is ignored, not punished.
+    #[test]
+    fn a_new_token_from_elsewhere_or_for_another_version_counts_for_nothing() {
+        let now = Instant::now();
+        let (config, client) = tls_pair();
+        let mut server = listening(config);
+        let (_, tokens) = handshake(&mut server, client, now);
+        let elsewhere: SocketAddr = "198.51.100.9:4433".parse().unwrap();
+        assert!(!offer(&mut server, &tokens[0], elsewhere, QuicVersion::V1, 10).remote_address_validated());
+        assert!(!offer(&mut server, &tokens[0], same_host(), QuicVersion::V2, 11).remote_address_validated());
+        assert!(!offer(&mut server, b"someone else's", same_host(), QuicVersion::V1, 12).remote_address_validated());
+    }
+
+    #[test]
+    fn a_server_told_to_send_no_tokens_sends_none() {
+        let (mut config, client) = tls_pair();
+        config.validation_tokens_sent = 0;
+        let (_, tokens) = handshake(&mut listening(config), client, Instant::now());
+        assert!(tokens.is_empty());
+    }
+
+    /// Servers given the same key accept each other's tokens.
+    #[test]
+    fn a_shared_token_key_lets_another_server_accept_the_token() {
+        let (mut config, client) = tls_pair();
+        config.token_key = [7; 32];
+        let (_, tokens) = handshake(&mut listening(config.clone()), client, Instant::now());
+        let (mut other, _) = tls_pair();
+        other.token_key = [7; 32];
+        assert!(offer(&mut listening(other), &tokens[0], same_host(), QuicVersion::V1, 10).remote_address_validated());
+        let (stranger, _) = tls_pair();
+        assert!(!offer(&mut listening(stranger), &tokens[1], same_host(), QuicVersion::V1, 11).remote_address_validated());
+    }
+
+    /// The listen hardening settings reach the transport.
+    #[test]
+    fn hardening_sets_token_lifetime_and_count() {
+        use crate::config::{apply_listen_hardening, QuicListenHardening, QuicServerConfig};
+        let mut server = Arc::new(QuicServerConfig::default());
+        let hardening = QuicListenHardening::high_security()
+            .validation_token_lifetime(Duration::from_secs(90))
+            .validation_tokens_sent(5);
+        apply_listen_hardening(&mut server, &hardening);
+        let transport = server.transport();
+        assert_eq!(transport.validation_token_lifetime, Duration::from_secs(90));
+        assert_eq!(transport.validation_tokens_sent, 5);
     }
 }

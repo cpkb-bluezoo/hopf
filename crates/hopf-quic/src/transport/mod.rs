@@ -14,6 +14,7 @@ pub mod quic_lb;
 pub mod recovery;
 pub mod stream;
 pub mod tls_bridge;
+pub(crate) mod token;
 pub mod types;
 pub mod varint;
 pub mod version;

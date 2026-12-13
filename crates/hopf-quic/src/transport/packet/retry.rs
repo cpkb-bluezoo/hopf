@@ -1,12 +1,8 @@
 // Copyright (C) 2026 Chris Burdess <dog@gnu.org>
 
-//! Retry packet, integrity tag (RFC 9001 §5.8), and AEAD Retry Token.
+//! Retry packet and integrity tag (RFC 9001 §5.8).
 
-use std::net::IpAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 
 use crate::transport::packet::long_header::{HEADER_FORM_LONG, FIXED_BIT, TYPE_RETRY};
 use crate::transport::types::ConnectionId;
@@ -14,9 +10,6 @@ use crate::transport::version::QuicVersion;
 
 /// Retry Integrity Tag length (RFC 9000 §17.2.5.1).
 pub const INTEGRITY_TAG_LEN: usize = 16;
-
-const TOKEN_NONCE_LEN: usize = 12;
-const TOKEN_GCM_TAG_LEN: usize = 16;
 
 /// Parsed Retry packet (RFC 9000 §17.2.5).
 #[derive(Debug, Clone)]
@@ -153,116 +146,9 @@ pub fn build_packet(
     packet
 }
 
-/// Generate a random 32-byte Retry Token sealing key.
-pub fn generate_token_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    let _ = SystemRandom::new().fill(&mut key);
-    key
-}
-
-/// Seal a Retry Token (Gumdrop scheme: AES-256-GCM, AAD = client IP).
-pub fn seal_token(
-    key: &[u8; 32],
-    version: QuicVersion,
-    original_dst_cid: &[u8],
-    client_ip: IpAddr,
-    issued_at: SystemTime,
-) -> Vec<u8> {
-    let mut nonce = [0u8; TOKEN_NONCE_LEN];
-    let _ = SystemRandom::new().fill(&mut nonce);
-
-    let issued_ms = issued_at
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    let mut plaintext = Vec::with_capacity(1 + original_dst_cid.len() + 8);
-    plaintext.push(original_dst_cid.len() as u8);
-    plaintext.extend_from_slice(original_dst_cid);
-    plaintext.extend_from_slice(&issued_ms.to_be_bytes());
-    // The version the Retry was sent in: the returning Initial must use the
-    // same one (RFC 9369 section 4.1 lets the server enforce this).
-    plaintext.extend_from_slice(&version.wire().to_be_bytes());
-
-    let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("token key"));
-    let aad = ip_aad(client_ip);
-    let tag = aead
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(&aad),
-            &mut plaintext,
-        )
-        .expect("token seal");
-    plaintext.extend_from_slice(tag.as_ref());
-
-    let mut token = Vec::with_capacity(TOKEN_NONCE_LEN + plaintext.len());
-    token.extend_from_slice(&nonce);
-    token.extend_from_slice(&plaintext);
-    token
-}
-
-/// Unseal and validate a Retry Token. Returns the original Destination CID.
-pub fn unseal_token(
-    key: &[u8; 32],
-    version: QuicVersion,
-    token: &[u8],
-    client_ip: IpAddr,
-    max_age: Duration,
-) -> Option<Vec<u8>> {
-    if token.len() < TOKEN_NONCE_LEN + TOKEN_GCM_TAG_LEN {
-        return None;
-    }
-    let mut nonce = [0u8; TOKEN_NONCE_LEN];
-    nonce.copy_from_slice(&token[..TOKEN_NONCE_LEN]);
-    let mut ciphertext = token[TOKEN_NONCE_LEN..].to_vec();
-    let aead = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
-    let aad = ip_aad(client_ip);
-    aead.open_in_place(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(&aad),
-        &mut ciphertext,
-    )
-    .ok()?;
-    let plain_len = ciphertext.len().checked_sub(TOKEN_GCM_TAG_LEN)?;
-    ciphertext.truncate(plain_len);
-
-    if ciphertext.is_empty() {
-        return None;
-    }
-    let dcid_len = ciphertext[0] as usize;
-    if ciphertext.len() < 1 + dcid_len + 8 + 4 {
-        return None;
-    }
-    let dcid = ciphertext[1..1 + dcid_len].to_vec();
-    let mut issued_bytes = [0u8; 8];
-    issued_bytes.copy_from_slice(&ciphertext[1 + dcid_len..1 + dcid_len + 8]);
-    let issued_ms = u64::from_be_bytes(issued_bytes);
-    let v = 1 + dcid_len + 8;
-    let token_version = u32::from_be_bytes([ciphertext[v], ciphertext[v + 1], ciphertext[v + 2], ciphertext[v + 3]]);
-    if token_version != version.wire() {
-        return None;
-    }
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    if now_ms.saturating_sub(issued_ms) > max_age.as_millis() as u64 {
-        return None;
-    }
-    Some(dcid)
-}
-
-fn ip_aad(ip: IpAddr) -> Vec<u8> {
-    match ip {
-        IpAddr::V4(v4) => v4.octets().to_vec(),
-        IpAddr::V6(v6) => v6.octets().to_vec(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     #[test]
     fn retry_wire_round_trip() {
@@ -294,37 +180,6 @@ mod tests {
         );
         let tag = integrity_tag(QuicVersion::V1, &[3; 8], &without);
         assert!(!verify_integrity(QuicVersion::V1, &[4; 8], &without, &tag));
-    }
-
-    #[test]
-    fn token_seal_unseal_round_trip() {
-        let key = generate_token_key();
-        let odcid = [7u8; 8];
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let token = seal_token(&key, QuicVersion::V1, &odcid, ip, SystemTime::now());
-        let recovered = unseal_token(&key, QuicVersion::V1, &token, ip, Duration::from_secs(30)).unwrap();
-        assert_eq!(recovered, odcid);
-    }
-
-    #[test]
-    fn token_rejects_wrong_ip() {
-        let key = generate_token_key();
-        let odcid = [7u8; 8];
-        let token = seal_token(
-            &key,
-            QuicVersion::V1,
-            &odcid,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            SystemTime::now(),
-        );
-        assert!(unseal_token(
-            &key,
-            QuicVersion::V1,
-            &token,
-            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
-            Duration::from_secs(30)
-        )
-        .is_none());
     }
 
     fn hex(s: &str) -> Vec<u8> {
@@ -359,16 +214,5 @@ mod tests {
         // A tag made for one version does not verify under the other.
         let p = parse(&hex(v2::RETRY_PACKET)).unwrap();
         assert!(!verify_integrity(QuicVersion::V1, &odcid, &p.without_tag, &p.tag));
-    }
-
-    /// RFC 9369 section 4.1: a server may bind the Retry token to the
-    /// version so a client cannot switch versions on the returning Initial.
-    #[test]
-    fn a_token_is_only_valid_for_the_version_it_was_issued_in() {
-        let key = generate_token_key();
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let token = seal_token(&key, QuicVersion::V2, &[7; 8], ip, SystemTime::now());
-        assert!(unseal_token(&key, QuicVersion::V2, &token, ip, Duration::from_secs(30)).is_some());
-        assert!(unseal_token(&key, QuicVersion::V1, &token, ip, Duration::from_secs(30)).is_none());
     }
 }

@@ -279,6 +279,9 @@ pub enum ConnectionEvent {
     /// stateless reset token (RFC 9000 section 5.1.1), answering
     /// [`EndpointEvent::NeedConnectionIds`].
     LocalConnectionIds(Vec<(ConnectionId, [u8; 16])>),
+    /// Address validation tokens to hand the client in NEW_TOKEN frames,
+    /// answering [`EndpointEvent::NeedNewTokens`].
+    NewTokens(Vec<Bytes>),
 }
 
 /// Event from connection → endpoint.
@@ -288,6 +291,14 @@ pub enum EndpointEvent {
     NeedConnectionIds(usize),
     /// The peer retired this local connection ID: stop routing on it.
     RetireConnectionId(ConnectionId),
+    /// Seal tokens with which the client at `client_ip` can prove its
+    /// address on a later connection in `version`.
+    NeedNewTokens {
+        /// The client's validated address.
+        client_ip: std::net::IpAddr,
+        /// The version this connection speaks.
+        version: crate::transport::version::QuicVersion,
+    },
 }
 
 /// Pending server connection before accept/retry.

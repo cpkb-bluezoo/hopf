@@ -11,6 +11,11 @@ use crate::transport::types::StreamId;
 /// Frame payload that can be retransmitted after loss detection.
 #[derive(Debug, Clone)]
 pub enum RecoverableFrame {
+    /// NEW_TOKEN frame, sent again if lost (RFC 9000 section 13.3).
+    NewToken {
+        /// The token.
+        token: Bytes,
+    },
     /// CRYPTO frame at a fixed offset.
     Crypto {
         /// CRYPTO stream offset.
