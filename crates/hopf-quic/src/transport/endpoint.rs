@@ -54,6 +54,10 @@ pub struct ServerConfig {
     /// QUIC versions this listener accepts; also what a Version Negotiation
     /// packet offers. Default: every version this stack speaks.
     pub versions: Vec<QuicVersion>,
+    /// Whether clients may actively migrate (RFC 9000 section 9). `false`
+    /// sends the disable_active_migration transport parameter. Default:
+    /// `true`.
+    pub allow_migration: bool,
 }
 
 impl ServerConfig {
@@ -73,6 +77,7 @@ impl ServerConfig {
             congestion: CongestionAlgorithm::default(),
             cid_generator: None,
             versions: QuicVersion::ALL.to_vec(),
+            allow_migration: true,
         }
     }
 }
@@ -426,6 +431,7 @@ impl Endpoint {
             server.keep_alive_interval,
             server.flow.clone(),
             server.congestion,
+            server.allow_migration,
         );
         let handle = self.alloc_handle();
         self.cids.insert(local_cid, handle);
@@ -703,6 +709,34 @@ mod tests {
     fn accept(ep: &mut Endpoint) -> (ConnectionHandle, ConnectionId) {
         let (h, conn) = ep.accept(incoming(true, None), Instant::now(), &mut Vec::new(), None).unwrap();
         (h, conn.local_cid().clone())
+    }
+
+    /// Whether a connection accepted under `server` advertises
+    /// disable_active_migration.
+    fn advertises_no_migration(server: &crate::config::QuicServerConfig) -> bool {
+        let mut ep = Endpoint::new(EndpointConfig::default(), Some(server.transport()), false, None);
+        let (_, conn) = ep.accept(incoming(true, None), Instant::now(), &mut Vec::new(), None).unwrap();
+        conn.local_transport_parameters().disable_active_migration
+    }
+
+    /// The migration option (set directly or through listen hardening)
+    /// decides the disable_active_migration transport parameter.
+    #[test]
+    fn the_migration_option_drives_disable_active_migration() {
+        use crate::config::{apply_listen_hardening, QuicListenHardening, QuicServerConfig};
+
+        let mut server = QuicServerConfig::default();
+        assert!(!advertises_no_migration(&server), "allowed unless turned off");
+        server.migration(false);
+        assert!(advertises_no_migration(&server));
+        server.migration(true);
+        assert!(!advertises_no_migration(&server));
+
+        for (hardening, disabled) in [(QuicListenHardening::high_security(), true), (QuicListenHardening::permissive(), false)] {
+            let mut server = Arc::new(QuicServerConfig::default());
+            apply_listen_hardening(&mut server, &hardening);
+            assert_eq!(advertises_no_migration(&server), disabled, "{hardening:?}");
+        }
     }
 
     /// The Initial-response source CID is a QUIC-LB CID naming this backend.

@@ -29,7 +29,6 @@ pub struct QuicServerConfig {
     pub(crate) inner: TransportServerConfig,
     /// Stored hardening knobs (applied by driver / ignored for echo).
     pub(crate) max_incoming: Option<usize>,
-    pub(crate) migration: Option<bool>,
     /// Placeholder validation token settings (echo milestone).
     pub validation_token: ValidationTokenConfig,
 }
@@ -40,7 +39,6 @@ impl QuicServerConfig {
         Self {
             inner: TransportServerConfig::new(handshake),
             max_incoming: None,
-            migration: None,
             validation_token: ValidationTokenConfig,
         }
     }
@@ -93,9 +91,12 @@ impl QuicServerConfig {
         }
     }
 
-    /// Migration flag.
-    pub fn migration(&mut self, m: bool) {
-        self.migration = Some(m);
+    /// Whether clients may actively migrate to another address (RFC 9000
+    /// section 9). `false` sends the disable_active_migration transport
+    /// parameter; a client's address changing under it (NAT rebinding) is
+    /// followed either way. Default: `true`.
+    pub fn migration(&mut self, allow: bool) {
+        self.inner.allow_migration = allow;
     }
 
     /// Validation token config (no-op for echo).

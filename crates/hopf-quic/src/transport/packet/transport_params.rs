@@ -76,7 +76,7 @@ impl Default for TransportParameters {
             max_udp_payload_size: 1452,
             ack_delay_exponent: 3,
             max_ack_delay: 25,
-            disable_active_migration: true,
+            disable_active_migration: false,
             active_connection_id_limit: 2,
             initial_src_cid: None,
             original_dst_cid: None,
@@ -354,6 +354,13 @@ fn decode_version_information(value: &[u8]) -> Option<VersionInformation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 9000 section 18.2: a peer that omits disable_active_migration
+    /// allows active migration.
+    #[test]
+    fn an_absent_disable_active_migration_means_migration_is_allowed() {
+        assert!(!TransportParameters::decode(&[]).unwrap().disable_active_migration);
+    }
 
     #[test]
     fn round_trip() {

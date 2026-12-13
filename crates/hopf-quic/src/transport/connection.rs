@@ -626,6 +626,7 @@ impl Connection {
         keep_alive_interval: Option<Duration>,
         flow: FlowControlLimits,
         congestion: CongestionAlgorithm,
+        allow_migration: bool,
     ) -> Self {
         // RFC 9368 section 3: the server's Available Versions are its
         // deployment's versions; the Chosen Version is the one in use.
@@ -638,6 +639,7 @@ impl Connection {
                 available: server_versions.iter().map(|v| v.wire()).collect(),
             }),
             max_datagram_frame_size,
+            disable_active_migration: !allow_migration,
             ..Default::default()
         };
         if let Some(d) = max_idle_timeout {
@@ -851,6 +853,12 @@ impl Connection {
             return;
         }
         self.qlog_emit(CONNECTION_CLOSED, build_connection_closed(trigger));
+    }
+
+    /// The transport parameters we advertised.
+    #[cfg(test)]
+    pub(crate) fn local_transport_parameters(&self) -> &TransportParameters {
+        &self.local_tp
     }
 
     /// Peer address.
@@ -3889,6 +3897,7 @@ mod tests {
             None,
             FlowControlLimits::default(),
             CongestionAlgorithm::default(),
+            true,
         )
     }
 
@@ -5768,6 +5777,7 @@ mod tests {
             None,
             FlowControlLimits::default(),
             CongestionAlgorithm::default(),
+            true,
         );
         conn.spaces[2].secrets = Some(test_secrets());
         conn.loss.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
@@ -6037,6 +6047,13 @@ mod tests {
         assert!(to_new > 0, "no probe sent to the new address");
         assert!(to_new <= 3 * small.len(), "{to_new} bytes sent to a path that sent {}", small.len());
         assert!(challenge_sent_to(&out, new_addr).is_some());
+    }
+
+    /// disable_active_migration restricts the peer's migration to the
+    /// address used in the handshake; a client has no reason to send it.
+    #[test]
+    fn a_client_does_not_disable_active_migration() {
+        assert!(!test_client(Instant::now()).local_transport_parameters().disable_active_migration);
     }
 
     /// RFC 9000 section 9.6: a client offered a preferred_address moves to
