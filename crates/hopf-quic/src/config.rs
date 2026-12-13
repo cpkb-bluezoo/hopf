@@ -2,6 +2,7 @@
 
 //! QUIC TLS / listen / dial configuration.
 
+use crate::token_store::TokenStore;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -175,6 +176,18 @@ impl QuicClientConfig {
         if !versions.is_empty() {
             self.inner.versions = versions.to_vec();
         }
+    }
+
+    /// Where to keep the address validation tokens servers send, to present
+    /// on later connections so that a server need not demand a Retry round
+    /// trip (RFC 9000 section 8.1.3). By default each configuration has its
+    /// own [`MemoryTokenStore`](crate::MemoryTokenStore), shared with its
+    /// clones; `None` keeps and sends none.
+    ///
+    /// A token lets the server link the connection presenting it to the one
+    /// that issued it, even from a new address. Each is presented once.
+    pub fn token_store(&mut self, store: Option<Arc<dyn TokenStore>>) {
+        self.inner.token_store = store;
     }
 
     /// Apply transport options (no-op storage for echo — defaults used).

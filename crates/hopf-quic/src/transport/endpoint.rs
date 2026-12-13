@@ -2,6 +2,7 @@
 
 //! QUIC endpoint: CID demux, connect, accept, Retry.
 
+use crate::token_store::{MemoryTokenStore, TokenStore};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -136,6 +137,9 @@ pub struct ClientConfig {
     pub flow: FlowControlLimits,
     /// Congestion control algorithm (CUBIC by default).
     pub congestion: CongestionAlgorithm,
+    /// Where address validation tokens are kept between connections
+    /// (`None` = none are kept or sent).
+    pub token_store: Option<Arc<dyn TokenStore>>,
 }
 
 impl ClientConfig {
@@ -152,6 +156,7 @@ impl ClientConfig {
             keep_alive_interval: None,
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
+            token_store: Some(Arc::new(MemoryTokenStore::new())),
         }
     }
 }
@@ -246,7 +251,7 @@ impl Endpoint {
     ) -> Result<(ConnectionHandle, Connection), ConnectError> {
         let local_cid = self.new_local_cid();
         let initial_dcid = ConnectionId::random(8);
-        let conn = Connection::new_client(
+        let mut conn = Connection::new_client(
             now,
             remote,
             server_name,
@@ -263,6 +268,9 @@ impl Endpoint {
             config.flow.clone(),
             config.congestion,
         );
+        if let Some(store) = config.token_store {
+            conn.use_token_store(store);
+        }
         let handle = self.alloc_handle();
         self.cids.insert(local_cid, handle);
         self.client_handle = Some(handle);
@@ -1281,5 +1289,52 @@ mod tests {
         assert!(pem.len() > 16_000, "the certificate is only {} bytes", pem.len());
         let client = crate::config::client_config_for_pem_bytes(&pem, &[b"test"]).unwrap();
         handshake(&mut listening(server.transport()), client.transport(), Instant::now());
+    }
+
+    /// Whether the server takes the first datagram of a new connection as
+    /// coming from a validated address.
+    fn validated_at_once(server: &mut Endpoint, client: ClientConfig) -> bool {
+        let now = Instant::now();
+        let (_, mut conn) = endpoint(false).connect(now, client, remote(), "localhost").unwrap();
+        let first = datagrams(&mut conn, now).remove(0);
+        match server.handle(now, remote(), None, None, first, &mut Vec::new()) {
+            Some(DatagramEvent::NewConnection(incoming)) => incoming.remote_address_validated(),
+            other => panic!("no connection offered: {other:?}"),
+        }
+    }
+
+    /// RFC 9000 section 8.1.3: the client presents a token it was given, so a
+    /// server that demands address validation accepts it without Retry.
+    #[test]
+    fn a_stored_token_spares_the_next_connection_a_retry() {
+        let (config, client) = tls_pair();
+        let mut server = listening(config);
+        assert!(!validated_at_once(&mut server, client.clone()), "validated with no token");
+        handshake_over(Path { retry: true, reorder: false }, &mut server, client.clone(), Instant::now());
+        assert!(validated_at_once(&mut server, client));
+    }
+
+    /// A token a server does not know counts for nothing, and a large one
+    /// still leaves a first flight that fits, with or without a Retry to
+    /// replace it.
+    #[test]
+    fn a_large_stored_token_leaves_a_valid_first_flight() {
+        for path in [Path::default(), Path { retry: true, reorder: false }] {
+            let (config, mut client) = tls_pair();
+            let store = Arc::new(MemoryTokenStore::new());
+            store.insert("localhost", QuicVersion::V1, Bytes::from(vec![7; 900]));
+            client.token_store = Some(store);
+            handshake_over(path, &mut listening(config), large_hello(client), Instant::now());
+        }
+    }
+
+    /// A client told to keep no tokens presents none.
+    #[test]
+    fn a_client_with_no_token_store_is_not_validated_at_once() {
+        let (config, mut client) = tls_pair();
+        client.token_store = None;
+        let mut server = listening(config);
+        handshake(&mut server, client.clone(), Instant::now());
+        assert!(!validated_at_once(&mut server, client));
     }
 }

@@ -22,6 +22,7 @@ mod qlog_transport;
 mod path;
 mod runtime_ext;
 mod stream;
+mod token_store;
 mod udp;
 
 pub use crypto::{
@@ -61,6 +62,7 @@ pub use path::QuicDatagramPath;
 pub use runtime_ext::RuntimeQuicExt;
 pub use stream::QuicStreamEndpoint;
 pub use transport::types::StreamId;
+pub use token_store::{MemoryTokenStore, TokenStore};
 pub use hopf_core::VERSION;
 
 /// ALPN protocol identifier for HTTP/3.

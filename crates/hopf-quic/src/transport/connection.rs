@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::qlog::QlogSink;
+use crate::token_store::TokenStore;
 use crate::qlog_events::{INITIATOR_LOCAL, INITIATOR_REMOTE};
 use crate::qlog_transport::{
     self, build_connection_closed, build_connection_started, build_packet_lost,
@@ -145,6 +146,14 @@ impl Space {
         Some(KeyPair::from_traffic_secrets(version, side, self.aead, c, s))
     }
 }
+
+/// The largest stored token a client sends: more would leave too little room
+/// in the datagram for the ClientHello.
+const MAX_SENT_TOKEN_LEN: usize = 900;
+
+/// How many of a server's tokens a client remembers having been given, to
+/// tell a repeated NEW_TOKEN from a new one.
+const REMEMBERED_TOKENS: usize = 16;
 
 /// The client-side constructor arguments a version restart replays.
 #[derive(Clone)]
@@ -284,8 +293,13 @@ pub struct Connection {
     rx_dcid: Option<ConnectionId>,
     /// The packet being built carries paced stream data: charge the pacer.
     pacing_charge: bool,
-    /// Token for Initial (usually empty; set after Retry).
+    /// Token for Initial: from the store, or from a Retry, which replaces it.
     token: Vec<u8>,
+    /// Client: where the server's NEW_TOKEN tokens go.
+    token_store: Option<Arc<dyn TokenStore>>,
+    /// Client: tokens already received, so that a retransmitted NEW_TOKEN
+    /// does not leave one to be presented twice.
+    tokens_seen: VecDeque<Bytes>,
     /// Short-header CID length (peer's CID length we send to).
     short_cid_len: usize,
     /// Client: already processed one Retry.
@@ -597,6 +611,8 @@ impl Connection {
             pacing_charge: false,
             flow,
             token: Vec::new(),
+            token_store: None,
+            tokens_seen: VecDeque::new(),
             short_cid_len: initial_dcid.len(),
             retry_processed: false,
             server_packet_processed: false,
@@ -760,6 +776,8 @@ impl Connection {
             pacing_charge: false,
             flow,
             token: Vec::new(),
+            token_store: None,
+            tokens_seen: VecDeque::new(),
             short_cid_len: 0,
             retry_processed: false,
             server_packet_processed: false,
@@ -1547,7 +1565,38 @@ impl Connection {
             ctx.congestion,
         );
         fresh.reacted_to_version_negotiation = true;
+        if let Some(store) = self.token_store.take() {
+            fresh.use_token_store(store);
+        }
         *self = fresh;
+    }
+
+    /// Client: present a token `store` holds for this server, and keep there
+    /// the ones it sends. Call before the first flight is sent.
+    pub(crate) fn use_token_store(&mut self, store: Arc<dyn TokenStore>) {
+        if let Some(ctx) = &self.client_restart {
+            if let Some(token) = store.take(&ctx.server_name, self.version) {
+                if token.len() <= MAX_SENT_TOKEN_LEN {
+                    self.token = token.to_vec();
+                }
+            }
+        }
+        self.token_store = Some(store);
+    }
+
+    /// Client: keep a NEW_TOKEN token for a later connection.
+    fn store_new_token(&mut self, token: Bytes) {
+        let (Some(store), Some(ctx)) = (&self.token_store, &self.client_restart) else {
+            return;
+        };
+        if self.tokens_seen.contains(&token) {
+            return;
+        }
+        if self.tokens_seen.len() == REMEMBERED_TOKENS {
+            self.tokens_seen.pop_front();
+        }
+        self.tokens_seen.push_back(token.clone());
+        store.insert(&ctx.server_name, self.version, token);
     }
 
     fn handle_retry_packet(&mut self, data: &[u8]) -> usize {
@@ -1831,12 +1880,16 @@ impl Connection {
                         .push_back(Event::Stream(StreamEvent::Available { dir: Dir::Uni }));
                 }
             }
-            Frame::NewToken { .. } => {
-                // RFC 9000 section 19.7: only a server issues tokens. A
-                // client has no use for one yet: address validation on a
-                // later connection is not implemented.
-                if self.side == Side::Server {
+            Frame::NewToken { token } => {
+                // RFC 9000 section 12.4: 1-RTT packets only, so that nobody
+                // can plant a token with keys derived from the handshake.
+                // Section 19.7: only a server issues them.
+                if space != SpaceId::Data {
+                    self.fail_transport(PROTOCOL_VIOLATION, "NEW_TOKEN outside 1-RTT");
+                } else if self.side == Side::Server {
                     self.fail_transport(PROTOCOL_VIOLATION, "NEW_TOKEN from a client");
+                } else {
+                    self.store_new_token(token);
                 }
             }
             Frame::NewConnectionId { seq, retire_prior_to, cid, reset_token } => {
@@ -5656,6 +5709,70 @@ mod tests {
         writer::ack(&mut ack, 0, &[(first_again, conn.spaces[0].next_pn - 1)]);
         conn.on_decrypted(SpaceId::Initial, 0, &ack, later + Duration::from_millis(100));
         assert!(conn.path.recovery.congestion().congestion_window() >= window);
+    }
+
+    fn store_holding(version: QuicVersion, token: &[u8]) -> Arc<crate::MemoryTokenStore> {
+        let store = Arc::new(crate::MemoryTokenStore::new());
+        store.insert("localhost", version, Bytes::copy_from_slice(token));
+        store
+    }
+
+    /// Section 8.1.3: the token goes in the client's Initial, unless it is so
+    /// large that the ClientHello would not fit beside it.
+    #[test]
+    fn a_client_sends_a_stored_token_that_leaves_room() {
+        for (len, sent) in [(MAX_SENT_TOKEN_LEN, MAX_SENT_TOKEN_LEN), (MAX_SENT_TOKEN_LEN + 1, 0)] {
+            let mut conn = test_client(Instant::now());
+            conn.use_token_store(store_holding(QuicVersion::V1, &vec![7; len]));
+            assert_eq!(conn.token.len(), sent);
+        }
+    }
+
+    /// Section 19.7: a retransmitted NEW_TOKEN repeats a token, which must not
+    /// then be presented twice.
+    #[test]
+    fn a_client_keeps_each_new_token_once() {
+        let now = Instant::now();
+        let store = Arc::new(crate::MemoryTokenStore::new());
+        let mut conn = test_client(now);
+        conn.use_token_store(store.clone());
+        let frame = || Frame::NewToken { token: Bytes::from_static(b"one") };
+        conn.handle_frame(SpaceId::Data, frame(), now);
+        assert_eq!(store.take("localhost", QuicVersion::V1), Some(Bytes::from_static(b"one")));
+        conn.handle_frame(SpaceId::Data, frame(), now);
+        assert_eq!(store.take("localhost", QuicVersion::V1), None);
+    }
+
+    /// Section 12.4: Initial and Handshake keys do not prove who sent a
+    /// packet, so a token in one is refused and not kept.
+    #[test]
+    fn a_new_token_outside_1rtt_is_refused() {
+        for space in [SpaceId::Initial, SpaceId::Handshake] {
+            let now = Instant::now();
+            let store = Arc::new(crate::MemoryTokenStore::new());
+            let mut conn = test_client(now);
+            conn.use_token_store(store.clone());
+            conn.handle_frame(space, Frame::NewToken { token: Bytes::from_static(b"planted") }, now);
+            assert!(conn.closed, "{space:?}");
+            assert_eq!(store.take("localhost", QuicVersion::V1), None);
+        }
+    }
+
+    /// RFC 9369 section 5: after Version Negotiation the new first flight
+    /// carries a token of the new version, not the old one.
+    #[test]
+    fn a_restarted_client_presents_a_token_of_the_new_version() {
+        let now = Instant::now();
+        let store = store_holding(QuicVersion::V1, b"first");
+        store.insert("localhost", QuicVersion::V2, Bytes::from_static(b"second"));
+        let mut conn = test_client(now);
+        conn.client_versions = vec![QuicVersion::V1, QuicVersion::V2];
+        conn.use_token_store(store);
+        assert_eq!(conn.token, b"first");
+        let vn = version_negotiation_packet(conn.local_cid.as_slice(), conn.initial_dcid.as_slice(), &[QuicVersion::V2.wire()]);
+        conn.handle_datagram_from(now, conn.path.remote, &vn);
+        assert_eq!(conn.version, QuicVersion::V2);
+        assert_eq!(conn.token, b"second");
     }
 
     /// RFC 9000 section 19.7: a client must not send NEW_TOKEN.

@@ -19,9 +19,8 @@ and graceful stream FIN still use `disconnected`.
 in-tree in `hopf-http` on top of this crate. Retry, GSO, 0-RTT/early data,
 QUIC version 2 (RFC 9369), version negotiation, and QUIC-LB connection IDs
 are all implemented, as is server-side connection migration. Remaining gaps:
-a client cannot migrate to a new local address of its own accord, a server
-cannot offer a `preferred_address`, and a client does not yet keep or send the
-`NEW_TOKEN` tokens a server gives it. See
+a client cannot migrate to a new local address of its own accord, and a server
+cannot offer a `preferred_address`. See
 [docs/quic-h3.html#implementation-status](../../docs/quic-h3.html#implementation-status)
 and [docs/conformance.html#quic](../../docs/conformance.html#quic) for the
 full row-by-row detail.
