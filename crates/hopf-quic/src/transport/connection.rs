@@ -147,6 +147,38 @@ impl Space {
     }
 }
 
+/// RFC 9000 sections 12.4 (table 3) and 12.5, and RFC 9221 section 4: whether
+/// `frame` may arrive in a packet of this type. Initial and Handshake keys do
+/// not show who sent a packet, so those types carry only what the handshake
+/// needs.
+fn frame_permitted(frame: &Frame, space: SpaceId, zero_rtt: bool) -> bool {
+    let application = space == SpaceId::Data;
+    let one_rtt = application && !zero_rtt;
+    match frame {
+        Frame::Padding { .. } | Frame::Ping => true,
+        Frame::ConnectionClose { application: false, .. } => true,
+        Frame::Ack { .. } | Frame::Crypto { .. } => !zero_rtt,
+        Frame::NewToken { .. }
+        | Frame::PathResponse { .. }
+        | Frame::RetireConnectionId { .. }
+        | Frame::HandshakeDone => one_rtt,
+        Frame::Stream { .. }
+        | Frame::ResetStream { .. }
+        | Frame::StopSending { .. }
+        | Frame::MaxData { .. }
+        | Frame::MaxStreamData { .. }
+        | Frame::MaxStreamsBidi { .. }
+        | Frame::MaxStreamsUni { .. }
+        | Frame::DataBlocked { .. }
+        | Frame::StreamDataBlocked { .. }
+        | Frame::StreamsBlocked { .. }
+        | Frame::NewConnectionId { .. }
+        | Frame::PathChallenge { .. }
+        | Frame::Datagram { .. }
+        | Frame::ConnectionClose { application: true, .. } => application,
+    }
+}
+
 /// The largest stored token a client sends: more would leave too little room
 /// in the datagram for the ClientHello.
 const MAX_SENT_TOKEN_LEN: usize = 900;
@@ -1438,6 +1470,11 @@ impl Connection {
         if data.len() < packet_len {
             return data.len();
         }
+        // RFC 9001 section 5.6: only a client sends 0-RTT. A client's early key
+        // opens its own packets, so an echo of one must not get that far.
+        if prefix.packet_type == TYPE_0RTT && self.side == Side::Client {
+            return packet_len;
+        }
         let mut packet = data[..packet_len].to_vec();
         // 0-RTT uses client early secret (server decrypts with remote = early).
         let (remote_keys, is_0rtt) = if prefix.packet_type == TYPE_0RTT {
@@ -1486,11 +1523,10 @@ impl Connection {
                 }
             }
         }
-        let _ = is_0rtt;
         if self.side == Side::Client {
             self.server_packet_processed = true;
         }
-        self.on_decrypted(space, full_pn, &payload, now);
+        self.on_decrypted(space, is_0rtt, full_pn, &payload, now);
         // RFC 9001 section 4.9.1: a server discards Initial keys when it
         // first successfully processes a Handshake packet, which also
         // validates the client's address (RFC 9000 section 8.1).
@@ -1691,11 +1727,13 @@ impl Connection {
             return data.len();
         };
         payload.truncate(plain_len);
-        self.on_decrypted(SpaceId::Data, full_pn, &payload, now);
+        self.on_decrypted(SpaceId::Data, false, full_pn, &payload, now);
         data.len()
     }
 
-    fn on_decrypted(&mut self, space: SpaceId, pn: u64, payload: &[u8], now: Instant) {
+    /// Act on the frames of a packet that decrypted. `zero_rtt` tells a 0-RTT
+    /// packet from a 1-RTT one, which share `SpaceId::Data`.
+    fn on_decrypted(&mut self, space: SpaceId, zero_rtt: bool, pn: u64, payload: &[u8], now: Instant) {
         {
             let sp = self.space_mut(space);
             if sp.largest_received.is_none_or(|l| pn > l) {
@@ -1714,6 +1752,11 @@ impl Connection {
             let pt = space_packet_type(space, false);
             let data = build_packet_received(pt, pn, payload.len(), &frames);
             self.qlog_emit(PACKET_RECEIVED, data);
+        }
+        // Checked before any of them is acted on.
+        if !frames.iter().all(|f| frame_permitted(f, space, zero_rtt)) {
+            self.fail_transport(PROTOCOL_VIOLATION, "frame not permitted in this packet type");
+            return;
         }
         // RFC 9000 §13.2.1: ACK/PADDING-only packets are not ack-eliciting —
         // ACKing them creates an infinite ACK loop.
@@ -1881,12 +1924,8 @@ impl Connection {
                 }
             }
             Frame::NewToken { token } => {
-                // RFC 9000 section 12.4: 1-RTT packets only, so that nobody
-                // can plant a token with keys derived from the handshake.
-                // Section 19.7: only a server issues them.
-                if space != SpaceId::Data {
-                    self.fail_transport(PROTOCOL_VIOLATION, "NEW_TOKEN outside 1-RTT");
-                } else if self.side == Side::Server {
+                // RFC 9000 section 19.7: only a server issues tokens.
+                if self.side == Side::Server {
                     self.fail_transport(PROTOCOL_VIOLATION, "NEW_TOKEN from a client");
                 } else {
                     self.store_new_token(token);
@@ -5450,7 +5489,7 @@ mod tests {
         let id = conn.open_bi().expect("stream");
         let mut payload = raw_new_connection_id();
         writer::stream(&mut payload, id, 0, b"hello", false);
-        conn.on_decrypted(SpaceId::Data, 5, &payload, now);
+        conn.on_decrypted(SpaceId::Data, false, 5, &payload, now);
         let (data, _) = conn.read_stream(id, usize::MAX).unwrap();
         assert_eq!(data.as_ref(), b"hello", "stream data lost with the packet");
         let out = drain_frames(&mut conn, now);
@@ -5465,7 +5504,7 @@ mod tests {
         let mut conn = test_client(now);
         let mut payload = Vec::new();
         varint::encode(0x21, &mut payload);
-        conn.on_decrypted(SpaceId::Data, 1, &payload, now);
+        conn.on_decrypted(SpaceId::Data, false, 1, &payload, now);
         assert_eq!(closed_with(&mut conn), Some(0x07), "FRAME_ENCODING_ERROR");
     }
 
@@ -5623,7 +5662,7 @@ mod tests {
         conn.pto_ping_pending[space_index(SpaceId::Initial)] = true;
         let probe = drain_to(&mut conn, now);
         assert!(!probe.is_empty(), "no probe");
-        conn.on_decrypted(SpaceId::Initial, 0, &ping_frame(), now);
+        conn.on_decrypted(SpaceId::Initial, false, 0, &ping_frame(), now);
         let ack = drain_to(&mut conn, now);
         assert!(ack.iter().any(|(_, _, fr)| fr.iter().any(|f| matches!(f, Frame::Ack { .. }))), "no ACK: {ack:?}");
         for (_, size, _) in probe.iter().chain(&ack) {
@@ -5652,7 +5691,7 @@ mod tests {
         drain_to(conn, now);
         let mut ack = Vec::new();
         writer::ack(&mut ack, 0, &[(0, conn.spaces[0].next_pn - 1)]);
-        conn.on_decrypted(SpaceId::Initial, 0, &ack, now);
+        conn.on_decrypted(SpaceId::Initial, false, 0, &ack, now);
         assert!(drain_to(conn, now).is_empty());
         let deadline = conn.poll_timeout().expect("no timer");
         conn.handle_timeout(deadline);
@@ -5707,8 +5746,79 @@ mod tests {
         // The server acknowledges everything that was sent again.
         let mut ack = Vec::new();
         writer::ack(&mut ack, 0, &[(first_again, conn.spaces[0].next_pn - 1)]);
-        conn.on_decrypted(SpaceId::Initial, 0, &ack, later + Duration::from_millis(100));
+        conn.on_decrypted(SpaceId::Initial, false, 0, &ack, later + Duration::from_millis(100));
         assert!(conn.path.recovery.congestion().congestion_window() >= window);
+    }
+
+    /// RFC 9000 section 12.4, table 3: every frame type against every packet
+    /// type.
+    #[test]
+    fn frames_are_accepted_only_in_the_packet_types_that_may_carry_them() {
+        // Initial, Handshake, 0-RTT, 1-RTT.
+        let packets = [(SpaceId::Initial, false), (SpaceId::Handshake, false), (SpaceId::Data, true), (SpaceId::Data, false)];
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("PADDING", &[0x00], "IH01"),
+            ("PING", &[0x01], "IH01"),
+            ("ACK", &[0x02, 0, 0, 0, 0], "IH-1"),
+            ("RESET_STREAM", &[0x04, 0, 0, 0], "--01"),
+            ("STOP_SENDING", &[0x05, 0, 0], "--01"),
+            ("CRYPTO", &[0x06, 0, 1, 0], "IH-1"),
+            ("NEW_TOKEN", &[0x07, 1, 0], "---1"),
+            ("STREAM", &[0x0f, 0, 0, 0], "--01"),
+            ("MAX_DATA", &[0x10, 0], "--01"),
+            ("MAX_STREAM_DATA", &[0x11, 0, 0], "--01"),
+            ("MAX_STREAMS bidi", &[0x12, 0], "--01"),
+            ("MAX_STREAMS uni", &[0x13, 0], "--01"),
+            ("DATA_BLOCKED", &[0x14, 0], "--01"),
+            ("STREAM_DATA_BLOCKED", &[0x15, 0, 0], "--01"),
+            ("STREAMS_BLOCKED", &[0x16, 0], "--01"),
+            ("NEW_CONNECTION_ID", &[0x18, 1, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "--01"),
+            ("RETIRE_CONNECTION_ID", &[0x19, 0], "---1"),
+            ("PATH_CHALLENGE", &[0x1a, 0, 0, 0, 0, 0, 0, 0, 0], "--01"),
+            ("PATH_RESPONSE", &[0x1b, 0, 0, 0, 0, 0, 0, 0, 0], "---1"),
+            ("CONNECTION_CLOSE transport", &[0x1c, 0, 0, 0], "IH01"),
+            ("CONNECTION_CLOSE application", &[0x1d, 0, 0], "--01"),
+            ("HANDSHAKE_DONE", &[0x1e], "---1"),
+            ("DATAGRAM", &[0x31, 0], "--01"),
+        ];
+        for (name, bytes, allowed) in cases {
+            let frames = parse_all(bytes).unwrap_or_else(|_| panic!("{name} does not parse"));
+            assert_eq!(frames.len(), 1, "{name}");
+            for ((space, zero_rtt), may) in packets.iter().zip(allowed.chars()) {
+                assert_eq!(
+                    frame_permitted(&frames[0], *space, *zero_rtt),
+                    may != '-',
+                    "{name} in {space:?}, 0-RTT {zero_rtt}"
+                );
+            }
+        }
+    }
+
+    /// RFC 9001 section 5.6: only a client sends 0-RTT, so one has no use for
+    /// a 0-RTT packet. Its early key would open its own, so an echo of what it
+    /// sent would read as the server's data.
+    #[test]
+    fn a_client_discards_0rtt_packets() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        conn.spaces[2].secrets = None;
+        conn.early_secret = Some(TrafficSecret::from_bytes([0x42; 32]));
+        let id = conn.open_bi().expect("stream");
+        conn.write_stream(id, b"early-payload").unwrap();
+        let mut echo = None;
+        let mut buf = Vec::new();
+        while conn.poll_transmit(now, &mut buf).is_some() {
+            if long_header::parse_prefix(&buf).is_some_and(|p| p.packet_type == TYPE_0RTT) {
+                echo = Some(buf.clone());
+            }
+        }
+        let echo = echo.expect("a 0-RTT packet");
+        while conn.poll().is_some() {}
+
+        conn.handle_datagram_from(now, conn.path.remote, &echo);
+        assert!(conn.poll().is_none(), "the client acted on its own packet");
+        assert!(conn.spaces[2].pending_ack.is_empty());
+        assert!(!conn.closed);
     }
 
     fn store_holding(version: QuicVersion, token: &[u8]) -> Arc<crate::MemoryTokenStore> {
@@ -5752,7 +5862,9 @@ mod tests {
             let store = Arc::new(crate::MemoryTokenStore::new());
             let mut conn = test_client(now);
             conn.use_token_store(store.clone());
-            conn.handle_frame(space, Frame::NewToken { token: Bytes::from_static(b"planted") }, now);
+            let mut frame = Vec::new();
+            writer::new_token(&mut frame, b"planted");
+            conn.on_decrypted(space, false, 0, &frame, now);
             assert!(conn.closed, "{space:?}");
             assert_eq!(store.take("localhost", QuicVersion::V1), None);
         }
@@ -6023,7 +6135,7 @@ mod tests {
         let mut ping = Vec::new();
         writer::ping(&mut ping);
         for pn in [1u64, 2, 4, 5, 7] {
-            conn.on_decrypted(SpaceId::Data, pn, &ping, now);
+            conn.on_decrypted(SpaceId::Data, false, pn, &ping, now);
         }
         let out = drain_frames(&mut conn, now);
         let last_ack = out
@@ -6069,12 +6181,12 @@ mod tests {
         let mut ping = Vec::new();
         writer::ping(&mut ping);
         for pn in [1u64, 2, 4] {
-            conn.on_decrypted(SpaceId::Data, pn, &ping, now);
+            conn.on_decrypted(SpaceId::Data, false, pn, &ping, now);
         }
         drain_frames(&mut conn, now);
         // The peer acknowledges every packet we sent so far: our ACKs.
         ack_everything(&mut conn, now);
-        conn.on_decrypted(SpaceId::Data, 7, &ping, now);
+        conn.on_decrypted(SpaceId::Data, false, 7, &ping, now);
         let out = drain_frames(&mut conn, now);
         let ranges = out
             .iter()
@@ -6096,12 +6208,12 @@ mod tests {
         let mut ping = Vec::new();
         writer::ping(&mut ping);
         conn.space_mut(SpaceId::Data).pending_ack.clear();
-        conn.on_decrypted(SpaceId::Data, 3, &ping, now);
+        conn.on_decrypted(SpaceId::Data, false, 3, &ping, now);
         // Already queued at `now` with no delay; a second packet 40 ms on is
         // acknowledged 8 ms after it arrived.
         drain_frames(&mut conn, now);
         let t1 = now + Duration::from_millis(40);
-        conn.on_decrypted(SpaceId::Data, 4, &ping, t1);
+        conn.on_decrypted(SpaceId::Data, false, 4, &ping, t1);
         conn.transmits.clear();
         conn.space_mut(SpaceId::Data).pending_ack.insert(4);
         conn.queue_acks(SpaceId::Data, t1 + Duration::from_millis(8));
@@ -6163,7 +6275,7 @@ mod tests {
         let mut ping = Vec::new();
         writer::ping(&mut ping);
         // Acknowledging a Handshake packet is the first Handshake packet sent.
-        conn.on_decrypted(SpaceId::Handshake, 0, &ping, now);
+        conn.on_decrypted(SpaceId::Handshake, false, 0, &ping, now);
         drain_frames(&mut conn, now);
         assert!(conn.spaces[0].secrets.is_none(), "Initial keys kept after the first Handshake packet");
         conn.handle_frame(SpaceId::Data, Frame::HandshakeDone, now);
@@ -6218,7 +6330,7 @@ mod tests {
         let initial = server_initial(&conn, &scid, 9, &ack_only());
         let mut ping = Vec::new();
         writer::ping(&mut ping);
-        conn.on_decrypted(SpaceId::Handshake, 0, &ping, now);
+        conn.on_decrypted(SpaceId::Handshake, false, 0, &ping, now);
         drain_frames(&mut conn, now);
         assert!(conn.spaces[0].secrets.is_none());
         conn.handle_packet(now, &initial);
@@ -6379,7 +6491,7 @@ mod tests {
         // acknowledged at once.
         let mut ping = Vec::new();
         writer::ping(&mut ping);
-        conn.on_decrypted(SpaceId::Data, 50, &ping, t0);
+        conn.on_decrypted(SpaceId::Data, false, 50, &ping, t0);
         let out = drain_frames(&mut conn, t0);
         assert!(carries(&out, |f| matches!(f, Frame::Ack { largest: 50, .. })), "ACK held back by the pacer: {out:?}");
         // A probe timeout likewise sends its probe.

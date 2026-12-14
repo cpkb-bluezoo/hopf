@@ -1337,4 +1337,65 @@ mod tests {
         handshake(&mut server, client.clone(), Instant::now());
         assert!(!validated_at_once(&mut server, client));
     }
+
+    /// An Initial packet as anyone could write it who saw `first`, the
+    /// client's opening datagram: its keys come from the connection ID there.
+    fn forged_initial(first: &[u8], packet_number: u8, frames: &[u8]) -> Bytes {
+        let seen = long_header::parse_prefix(first).expect("a long header");
+        let keys = protection::initial_keys(seen.version, seen.dst_cid.as_slice(), Side::Client).local;
+        let mut payload = frames.to_vec();
+        payload.resize(MIN_INITIAL_DATAGRAM - 100, 0);
+        let mut packet = long_header::build_initial(
+            seen.version,
+            &seen.dst_cid,
+            &seen.src_cid,
+            &[],
+            u64::from(packet_number),
+            2,
+            payload.len() + keys.tag_len(),
+        );
+        let pn_offset = packet.len() - 2;
+        keys.encrypt(u64::from(packet_number), &packet, &mut payload);
+        packet.append(&mut payload);
+        keys.protect_header(pn_offset, &mut packet, true);
+        Bytes::from(packet)
+    }
+
+    /// RFC 9000 section 12.4: Initial keys are derived from what is on the
+    /// wire, so such a packet proves nothing about who sent it. It must not be
+    /// able to put application data on the connection.
+    #[test]
+    fn a_forged_initial_cannot_carry_stream_data() {
+        let now = Instant::now();
+        let (config, client) = tls_pair();
+        let mut server = listening(config);
+        let (_, mut conn) = endpoint(false).connect(now, client, remote(), "localhost").unwrap();
+        let first = datagrams(&mut conn, now).remove(0);
+        let mut buf = Vec::new();
+        let Some(DatagramEvent::NewConnection(incoming)) = server.handle(now, remote(), None, None, first.clone(), &mut buf) else {
+            panic!("no connection offered");
+        };
+        let (_, mut accepted) = server.accept(incoming, now, &mut buf, None).unwrap();
+
+        // STREAM with offset, length and FIN: stream 0, offset 0, "planted".
+        let mut frame = vec![0x0f, 0x00, 0x00, 0x07];
+        frame.extend_from_slice(b"planted");
+        let forged = forged_initial(&first, 1, &frame);
+        let Some(DatagramEvent::ConnectionEvent(..)) = server.handle(now, remote(), None, None, forged.clone(), &mut buf) else {
+            panic!("the forged packet did not reach the connection");
+        };
+        accepted.handle_datagram_from(now, remote(), &forged);
+
+        let mut refused = false;
+        while let Some(event) = accepted.poll() {
+            match event {
+                Event::Stream(stream) => panic!("the server took the data: {stream:?}"),
+                Event::ConnectionLost { reason: crate::transport::types::ConnectionError::TransportError { code, .. } } => {
+                    refused = code == 0x0a;
+                }
+                _ => {}
+            }
+        }
+        assert!(refused, "not closed with PROTOCOL_VIOLATION");
+    }
 }
