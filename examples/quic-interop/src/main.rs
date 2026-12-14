@@ -17,8 +17,8 @@ use hopf_core::tls::{CHACHA20_POLY1305_SHA256, KeyLogFile};
 use hopf_core::Bytes;
 use hopf_core::{Endpoint, HandlerFactory, ProtocolHandler, Runtime, RuntimeConfig};
 use hopf_http::{
-    connect_h3_by_name, listen_h3, ClientHandler, ClientHandlerFactory, Headers, HttpLimits,
-    ServerHandler, ServerHandlerFactory, ServerWriter,
+    listen_h3, Headers, HttpClient, HttpClientSessionHandle, HttpConnectionHandler, HttpLimits,
+    HttpResponseHandler, ServerHandler, ServerHandlerFactory, ServerWriter,
 };
 use hopf_quic::{
     apply_server_transport_options, client_config_from_pem_with, connect_quic, hopf_server_config,
@@ -67,7 +67,7 @@ fn run() -> io::Result<()> {
             }
             fs::create_dir_all(&interop.downloads)?;
             let ok = if case == TestCase::Http3 {
-                run_h3_client(&interop, case)?
+                run_h3_client(&interop)?
             } else {
                 run_hq_client(&interop, case)?
             };
@@ -352,77 +352,141 @@ fn download_hq_batch(
     Ok(false)
 }
 
-fn run_h3_client(interop: &InteropEnv, case: TestCase) -> io::Result<bool> {
+fn run_h3_client(interop: &InteropEnv) -> io::Result<bool> {
     await_simulator();
     let urls = parse_requests(&interop.requests)?;
+    let Some(first) = urls.first().cloned() else {
+        return Ok(true);
+    };
     let rt = Arc::new(Runtime::start(RuntimeConfig::default())?);
-    let mut tls = QuicTlsOptions::default();
-    if case == TestCase::Zerortt {
-        tls = tls.with_early_data();
+    let client = client_config_from_pem_with(
+        &interop.ca_file(),
+        &[hopf_quic::ALPN_H3],
+        QuicTlsOptions::default(),
+    )?;
+    let tracker = Arc::new(Mutex::new(DownloadTracker::new(urls.len())));
+    let connection = H3Connection {
+        urls,
+        downloads: interop.downloads.clone(),
+        tracker: Arc::clone(&tracker),
+    };
+    // One connection carries every request: the runner counts handshakes.
+    HttpClient::new(first.host, first.port)
+        .quic_client_config(client)
+        .h3_prior_knowledge(true)
+        .connect(&rt, Box::new(connection))?;
+    let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if tracker.lock().unwrap().done() {
+            return Ok(tracker.lock().unwrap().success());
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    let client = client_config_from_pem_with(&interop.ca_file(), &[hopf_quic::ALPN_H3], tls)?;
-    let mut ok = true;
-    for url in urls {
-        let dest = interop.downloads.join(&url.file_name);
-        let tracker = Arc::new(Mutex::new(Vec::new()));
-        let got = Arc::clone(&tracker);
-        let factory: Arc<dyn ClientHandlerFactory> = Arc::new(H3SaveFactory {
-            body: got,
-        });
-        connect_h3_by_name(
-            &rt,
-            &url.host,
-            url.port,
-            client.clone(),
-            Some(url.host.clone()),
-            factory,
-            hopf_http::H3DialSettings {
-                limits: HttpLimits::default(),
-                resolver: None,
-            },
-        )?;
-        let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
-        while std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-            let body = tracker.lock().unwrap().clone();
-            if !body.is_empty() {
-                fs::write(&dest, &body)?;
-                break;
+    Ok(false)
+}
+
+struct H3Connection {
+    urls: Vec<RequestUrl>,
+    downloads: PathBuf,
+    tracker: Arc<Mutex<DownloadTracker>>,
+}
+
+impl HttpConnectionHandler for H3Connection {
+    fn on_connected(&mut self, session: &mut HttpClientSessionHandle) {
+        H3Queue {
+            session: session.clone(),
+            urls: std::mem::take(&mut self.urls).into_iter(),
+            downloads: self.downloads.clone(),
+            tracker: Arc::clone(&self.tracker),
+        }
+        .fetch_next();
+    }
+
+    fn on_error(&mut self, err: &io::Error) {
+        eprintln!("hopf interop client: {err}");
+        self.tracker.lock().unwrap().abort();
+    }
+}
+
+/// The files still to fetch over an HTTP/3 connection.
+struct H3Queue {
+    session: HttpClientSessionHandle,
+    urls: std::vec::IntoIter<RequestUrl>,
+    downloads: PathBuf,
+    tracker: Arc<Mutex<DownloadTracker>>,
+}
+
+impl H3Queue {
+    /// Request the next file, if any is left.
+    fn fetch_next(mut self) {
+        let Some(url) = self.urls.next() else {
+            return;
+        };
+        let mut request = self.session.get(&url.path);
+        let tracker = Arc::clone(&self.tracker);
+        let download = H3Download {
+            path: self.downloads.join(&url.file_name),
+            file: None,
+            queue: Some(self),
+        };
+        if let Err(e) = request.send(Box::new(download)) {
+            eprintln!("hopf interop client: {}: {e}", url.path);
+            tracker.lock().unwrap().abort();
+        }
+    }
+}
+
+/// One response being saved, holding the queue until it is complete.
+struct H3Download {
+    path: PathBuf,
+    file: Option<File>,
+    queue: Option<H3Queue>,
+}
+
+impl H3Download {
+    fn mark_failed(&self) {
+        if let Some(queue) = &self.queue {
+            queue.tracker.lock().unwrap().mark_failed();
+        }
+    }
+}
+
+impl HttpResponseHandler for H3Download {
+    fn ok(&mut self, _status: u16) {
+        // A file that cannot be created is counted when the response ends.
+        self.file = File::create(&self.path).ok();
+    }
+
+    fn error(&mut self, status: u16) {
+        eprintln!("hopf interop client: {}: status {status}", self.path.display());
+        self.mark_failed();
+    }
+
+    fn header(&mut self, _name: &str, _value: &str) {}
+
+    fn response_body_content(&mut self, data: &[u8]) {
+        if let Some(file) = &mut self.file {
+            if file.write_all(data).is_err() {
+                self.mark_failed();
             }
         }
-        if !dest.is_file() {
-            ok = false;
+    }
+
+    fn close(&mut self) {
+        let Some(queue) = self.queue.take() else {
+            return;
+        };
+        drop(self.file.take());
+        queue.tracker.lock().unwrap().finish(self.path.clone());
+        queue.fetch_next();
+    }
+
+    fn failed(&mut self, err: io::Error) {
+        eprintln!("hopf interop client: {}: {err}", self.path.display());
+        if let Some(queue) = self.queue.take() {
+            queue.tracker.lock().unwrap().abort();
         }
     }
-    Ok(ok)
-}
-
-struct H3SaveFactory {
-    body: Arc<Mutex<Vec<u8>>>,
-}
-
-impl ClientHandlerFactory for H3SaveFactory {
-    fn create_handler(&self) -> Box<dyn ClientHandler> {
-        Box::new(H3SaveHandler {
-            body: Arc::clone(&self.body),
-        })
-    }
-}
-
-struct H3SaveHandler {
-    body: Arc<Mutex<Vec<u8>>>,
-}
-
-impl ClientHandler for H3SaveHandler {
-    fn start(&mut self, _request: &mut dyn hopf_http::ClientWriter) {}
-
-    fn response_headers(&mut self, _request: &mut dyn hopf_http::ClientWriter, _headers: &Headers) {}
-
-    fn response_body_content(&mut self, _request: &mut dyn hopf_http::ClientWriter, data: &[u8]) {
-        self.body.lock().unwrap().extend_from_slice(data);
-    }
-
-    fn response_complete(&mut self, _request: &mut dyn hopf_http::ClientWriter) {}
 }
 
 fn await_simulator() {
@@ -635,5 +699,110 @@ impl DownloadTracker {
 
     fn mark_failed(&mut self) {
         self.failed = true;
+    }
+
+    /// Nothing more will arrive.
+    fn abort(&mut self) {
+        self.failed = true;
+        self.remaining = 0;
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Answers like [`WwwHandler`], noting the address each request came from.
+    struct Recorded {
+        inner: Box<dyn ServerHandler>,
+        clients: Arc<Mutex<HashSet<String>>>,
+    }
+
+    impl ServerHandler for Recorded {
+        fn headers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
+            let client = format!("{:?}", response.connection_info().remote_addr());
+            self.clients.lock().unwrap().insert(client);
+            self.inner.headers(response, headers);
+        }
+
+        fn request_body_content(&mut self, response: &mut dyn ServerWriter, chunk: &[u8]) {
+            self.inner.request_body_content(response, chunk);
+        }
+
+        fn request_complete(&mut self, response: &mut dyn ServerWriter) {
+            self.inner.request_complete(response);
+        }
+    }
+
+    struct RecordedFactory {
+        inner: WwwFactory,
+        clients: Arc<Mutex<HashSet<String>>>,
+    }
+
+    impl ServerHandlerFactory for RecordedFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Recorded {
+                inner: self.inner.create_handler(),
+                clients: Arc::clone(&self.clients),
+            })
+        }
+    }
+
+    #[test]
+    fn http3_client_fetches_every_file_over_one_connection() {
+        let dir = std::env::temp_dir().join(format!("hopf-interop-h3-{}", std::process::id()));
+        let (www, downloads) = (dir.join("www"), dir.join("downloads"));
+        fs::create_dir_all(&www).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+        fs::write(dir.join("ca.pem"), pair.cert.pem()).unwrap();
+        fs::write(dir.join("priv.key"), pair.key_pair.serialize_pem()).unwrap();
+        // The sizes the runner's http3 case uses.
+        let files: Vec<(&str, Vec<u8>)> = [("small", 5_000), ("medium", 10_000), ("large", 500_000)]
+            .into_iter()
+            .map(|(name, len)| (name, (0..len).map(|i| (i * 31 % 251) as u8).collect()))
+            .collect();
+        for (name, data) in &files {
+            fs::write(www.join(name), data).unwrap();
+        }
+
+        let server = server_config_from_pem_with(
+            &dir.join("cert.pem"),
+            &dir.join("priv.key"),
+            &[hopf_quic::ALPN_H3],
+            QuicTlsOptions::default(),
+        )
+        .unwrap();
+        let clients = Arc::new(Mutex::new(HashSet::new()));
+        let factory: Arc<dyn ServerHandlerFactory> = Arc::new(RecordedFactory {
+            inner: WwwFactory { www: www.clone() },
+            clients: Arc::clone(&clients),
+        });
+        let addr = bind_wildcard(0).unwrap();
+        let listener = listen_h3(addr, server, factory, HttpLimits::default()).unwrap();
+        let interop = InteropEnv {
+            role: "client".to_string(),
+            test_case: "http3".to_string(),
+            requests: files
+                .iter()
+                .map(|(name, _)| format!("https://localhost:{}/{name}", addr.port()))
+                .collect(),
+            www,
+            downloads: downloads.clone(),
+            certs: dir.clone(),
+            port: addr.port(),
+        };
+
+        assert!(run_h3_client(&interop).unwrap(), "the client reported failure");
+        for (name, data) in &files {
+            let got = fs::read(downloads.join(name)).unwrap_or_default();
+            assert_eq!(got.len(), data.len(), "{name}");
+            assert!(&got == data, "{name} differs");
+        }
+        assert_eq!(clients.lock().unwrap().len(), 1, "one connection for all of them");
+        listener.shutdown();
+        fs::remove_dir_all(&dir).ok();
     }
 }

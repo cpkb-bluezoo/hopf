@@ -18,3 +18,10 @@ hopf-http = { workspace = true, features = ["h3"] }
 hopf-quic = { workspace = true }
 hopf-otel = { workspace = true }
 url = "2"
+
+[features]
+# Tests that run a server and a client over the loopback interface.
+integration = []
+
+[dev-dependencies]
+rcgen = { workspace = true }
