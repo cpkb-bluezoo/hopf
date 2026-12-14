@@ -200,6 +200,7 @@ TelemetryHook enqueue    InstrumentedServerFactory
 </tbody>
 </table>
 <p><code>traces_enabled</code> / <code>metrics_enabled</code> switch spans and metrics off without removing the wrapper. When a sink accepts the <code>Access</code> level, the wrapper also emits one access record per request (event <code>http.server.request</code>: client address, method, target, protocol version, status, response bytes, user); <code>InstrumentedServerFactory</code> can be told the protocol version to report for HTTP/2 or HTTP/3 listeners.</p>
+<p>Each request is recorded once: when its response completes or upgrades to a tunnel, when it is aborted, or when the last holder of it lets it go. Responses written through a <code>ServerResponseHandle</code> are recorded as they are sent. A request cut off before any response was started is recorded with status 499, which is never sent.</p>
 <div class="sourceCode" id="cb3"><pre class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">std::sync::</span>Arc<span class="op">;</span></span>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">hopf_otel::</span><span class="op">{</span>InstrumentedServerFactory<span class="op">,</span> OtelConfig<span class="op">,</span> TelemetryPipeline<span class="op">};</span></span>
 <span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a></span>

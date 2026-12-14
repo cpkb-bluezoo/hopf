@@ -59,6 +59,11 @@ impl HttpServerMetrics {
         })
     }
 
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn active_requests(&self) -> i64 {
+        self.active_requests.load(Ordering::Relaxed)
+    }
+
     /// Connection accepted (transport may also call separately).
     pub fn connection_opened(&self) {
         let v = self.active_connections.fetch_add(1, Ordering::Relaxed) + 1;

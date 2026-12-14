@@ -125,6 +125,31 @@ pub(crate) trait ResponseControl: Send + Sync {
     fn resume_request_body(&self);
 }
 
+/// [`ResponseControl`] for a [`ServerResponseHandle::wrapped`] handle.
+struct WrappedControl {
+    inner: Arc<dyn ResponseControl>,
+    around: Arc<dyn Fn(&mut dyn ServerWriter, WriterTask) + Send + Sync>,
+}
+
+impl ResponseControl for WrappedControl {
+    fn conn_handle(&self) -> ConnHandle {
+        self.inner.conn_handle()
+    }
+
+    fn execute(&self, f: WriterTask) {
+        let around = Arc::clone(&self.around);
+        self.inner.execute(Box::new(move |writer| around(writer, f)));
+    }
+
+    fn pause_request_body(&self) {
+        self.inner.pause_request_body();
+    }
+
+    fn resume_request_body(&self) {
+        self.inner.resume_request_body();
+    }
+}
+
 /// [`ResponseControl`] for a [`ServerResponseHandle::detached`] handle.
 struct DetachedControl {
     conn: ConnHandle,
@@ -199,6 +224,25 @@ impl ServerResponseHandle {
     /// has gone away, and for tests of code that holds a handle.
     pub fn detached(conn: ConnHandle) -> Self {
         Self::new(Arc::new(DetachedControl { conn }))
+    }
+
+    /// This handle, with every deferred task run by `around`, which is given
+    /// the Stream's writer and the task. A [`ServerHandler`] that wraps
+    /// another uses it to see or change what is written after its callbacks
+    /// have returned: it returns this from its writer's
+    /// [`response_handle`](ServerWriter::response_handle), and in `around`
+    /// runs the task against its own writer over the one given.
+    pub fn wrapped(
+        &self,
+        around: impl Fn(&mut dyn ServerWriter, Box<dyn FnOnce(&mut dyn ServerWriter) + Send>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self::new(Arc::new(WrappedControl {
+            inner: Arc::clone(&self.control),
+            around: Arc::new(around),
+        }))
     }
 
     pub(crate) fn control(&self) -> &Arc<dyn ResponseControl> {
@@ -371,5 +415,30 @@ impl ServerHandler for Box<dyn ServerHandler> {
 
     fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
         (**self).aborted(response, err);
+    }
+}
+
+#[cfg(test)]
+mod wrapped_handle_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The wrapper's `around` runs each deferred task, against a writer of
+    /// its choosing.
+    #[test]
+    fn a_wrapped_handle_runs_tasks_through_the_wrapper() {
+        let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let around_saw = Arc::clone(&seen);
+        let conn = ConnHandle::from_execute(Arc::new(|task| task()));
+        let handle = ServerResponseHandle::detached(conn).wrapped(move |writer, task| {
+            around_saw.lock().unwrap().push("before");
+            task(writer);
+            around_saw.lock().unwrap().push("after");
+        });
+
+        let task_saw = Arc::clone(&seen);
+        handle.execute(move |_| task_saw.lock().unwrap().push("task"));
+
+        assert_eq!(*seen.lock().unwrap(), ["before", "task", "after"]);
     }
 }

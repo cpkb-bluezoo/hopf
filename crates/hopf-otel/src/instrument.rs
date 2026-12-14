@@ -2,11 +2,11 @@
 
 //! HTTP Stream-level instrumentation (Gumdrop `Stream.initTelemetrySpan` parity).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hopf_http::{
     ConnectionInfo, Headers, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
-    ServerWriter,
+    ServerResponseHandle, ServerWriter,
 };
 
 use crate::access_log::{build_record, client_host, AccessRecordParams};
@@ -81,22 +81,124 @@ impl ServerHandlerFactory for InstrumentedServerFactory {
             traces_enabled: self.traces_enabled,
             access_enabled: self.access_enabled,
             protocol_version: self.protocol_version.clone(),
-            state: None,
+            exchange: None,
         })
     }
 }
 
-struct RequestState {
+/// Recorded as the status of a request that was cut off before any response
+/// was started, as HTTP servers' logs commonly do; it is never sent.
+const NO_RESPONSE: u16 = 499;
+
+/// One request and its response, shared by the handler and every deferred
+/// handle it takes. It is recorded once, by whichever first ends it: the
+/// response completing or upgrading, the request being aborted, or the last
+/// holder letting go.
+struct Exchange {
+    export: ExportHandle,
+    metrics: Option<Arc<HttpServerMetrics>>,
+    access_enabled: bool,
+    protocol_version: String,
     method: String,
     target: String,
     client_address: String,
+    traceparent: Option<String>,
     timer: RequestTimer,
+    progress: Mutex<Progress>,
+}
+
+#[derive(Default)]
+struct Progress {
     request_bytes: u64,
     response_bytes: u64,
-    status: u16,
+    /// Set once a response has been started.
+    status: Option<u16>,
+    response_ended: bool,
+    /// The response may still be written after `request_complete`.
+    deferred: bool,
     trace: Option<Trace>,
-    traceparent: String,
-    finished: bool,
+    recorded: bool,
+}
+
+impl Exchange {
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        // Recording must still happen if a handler panicked.
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record the exchange, if that has not been done. `cut_off` says why
+    /// it ended short of a completed response.
+    fn record(&self, cut_off: Option<&str>) {
+        let (status, request_bytes, response_bytes, trace) = {
+            let mut p = self.progress();
+            if p.recorded {
+                return;
+            }
+            p.recorded = true;
+            let unanswered = if cut_off.is_some() { NO_RESPONSE } else { 200 };
+            (
+                p.status.unwrap_or(unanswered),
+                p.request_bytes,
+                p.response_bytes,
+                p.trace.take(),
+            )
+        };
+
+        let (trace_id, span_id) = trace
+            .as_ref()
+            .map(|trace| {
+                let ctx = trace.root_span().context();
+                (Some(ctx.trace_id), Some(ctx.span_id))
+            })
+            .unwrap_or((None, None));
+
+        if let Some(trace) = trace {
+            let root = trace.root_span();
+            root.set_attribute("http.status_code", status.to_string());
+            if let Some(why) = cut_off {
+                root.set_status_error(why.to_string());
+            } else if status >= 500 {
+                root.set_status_error(format!("HTTP {status}"));
+            } else {
+                root.set_status_ok();
+            }
+            root.end();
+            trace.end();
+        }
+
+        if let Some(m) = &self.metrics {
+            m.request_completed(
+                &self.method,
+                status,
+                self.timer.elapsed(),
+                request_bytes,
+                response_bytes,
+            );
+        }
+
+        if self.access_enabled {
+            let record = build_record(AccessRecordParams {
+                client_address: &self.client_address,
+                method: Some(self.method.as_str()),
+                target: Some(self.target.as_str()),
+                protocol_version: Some(self.protocol_version.as_str()),
+                protocol_user: None,
+                application_user: None,
+                status_code: status,
+                response_bytes,
+                trace_id,
+                span_id,
+            });
+            self.export.try_send_log(record);
+        }
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        let ended = self.progress().response_ended;
+        self.record((!ended).then_some("request dropped before its response completed"));
+    }
 }
 
 struct InstrumentedHandler {
@@ -106,7 +208,7 @@ struct InstrumentedHandler {
     traces_enabled: bool,
     access_enabled: bool,
     protocol_version: String,
-    state: Option<RequestState>,
+    exchange: Option<Arc<Exchange>>,
 }
 
 impl InstrumentedHandler {
@@ -137,88 +239,44 @@ impl InstrumentedHandler {
                 root.set_attribute("http.scheme", s);
             }
             let tp = t.traceparent();
-            drop(root); // attributes set; keep root open until finish()
-            (Some(t), tp)
+            drop(root); // attributes set; keep root open until recorded
+            (Some(t), Some(tp))
         } else {
-            (None, String::new())
+            (None, None)
         };
 
-        self.state = Some(RequestState {
+        self.exchange = Some(Arc::new(Exchange {
+            export: self.export.clone(),
+            metrics: self.metrics.clone(),
+            access_enabled: self.access_enabled,
+            protocol_version: self.protocol_version.clone(),
             method,
             target,
             client_address,
-            timer,
-            request_bytes: 0,
-            response_bytes: 0,
-            status: 200,
-            trace,
             traceparent,
-            finished: false,
-        });
+            timer,
+            progress: Mutex::new(Progress {
+                trace,
+                ..Progress::default()
+            }),
+        }));
     }
 
-    fn finish(&mut self) {
-        let Some(state) = self.state.as_mut() else {
-            return;
-        };
-        if state.finished {
-            return;
-        }
-        state.finished = true;
-
-        let (trace_id, span_id) = state
-            .trace
-            .as_ref()
-            .map(|trace| {
-                let ctx = trace.root_span().context();
-                (Some(ctx.trace_id), Some(ctx.span_id))
-            })
-            .unwrap_or((None, None));
-
-        let method = state.method.clone();
-        let target = state.target.clone();
-        let client_address = state.client_address.clone();
-        let status = state.status;
-        let response_bytes = state.response_bytes;
-        let request_bytes = state.request_bytes;
-        let elapsed = state.timer.elapsed();
-
-        if let Some(trace) = state.trace.take() {
-            let root = trace.root_span();
-            root.set_attribute("http.status_code", status.to_string());
-            if status >= 500 {
-                root.set_status_error(format!("HTTP {status}"));
-            } else {
-                root.set_status_ok();
-            }
-            root.end();
-            trace.end();
-        }
-
-        if let Some(m) = &self.metrics {
-            m.request_completed(
-                &method,
-                status,
-                elapsed,
-                request_bytes,
-                response_bytes,
-            );
-        }
-
-        if self.access_enabled {
-            let record = build_record(AccessRecordParams {
-                client_address: &client_address,
-                method: Some(method.as_str()),
-                target: Some(target.as_str()),
-                protocol_version: Some(self.protocol_version.as_str()),
-                protocol_user: None,
-                application_user: None,
-                status_code: status,
-                response_bytes,
-                trace_id,
-                span_id,
-            });
-            self.export.try_send_log(record);
+    /// Run a callback of the wrapped handler against an instrumented writer.
+    fn forward(
+        &mut self,
+        response: &mut dyn ServerWriter,
+        callback: impl FnOnce(&mut dyn ServerHandler, &mut dyn ServerWriter),
+    ) {
+        match &self.exchange {
+            Some(exchange) => callback(
+                self.inner.as_mut(),
+                &mut InstrumentedWriter {
+                    inner: response,
+                    exchange,
+                },
+            ),
+            None => callback(self.inner.as_mut(), response),
         }
     }
 }
@@ -226,134 +284,54 @@ impl InstrumentedHandler {
 impl ServerHandler for InstrumentedHandler {
     fn headers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
         self.begin(headers, response);
-        let done = {
-            let Self { inner, state, .. } = self;
-            let mut wrapped = InstrumentedWriter {
-                inner: response,
-                state: state.as_mut().unwrap(),
-                completed: false,
-            };
-            inner.headers(&mut wrapped, headers);
-            wrapped.completed
-        };
-        if done {
-            self.finish();
-        }
+        self.forward(response, |inner, w| inner.headers(w, headers));
     }
 
     fn start_request_body(&mut self, response: &mut dyn ServerWriter) {
-        if self.state.is_none() {
-            return;
-        }
-        let done = {
-            let Self { inner, state, .. } = self;
-            let mut wrapped = InstrumentedWriter {
-                inner: response,
-                state: state.as_mut().unwrap(),
-                completed: false,
-            };
-            inner.start_request_body(&mut wrapped);
-            wrapped.completed
-        };
-        if done {
-            self.finish();
-        }
+        self.forward(response, |inner, w| inner.start_request_body(w));
     }
 
     fn request_body_content(&mut self, response: &mut dyn ServerWriter, data: &[u8]) {
-        if self.state.is_none() {
-            return;
+        if let Some(exchange) = &self.exchange {
+            let mut p = exchange.progress();
+            p.request_bytes = p.request_bytes.saturating_add(data.len() as u64);
         }
-        let done = {
-            let Self { inner, state, .. } = self;
-            let state = state.as_mut().unwrap();
-            state.request_bytes = state.request_bytes.saturating_add(data.len() as u64);
-            let mut wrapped = InstrumentedWriter {
-                inner: response,
-                state,
-                completed: false,
-            };
-            inner.request_body_content(&mut wrapped, data);
-            wrapped.completed
-        };
-        if done {
-            self.finish();
-        }
+        self.forward(response, |inner, w| inner.request_body_content(w, data));
     }
 
     fn end_request_body(&mut self, response: &mut dyn ServerWriter) {
-        if self.state.is_none() {
-            return;
-        }
-        let done = {
-            let Self { inner, state, .. } = self;
-            let mut wrapped = InstrumentedWriter {
-                inner: response,
-                state: state.as_mut().unwrap(),
-                completed: false,
-            };
-            inner.end_request_body(&mut wrapped);
-            wrapped.completed
-        };
-        if done {
-            self.finish();
-        }
+        self.forward(response, |inner, w| inner.end_request_body(w));
     }
 
     fn request_trailers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
-        if self.state.is_none() {
-            return;
-        }
-        let done = {
-            let Self { inner, state, .. } = self;
-            let mut wrapped = InstrumentedWriter {
-                inner: response,
-                state: state.as_mut().unwrap(),
-                completed: false,
+        self.forward(response, |inner, w| inner.request_trailers(w, headers));
+    }
+
+    fn request_complete(&mut self, response: &mut dyn ServerWriter) {
+        self.forward(response, |inner, w| inner.request_complete(w));
+        if let Some(exchange) = &self.exchange {
+            let waiting = {
+                let p = exchange.progress();
+                p.deferred && !p.response_ended
             };
-            inner.request_trailers(&mut wrapped, headers);
-            wrapped.completed
-        };
-        if done {
-            self.finish();
+            if !waiting {
+                exchange.record(None);
+            }
         }
     }
 
     fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
-        let Self { inner, state, .. } = self;
-        let Some(state) = state.as_mut() else {
-            return inner.aborted(response, err);
-        };
-        let mut wrapped = InstrumentedWriter {
-            inner: response,
-            state,
-            completed: false,
-        };
-        inner.aborted(&mut wrapped, err);
-    }
-
-    fn request_complete(&mut self, response: &mut dyn ServerWriter) {
-        if self.state.is_none() {
-            self.inner.request_complete(response);
-            return;
+        // Recorded first: whatever the handler writes now goes nowhere.
+        if let Some(exchange) = &self.exchange {
+            exchange.record(Some(&format!("request aborted: {err}")));
         }
-        {
-            let Self { inner, state, .. } = self;
-            let mut wrapped = InstrumentedWriter {
-                inner: response,
-                state: state.as_mut().unwrap(),
-                completed: false,
-            };
-            inner.request_complete(&mut wrapped);
-        }
-        self.finish();
+        self.forward(response, |inner, w| inner.aborted(w, err));
     }
 }
 
 struct InstrumentedWriter<'a> {
     inner: &'a mut dyn ServerWriter,
-    state: &'a mut RequestState,
-    completed: bool,
+    exchange: &'a Arc<Exchange>,
 }
 
 impl ServerWriter for InstrumentedWriter<'_> {
@@ -362,10 +340,12 @@ impl ServerWriter for InstrumentedWriter<'_> {
     }
 
     fn headers(&mut self, mut headers: Headers) {
-        if self.state.trace.is_some() && !headers.contains("traceparent") {
-            headers.set("traceparent", self.state.traceparent.clone());
+        if let Some(tp) = &self.exchange.traceparent {
+            if !headers.contains("traceparent") {
+                headers.set("traceparent", tp.clone());
+            }
         }
-        self.state.status = headers.status_code();
+        self.exchange.progress().status = Some(headers.status_code());
         self.inner.headers(headers);
     }
 
@@ -374,15 +354,16 @@ impl ServerWriter for InstrumentedWriter<'_> {
     }
 
     fn response_body_content(&mut self, data: &[u8]) {
-        self.state.response_bytes = self
-            .state
-            .response_bytes
-            .saturating_add(data.len() as u64);
+        {
+            let mut p = self.exchange.progress();
+            p.response_bytes = p.response_bytes.saturating_add(data.len() as u64);
+        }
         self.inner.response_body_content(data);
     }
 
     fn end_response_body(&mut self) {
         self.inner.end_response_body();
+        self.exchange.progress().response_ended = true;
     }
 
     fn trailers(&mut self, headers: Headers) {
@@ -391,14 +372,21 @@ impl ServerWriter for InstrumentedWriter<'_> {
 
     fn complete(&mut self) {
         self.inner.complete();
-        self.completed = true;
+        self.exchange.progress().response_ended = true;
+        self.exchange.record(None);
     }
 
     fn upgrade(&mut self, headers: Headers, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
         let status = headers.status_code();
         let upgraded = self.inner.upgrade(headers, handler);
         if upgraded {
-            self.state.status = status;
+            // The HTTP exchange ends here; what follows is the tunnel.
+            {
+                let mut p = self.exchange.progress();
+                p.status = Some(status);
+                p.response_ended = true;
+            }
+            self.exchange.record(None);
         }
         upgraded
     }
@@ -408,19 +396,22 @@ impl ServerWriter for InstrumentedWriter<'_> {
     }
 
     fn traceparent(&self) -> Option<&str> {
-        if self.state.trace.is_some() {
-            Some(self.state.traceparent.as_str())
-        } else {
-            None
-        }
+        self.exchange.traceparent.as_deref()
     }
 
     fn conn_handle(&self) -> hopf_core::ConnHandle {
         self.inner.conn_handle()
     }
 
-    fn response_handle(&self) -> hopf_http::ServerResponseHandle {
-        self.inner.response_handle()
+    fn response_handle(&self) -> ServerResponseHandle {
+        self.exchange.progress().deferred = true;
+        let exchange = Arc::clone(self.exchange);
+        self.inner.response_handle().wrapped(move |writer, task| {
+            task(&mut InstrumentedWriter {
+                inner: writer,
+                exchange: &exchange,
+            });
+        })
     }
 
     fn pause_request_body(&mut self) {
@@ -504,12 +495,23 @@ mod tests {
         }
 
         fn response_handle(&self) -> hopf_http::ServerResponseHandle {
-            // Test double: not used by instrumented path under test.
-            panic!("CapturingWriter::response_handle not used in otel unit tests")
+            // Deferred tasks run at once, against a writer like this one.
+            let rec = Arc::clone(&self.rec);
+            hopf_http::ServerResponseHandle::detached(self.conn_handle()).wrapped(move |_, task| {
+                task(&mut CapturingWriter {
+                    headers: None,
+                    body: Vec::new(),
+                    rec: Arc::clone(&rec),
+                });
+            })
         }
 
         fn pause_request_body(&mut self) {}
         fn resume_request_body(&mut self) {}
+
+        fn upgrade(&mut self, _: Headers, _: Box<dyn hopf_http::ProtocolUpgradeHandler>) -> bool {
+            true
+        }
     }
 
     #[cfg(feature = "integration")]
@@ -728,5 +730,272 @@ mod tests {
             ]
         );
     }
-}
 
+    // ── Every request's record is closed, however the exchange ends ─────────
+
+    #[cfg(feature = "integration")]
+    type Slot = Arc<Mutex<Option<hopf_http::ServerResponseHandle>>>;
+
+    /// Does `on_headers` with each request, and nothing else.
+    #[cfg(feature = "integration")]
+    #[derive(Clone)]
+    struct Scripted {
+        on_headers: fn(&mut dyn ServerWriter, &Slot),
+        slot: Slot,
+    }
+
+    #[cfg(feature = "integration")]
+    impl ServerHandler for Scripted {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+            (self.on_headers)(response, &self.slot);
+        }
+        fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
+    }
+
+    #[cfg(feature = "integration")]
+    impl ServerHandlerFactory for Scripted {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    struct Accepting;
+    #[cfg(feature = "integration")]
+    impl hopf_http::ProtocolUpgradeHandler for Accepting {
+        fn receive(&mut self, _: &[u8]) {}
+        fn take_outbound(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    fn silent(_: &mut dyn ServerWriter, _: &Slot) {}
+
+    #[cfg(feature = "integration")]
+    fn defer(response: &mut dyn ServerWriter, slot: &Slot) {
+        *slot.lock().unwrap() = Some(response.response_handle());
+    }
+
+    #[cfg(feature = "integration")]
+    fn start_response(response: &mut dyn ServerWriter, _: &Slot) {
+        let mut h = Headers::new();
+        h.status(200);
+        response.headers(h);
+    }
+
+    #[cfg(feature = "integration")]
+    fn accept_tunnel(response: &mut dyn ServerWriter, _: &Slot) {
+        let mut h = Headers::new();
+        h.status(200);
+        assert!(response.upgrade(h, Box::new(Accepting)));
+    }
+
+    /// An instrumented [`Scripted`] application and what was recorded of it.
+    #[cfg(feature = "integration")]
+    struct Recording {
+        /// Present until dropped, which shuts it down.
+        pipeline: Option<TelemetryPipeline>,
+        factory: Arc<InstrumentedServerFactory>,
+        slot: Slot,
+        log: std::path::PathBuf,
+    }
+
+    #[cfg(feature = "integration")]
+    impl Recording {
+        fn new(name: &str, on_headers: fn(&mut dyn ServerWriter, &Slot)) -> Self {
+            let log = std::env::temp_dir()
+                .join(format!("hopf-otel-{name}-{}.log", std::process::id()));
+            let _ = std::fs::remove_file(&log);
+            let pipeline = TelemetryPipeline::start(
+                crate::OtelConfig::new(name)
+                    .with_access_log(
+                        &log,
+                        crate::AccessLogFormat::Clf,
+                        crate::AccessLogUserSelection::ProtocolFirst,
+                    )
+                    .with_traces(false),
+            )
+            .unwrap();
+            let slot = Slot::default();
+            let app = Scripted { on_headers, slot: Arc::clone(&slot) };
+            let factory = Arc::new(InstrumentedServerFactory::new(Arc::new(app), &pipeline));
+            Self { pipeline: Some(pipeline), factory, slot, log }
+        }
+
+        fn writer(&self) -> CapturingWriter {
+            let rec = Arc::new(Mutex::new(Rec { seen_tp: None, status: 0 }));
+            CapturingWriter { headers: None, body: Vec::new(), rec }
+        }
+
+        /// A handler that has been given a request's headers.
+        fn request(&self) -> Box<dyn ServerHandler> {
+            let mut handler = self.factory.create_handler();
+            let mut h = Headers::new();
+            h.set(":method", "GET");
+            h.set(":path", "/r");
+            handler.headers(&mut self.writer(), &h);
+            handler
+        }
+
+        fn deferred(&self) -> hopf_http::ServerResponseHandle {
+            self.slot.lock().unwrap().take().expect("a response handle")
+        }
+
+        fn pipeline(&self) -> &TelemetryPipeline {
+            self.pipeline.as_ref().unwrap()
+        }
+
+        fn active(&self) -> i64 {
+            self.pipeline().http_metrics().active_requests()
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.pipeline().flush().unwrap();
+            let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+            text.lines().map(str::to_string).collect()
+        }
+
+        /// Exactly one record, ending `" <status> <bytes>"`, and nothing
+        /// left counted as in progress.
+        fn assert_recorded(&self, status_and_bytes: &str) {
+            let lines = self.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains(status_and_bytes), "{lines:?}");
+            assert_eq!(self.active(), 0);
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            if let Some(pipeline) = self.pipeline.take() {
+                pipeline.shutdown();
+            }
+            let _ = std::fs::remove_file(&self.log);
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    fn cut() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn aborted_before_any_response_is_recorded() {
+        let t = Recording::new("aborted-unanswered", silent);
+        let mut handler = t.request();
+        handler.aborted(&mut t.writer(), &cut());
+        t.assert_recorded("\" 499 ");
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn aborted_during_a_response_keeps_its_status() {
+        let t = Recording::new("aborted-started", start_response);
+        let mut handler = t.request();
+        handler.aborted(&mut t.writer(), &cut());
+        t.assert_recorded("\" 200 ");
+    }
+
+    /// Not every transport calls `aborted` before letting a handler go.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_dropped_handler_is_recorded() {
+        let t = Recording::new("dropped", silent);
+        drop(t.request());
+        t.assert_recorded("\" 499 ");
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_deferred_response_is_recorded_as_sent() {
+        let t = Recording::new("deferred", defer);
+        let mut handler = t.request();
+        handler.request_complete(&mut t.writer());
+        assert_eq!(t.active(), 1, "not answered yet");
+
+        t.deferred().execute(|w| {
+            let mut h = Headers::new();
+            h.status(502);
+            w.headers(h);
+            w.start_response_body();
+            w.response_body_content(b"bad");
+            w.end_response_body();
+            w.complete();
+        });
+        t.assert_recorded("\" 502 3");
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_deferred_response_cut_off_is_recorded() {
+        let t = Recording::new("deferred-cut", defer);
+        let mut handler = t.request();
+        handler.request_complete(&mut t.writer());
+        handler.aborted(&mut t.writer(), &cut());
+        t.assert_recorded("\" 499 ");
+    }
+
+    /// An upgraded HTTP/2 or HTTP/3 stream never reports its request
+    /// complete, so the exchange ends with the upgrade.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn an_upgrade_closes_the_record() {
+        let t = Recording::new("tunnel", accept_tunnel);
+        let handler = t.request();
+        t.assert_recorded("\" 200 ");
+        drop(handler);
+        t.assert_recorded("\" 200 ");
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_deferred_upgrade_closes_the_record() {
+        let t = Recording::new("tunnel-deferred", defer);
+        let _handler = t.request();
+        t.deferred().execute(|w| accept_tunnel(w, &Slot::default()));
+        t.assert_recorded("\" 200 ");
+    }
+
+    /// The same as it happens on the wire: an HTTP/1.1 client gives up part
+    /// of the way through its upload.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn an_upload_cut_off_on_the_wire_is_recorded() {
+        use std::io::Write;
+
+        let t = Recording::new("upload-cut", silent);
+        let rt = hopf_core::Runtime::start(hopf_core::RuntimeConfig::default()).unwrap();
+        let factory = Arc::clone(&t.factory) as Arc<dyn ServerHandlerFactory>;
+        let (addr, _) = rt
+            .add_tcp_listener(hopf_core::TcpListenerConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                move || {
+                    Box::new(hopf_http::CleartextHttpEndpoint::new(
+                        Arc::clone(&factory),
+                        hopf_http::HttpLimits::default(),
+                    )) as Box<dyn hopf_core::ProtocolHandler>
+                },
+            ))
+            .unwrap();
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nhello")
+            .unwrap();
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait(&|| t.active() == 1);
+        assert_eq!(t.active(), 1, "the request is in progress");
+        drop(client);
+        wait(&|| t.active() == 0);
+
+        t.assert_recorded("\" 499 ");
+    }
+}
