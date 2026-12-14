@@ -53,6 +53,7 @@ const MIN_INITIAL_DATAGRAM_SIZE: usize = 1200;
 const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
 /// RFC 9000 section 20.1: the peer sent more data than it was allowed.
 const FLOW_CONTROL_ERROR: u64 = 0x03;
+const STREAM_LIMIT_ERROR: u64 = 0x04;
 /// RFC 9000 section 20.1: a malformed or unknown frame.
 const FRAME_ENCODING_ERROR: u64 = 0x07;
 /// RFC 9000 section 20.1: a frame for a stream in a state that forbids it.
@@ -474,7 +475,6 @@ struct Sent0Rtt {
 struct StreamState {
     send: SendStream,
     recv: RecvStream,
-    opened_event: bool,
     /// Peer bi stream: already raised local MAX_STREAMS for this id.
     bidi_credit_granted: bool,
     /// The driver is done with the stream: release it once the wire is.
@@ -1853,7 +1853,7 @@ impl Connection {
                 data,
                 fin,
             } => {
-                if !self.ensure_recv_stream(id) {
+                if !self.ensure_stream(id) {
                     return;
                 }
                 // RFC 9000 section 4.1: data past either limit we advertised
@@ -1885,11 +1885,6 @@ impl Connection {
                             grant_credit = true;
                         }
                     } else if let Ok(readable) = st.recv.ingest(offset, data, fin) {
-                        if !st.opened_event && id.initiator() != self.side {
-                            st.opened_event = true;
-                            self.events
-                                .push_back(Event::Stream(StreamEvent::Opened { dir: id.dir() }));
-                        }
                         if readable || fin {
                             // Peer FIN is surfaced via `read_stream`'s fin flag,
                             // not `StreamEvent::Finished` (that means local send done).
@@ -1907,11 +1902,24 @@ impl Connection {
                 self.conn_max_data = self.conn_max_data.max(max);
             }
             Frame::MaxStreamData { id, max } => {
+                // RFC 9000 section 19.10: not for a stream we only receive on.
+                if id.dir() == Dir::Uni && id.initiator() != self.side {
+                    self.fail_transport(STREAM_STATE_ERROR, "MAX_STREAM_DATA for a receive-only stream");
+                    return;
+                }
+                if !self.ensure_stream(id) {
+                    return;
+                }
                 if let Some(st) = self.streams.get_mut(&id) {
                     st.send.max_data = st.send.max_data.max(max);
                 }
             }
-            Frame::DataBlocked { .. } | Frame::StreamDataBlocked { .. } | Frame::StreamsBlocked { .. } => {
+            Frame::StreamDataBlocked { id, .. } => {
+                // Nothing to do with the hint, but it can be the first
+                // heard of a stream (RFC 9000 section 3.2).
+                self.ensure_stream(id);
+            }
+            Frame::DataBlocked { .. } | Frame::StreamsBlocked { .. } => {
                 // The peer is waiting on a limit of ours. The receive side
                 // raises its limits as the application reads, so there is
                 // nothing extra to do with the hint.
@@ -2002,6 +2010,9 @@ impl Connection {
                     .push_back(Event::ConnectionLost { reason: reason_err });
             }
             Frame::ResetStream { id, error_code, final_size } => {
+                if !self.ensure_stream(id) {
+                    return;
+                }
                 // RFC 9000 section 4.5: the final size counts against the
                 // connection limit like data would; nothing more will be
                 // read on the stream, so its unread remainder is consumed.
@@ -2032,6 +2043,9 @@ impl Connection {
                 // RFC 9000 section 19.5: not for a stream we only receive on.
                 if id.dir() == Dir::Uni && id.initiator() != self.side {
                     self.fail_transport(STREAM_STATE_ERROR, "STOP_SENDING for a receive-only stream");
+                    return;
+                }
+                if !self.ensure_stream(id) {
                     return;
                 }
                 // Section 3.5: answer with RESET_STREAM carrying the peer's
@@ -2338,7 +2352,7 @@ impl Connection {
             let mut payload = Vec::new();
             writer::max_streams_bidi(&mut payload, max);
             if self.spaces[2].secrets.is_none()
-                || !self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now)
+                || !self.queue_packet(SpaceId::Data, payload, vec![RecoverableFrame::MaxStreamsBidi { max }], true, true, now)
             {
                 self.pending_max_streams_bidi = Some(max);
             }
@@ -3306,6 +3320,11 @@ self.version,
                         self.pending_max_data = true;
                     }
                 }
+                RecoverableFrame::MaxStreamsBidi { max } => {
+                    if self.local_max_streams_bidi == *max {
+                        self.pending_max_streams_bidi = Some(*max);
+                    }
+                }
                 RecoverableFrame::MaxStreamData { id, max } => {
                     if let Some(st) = self.streams.get_mut(id) {
                         if st.recv.max_data == *max && !st.recv.fin && !st.recv.reset {
@@ -3376,6 +3395,11 @@ self.version,
                         self.pending_max_data = true;
                     }
                 }
+                RecoverableFrame::MaxStreamsBidi { max } => {
+                    if self.local_max_streams_bidi == max {
+                        self.pending_max_streams_bidi = Some(max);
+                    }
+                }
                 RecoverableFrame::MaxStreamData { id, max } => {
                     if let Some(st) = self.streams.get_mut(&id) {
                         if st.recv.max_data == max && !st.recv.fin && !st.recv.reset {
@@ -3442,10 +3466,11 @@ self.version,
     }
 
     /// Make sure `id` has stream state, creating it for a peer-opened
-    /// stream seen for the first time. `false` for an id that was released
-    /// already (a late frame, ignored) or one of ours the peer must not
-    /// use (RFC 9000 section 19.8: STREAM_STATE_ERROR).
-    fn ensure_recv_stream(&mut self, id: StreamId) -> bool {
+    /// stream seen for the first time, along with any lower-numbered ones of
+    /// its type. `false` for an id that was released already (a late frame,
+    /// ignored), one past the limit we advertised (STREAM_LIMIT_ERROR), or
+    /// one of ours the peer must not use (STREAM_STATE_ERROR).
+    fn ensure_stream(&mut self, id: StreamId) -> bool {
         if self.streams.contains_key(&id) {
             return true;
         }
@@ -3459,13 +3484,19 @@ self.version,
             }
             return false;
         }
-        let opened = match id.dir() {
-            Dir::Bi => &mut self.peer_bi_opened,
-            Dir::Uni => &mut self.peer_uni_opened,
+        // RFC 9000 section 4.6, and before anything is allocated for it.
+        let (opened, limit) = match id.dir() {
+            Dir::Bi => (&mut self.peer_bi_opened, self.local_max_streams_bidi),
+            Dir::Uni => (&mut self.peer_uni_opened, self.local_tp.initial_max_streams_uni),
         };
+        if id.index() >= limit {
+            self.fail_transport(STREAM_LIMIT_ERROR, "stream past the advertised limit");
+            return false;
+        }
         if id.index() < *opened {
             return false;
         }
+        let first = *opened;
         *opened = id.index() + 1;
         // A peer-opened stream: our send limit on a bidirectional one is
         // the peer's `initial_max_stream_data_bidi_local` (RFC 9000 section
@@ -3482,19 +3513,24 @@ self.version,
             Dir::Uni => self.local_tp.initial_max_stream_data_uni,
         };
         let now = self.last_activity;
-        self.streams.insert(
-            id,
-            StreamState {
-                send: SendStream {
-                    max_data: send_max,
-                    ..Default::default()
+        // Section 3.2: the lower-numbered streams of the type open with it.
+        // Their frames may still be on the way.
+        for index in first..=id.index() {
+            self.streams.insert(
+                StreamId::new(id.initiator(), id.dir(), index),
+                StreamState {
+                    send: SendStream {
+                        max_data: send_max,
+                        ..Default::default()
+                    },
+                    recv: RecvStream::new(recv_window, now),
+                    bidi_credit_granted: false,
+                    retire_requested: false,
                 },
-                recv: RecvStream::new(recv_window, now),
-                opened_event: id.initiator() == self.side,
-                bidi_credit_granted: false,
-                retire_requested: false,
-            },
-        );
+            );
+        }
+        self.events
+            .push_back(Event::Stream(StreamEvent::Opened { dir: id.dir() }));
         true
     }
 
@@ -3548,7 +3584,6 @@ self.version,
                     ..Default::default()
                 },
                 recv: RecvStream::new(recv_window, now),
-                opened_event: true,
                 bidi_credit_granted: false,
                 retire_requested: false,
             },
@@ -3577,7 +3612,6 @@ self.version,
                     ..Default::default()
                 },
                 recv: RecvStream::new(0, self.last_activity),
-                opened_event: true,
                 bidi_credit_granted: false,
                 retire_requested: false,
             },
@@ -3592,24 +3626,15 @@ self.version,
             Side::Server => Side::Client,
         };
         let expected = match dir {
-            Dir::Bi => self.next_remote_bi_expected,
-            Dir::Uni => self.next_remote_uni_expected,
+            Dir::Bi => &mut self.next_remote_bi_expected,
+            Dir::Uni => &mut self.next_remote_uni_expected,
         };
-        let mut candidates: Vec<StreamId> = self
-            .streams
-            .iter()
-            .filter(|(id, _)| id.dir() == dir && id.initiator() == peer_side)
-            .map(|(id, _)| *id)
-            .collect();
-        candidates.sort_by_key(|id| id.index());
-        if let Some(id) = candidates.into_iter().find(|id| id.index() == expected) {
-            match dir {
-                Dir::Bi => self.next_remote_bi_expected += 1,
-                Dir::Uni => self.next_remote_uni_expected += 1,
-            }
-            return Some(id);
+        let id = StreamId::new(peer_side, dir, *expected);
+        if !self.streams.contains_key(&id) {
+            return None;
         }
-        None
+        *expected += 1;
+        Some(id)
     }
 
     /// Write to a send stream.
@@ -3693,7 +3718,9 @@ self.version,
         }
         let we_send = id.dir() == Dir::Bi || id.initiator() == self.side;
         let peer_sends = id.dir() == Dir::Bi || id.initiator() != self.side;
-        let send_done = !we_send || st.send.fin_acked || st.send.reset_acked;
+        // An acknowledged FIN says nothing of the data sent before it: a
+        // lost chunk still waiting to be sent again keeps the stream.
+        let send_done = !we_send || st.send.reset_acked || (st.send.fin_acked && st.send.retransmit.is_empty());
         let recv = &st.recv;
         let recv_done = !peer_sends
             || recv.reset
@@ -4343,6 +4370,205 @@ mod tests {
         server.on_decrypted(SpaceId::Data, true, 0, &ping, Instant::now());
         let received = received.lock().unwrap();
         assert!(received[0].contains("\"0RTT\""), "{received:?}");
+    }
+
+    /// Hand `conn` a 1-RTT packet holding what `frame` writes.
+    fn deliver(conn: &mut Connection, frame: impl FnOnce(&mut Vec<u8>)) {
+        let mut payload = Vec::new();
+        frame(&mut payload);
+        conn.on_decrypted(SpaceId::Data, false, 0, &payload, Instant::now());
+    }
+
+    fn peer_stream(dir: Dir, index: u64) -> StreamId {
+        StreamId::new(Side::Client, dir, index)
+    }
+
+    fn accept_all(conn: &mut Connection, dir: Dir) -> Vec<u64> {
+        std::iter::from_fn(|| conn.accept(dir)).map(StreamId::index).collect()
+    }
+
+    fn opened_events(conn: &mut Connection) -> usize {
+        std::iter::from_fn(|| conn.poll())
+            .filter(|e| matches!(e, Event::Stream(StreamEvent::Opened { .. })))
+            .count()
+    }
+
+    /// Packets may be reordered, and streams may be written in any order:
+    /// every one is delivered whichever arrives first.
+    #[test]
+    fn a_stream_numbered_below_one_already_seen_is_not_lost() {
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        for index in [2u64, 0, 1] {
+            deliver(&mut server, |p| writer::stream(p, peer_stream(Dir::Bi, index), 0, &[index as u8], true));
+        }
+        assert_eq!(accept_all(&mut server, Dir::Bi), [0, 1, 2]);
+        for index in 0..3u64 {
+            let mut recv = server.recv_stream(peer_stream(Dir::Bi, index));
+            let chunk = recv.read(true).unwrap().next(16).unwrap().expect("its data");
+            assert_eq!(chunk.bytes[..], [index as u8]);
+        }
+    }
+
+    /// RFC 9000 section 3.2: opening a stream opens every lower-numbered one
+    /// of its type.
+    #[test]
+    fn a_stream_opens_the_lower_numbered_ones_with_it() {
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        deliver(&mut server, |p| writer::stream(p, peer_stream(Dir::Uni, 2), 0, b"x", false));
+        assert!(opened_events(&mut server) > 0);
+        assert_eq!(accept_all(&mut server, Dir::Uni), [0, 1, 2]);
+        assert_eq!(accept_all(&mut server, Dir::Bi), [0u64; 0]);
+    }
+
+    /// Section 3.2: RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA can each
+    /// be the first the receiver hears of a stream, and each opens it.
+    #[test]
+    fn a_control_frame_ahead_of_the_data_opens_the_stream() {
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        deliver(&mut server, |p| writer::reset_stream(p, peer_stream(Dir::Bi, 0), 7, 0));
+        assert!(opened_events(&mut server) > 0, "a stream only reset is never offered");
+        assert_eq!(server.accept(Dir::Bi).map(StreamId::index), Some(0));
+
+        deliver(&mut server, |p| writer::stop_sending(p, peer_stream(Dir::Bi, 1), 9));
+        assert_eq!(server.accept(Dir::Bi).map(StreamId::index), Some(1));
+        assert!(server.write_stream(peer_stream(Dir::Bi, 1), b"unwanted").is_err(), "STOP_SENDING forgotten");
+
+        deliver(&mut server, |p| writer::max_stream_data(p, peer_stream(Dir::Bi, 2), 5 << 20));
+        assert_eq!(server.accept(Dir::Bi).map(StreamId::index), Some(2));
+        assert_eq!(server.streams[&peer_stream(Dir::Bi, 2)].send.max_data, 5 << 20);
+    }
+
+    /// RFC 9000 section 4.6: a stream past the limit advertised closes the
+    /// connection, whichever frame names it.
+    #[test]
+    fn a_stream_past_the_advertised_limit_is_refused() {
+        type Write = fn(&mut Vec<u8>, StreamId);
+        let both: [(&str, Write); 3] = [
+            ("STREAM", |p, id| writer::stream(p, id, 0, b"x", false)),
+            ("RESET_STREAM", |p, id| writer::reset_stream(p, id, 0, 0)),
+            ("STREAM_DATA_BLOCKED", |p, id| writer::stream_data_blocked(p, id, 0)),
+        ];
+        let bi_only: [(&str, Write); 2] = [
+            ("STOP_SENDING", |p, id| writer::stop_sending(p, id, 0)),
+            ("MAX_STREAM_DATA", |p, id| writer::max_stream_data(p, id, 1)),
+        ];
+        let cases = both
+            .iter()
+            .flat_map(|c| [(Dir::Bi, c), (Dir::Uni, c)])
+            .chain(bi_only.iter().map(|c| (Dir::Bi, c)));
+        for (dir, (name, write)) in cases {
+            let limit = |conn: &Connection| match dir {
+                Dir::Bi => conn.local_max_streams_bidi,
+                Dir::Uni => conn.local_tp.initial_max_streams_uni,
+            };
+            let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+            let last = limit(&server) - 1;
+            deliver(&mut server, |p| write(p, peer_stream(dir, last)));
+            assert!(!server.closed, "{name} {dir:?}: the last stream allowed");
+            // A reset finishes the stream, which makes room for one more.
+            let past = limit(&server);
+            deliver(&mut server, |p| write(p, peer_stream(dir, past)));
+            assert_eq!(closed_with(&mut server), Some(0x04), "{name} {dir:?}");
+        }
+
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        deliver(&mut server, |p| writer::stream(p, peer_stream(Dir::Bi, 1 << 59), 0, b"x", false));
+        assert_eq!(closed_with(&mut server), Some(0x04));
+        assert!(server.streams.is_empty());
+    }
+
+    /// The limit follows the credit handed back as streams finish.
+    #[test]
+    fn a_finished_stream_makes_room_for_one_more() {
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        let next = server.local_tp.initial_max_streams_bidi;
+        deliver(&mut server, |p| writer::stream(p, peer_stream(Dir::Bi, 0), 0, b"", true));
+        deliver(&mut server, |p| writer::stream(p, peer_stream(Dir::Bi, next), 0, b"x", false));
+        assert!(!server.closed);
+    }
+
+    /// Section 19.10: MAX_STREAM_DATA for a stream the peer only sends on.
+    #[test]
+    fn max_stream_data_for_a_receive_only_stream_is_refused() {
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        deliver(&mut server, |p| writer::max_stream_data(p, peer_stream(Dir::Uni, 0), 1));
+        assert_eq!(closed_with(&mut server), Some(STREAM_STATE_ERROR));
+    }
+
+    /// RFC 9000 section 13.3: a lost MAX_STREAMS is sent again. Without it a
+    /// peer at its limit never learns of the room.
+    #[test]
+    fn a_lost_max_streams_is_sent_again() {
+        let now = Instant::now();
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        server.spaces[2].secrets = Some(crate::transport::packet::protection::initial_secrets(
+            QuicVersion::V1,
+            &[1, 2, 3, 4],
+        ));
+        server.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        deliver(&mut server, |p| writer::stream(p, peer_stream(Dir::Bi, 0), 0, b"", true));
+        let max = server.local_max_streams_bidi;
+        let grants = |packets: &[(Option<u8>, Vec<Frame>)]| {
+            count(packets, |f| matches!(f, Frame::MaxStreamsBidi { max: m } if *m == max))
+        };
+        assert_eq!(grants(&drain_frames(&mut server, now)), 1);
+        let granted_pn = server.space(SpaceId::Data).next_pn - 1;
+
+        // Three more ack-eliciting packets, then an ACK of the last alone.
+        for _ in 0..3 {
+            server.pto_ping_pending[space_index(SpaceId::Data)] = true;
+            server.flush_pending_packets(now);
+        }
+        let largest = server.space(SpaceId::Data).next_pn - 1;
+        assert!(largest >= granted_pn + 3);
+        drain_frames(&mut server, now);
+        server.handle_frame(
+            SpaceId::Data,
+            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] },
+            now + Duration::from_millis(20),
+        );
+        assert_eq!(grants(&drain_frames(&mut server, now)), 1, "not sent again");
+    }
+
+    /// A stream is not finished with while lost data waits to be sent again,
+    /// though the FIN that followed it has been acknowledged.
+    #[test]
+    fn lost_data_outlives_an_acknowledged_fin() {
+        let now = Instant::now();
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        server.spaces[2].secrets = Some(crate::transport::packet::protection::initial_secrets(
+            QuicVersion::V1,
+            &[1, 2, 3, 4],
+        ));
+        server.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        let id = peer_stream(Dir::Bi, 0);
+        deliver(&mut server, |p| writer::stream(p, id, 0, b"request", true));
+        server.write_stream(id, b"response").unwrap();
+        drain_frames(&mut server, now);
+        let data_pn = server.space(SpaceId::Data).next_pn - 1;
+        server.finish_stream(id).unwrap();
+        drain_frames(&mut server, now);
+        let fin_pn = server.space(SpaceId::Data).next_pn - 1;
+        server.retire_stream(id);
+
+        // Two more packets, then an ACK of all but the one with the data.
+        for _ in 0..2 {
+            server.pto_ping_pending[space_index(SpaceId::Data)] = true;
+            server.flush_pending_packets(now);
+        }
+        let largest = server.space(SpaceId::Data).next_pn - 1;
+        assert!(largest >= data_pn + 3);
+        drain_frames(&mut server, now);
+        server.handle_frame(
+            SpaceId::Data,
+            Frame::Ack { largest, delay: 0, ranges: vec![(fin_pn, largest)] },
+            now + Duration::from_millis(20),
+        );
+        let again = drain_frames(&mut server, now);
+        assert!(
+            carries(&again, |f| matches!(f, Frame::Stream { data, .. } if data.as_ref() == b"response")),
+            "the data was dropped: {again:?}"
+        );
     }
 
     #[test]

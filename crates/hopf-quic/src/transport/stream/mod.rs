@@ -147,6 +147,9 @@ impl SendStream {
                     .push_front((offset + data.len() as u64, r, fin));
                 return Some((offset, data, false));
             }
+            if fin {
+                self.fin_sent = true;
+            }
             return Some((offset, data, fin));
         }
 
@@ -284,6 +287,20 @@ impl RecvStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retransmitted_fin_is_sent_once() {
+        let mut send = SendStream { max_data: 1024, ..Default::default() };
+        send.write(b"last").unwrap();
+        send.finish();
+        let (offset, data, fin) = send.take_chunk(1024).unwrap();
+        assert!(fin);
+        send.requeue(offset, data, fin);
+        // Sent again in two pieces, the FIN with the second.
+        assert!(!send.take_chunk(2).unwrap().2);
+        assert!(send.take_chunk(1024).unwrap().2);
+        assert_eq!(send.take_chunk(1024), None, "a second, empty FIN");
+    }
 
     #[test]
     fn read_does_not_report_fin_while_a_gap_remains() {

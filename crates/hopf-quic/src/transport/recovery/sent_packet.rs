@@ -64,6 +64,12 @@ pub enum RecoverableFrame {
         /// The limit advertised.
         max: u64,
     },
+    /// MAX_STREAMS for bidirectional streams (sent again after loss while
+    /// it is still the current limit).
+    MaxStreamsBidi {
+        /// The limit advertised.
+        max: u64,
+    },
     /// RETIRE_CONNECTION_ID for one of the peer's connection IDs.
     RetireConnectionId {
         /// Sequence number being retired.

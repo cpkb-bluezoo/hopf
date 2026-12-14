@@ -576,6 +576,9 @@ impl ProtocolHandler for HqClientStream {
         };
         let req = format!("GET {}\r\n", url.path);
         endpoint.send(req.as_bytes());
+        // The request is complete. The server grants another stream only
+        // once this one has finished in both directions.
+        endpoint.close();
         let path = self.downloads.join(&url.file_name);
         let file = File::create(&path).expect("create download");
         self.state = ClientStreamState::Receiving { path, file };

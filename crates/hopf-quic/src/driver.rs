@@ -1490,19 +1490,16 @@ impl Driver {
             if let Some(slot) = self.connections.get_mut(&ch) {
                 slot.app = Some(app);
             }
-            while let Some(id) = self
-                .connections
-                .get_mut(&ch)
-                .and_then(|s| s.conn.streams().accept(Dir::Bi))
-            {
-                self.attach_stream_dir(ch, id, Dir::Bi);
-            }
-            while let Some(id) = self
-                .connections
-                .get_mut(&ch)
-                .and_then(|s| s.conn.streams().accept(Dir::Uni))
-            {
-                self.attach_stream_dir(ch, id, Dir::Uni);
+            // Streams that came ahead of the handshake, with their data.
+            for dir in [Dir::Bi, Dir::Uni] {
+                while let Some(id) = self
+                    .connections
+                    .get_mut(&ch)
+                    .and_then(|s| s.conn.streams().accept(dir))
+                {
+                    self.attach_stream_dir(ch, id, dir);
+                    self.read_stream(ch, id);
+                }
             }
             return;
         }
@@ -1780,6 +1777,16 @@ impl Driver {
     fn on_stream_event(&mut self, ch: ConnectionHandle, ev: StreamEvent) {
         match ev {
             StreamEvent::Opened { dir } => {
+                // A hooks connection has no one to hand a stream to until
+                // it is connected, which 0-RTT streams arrive ahead of:
+                // they stay unaccepted for `on_connected`.
+                let hooks = matches!(
+                    self.mode,
+                    DriverMode::ServerHooks { .. } | DriverMode::ClientHooks { .. }
+                );
+                if hooks && self.connections.get(&ch).is_some_and(|s| s.app.is_none()) {
+                    return;
+                }
                 while let Some(id) = self
                     .connections
                     .get_mut(&ch)
@@ -3855,6 +3862,118 @@ mod tests {
         }
         assert_eq!(got.lock().unwrap().as_slice(), b"ping");
         client.shutdown();
+        server.shutdown();
+    }
+
+    /// Streams opened together leave in no particular order, and every one
+    /// still reaches the server.
+    #[test]
+    fn streams_opened_together_are_all_answered() {
+        let (server_cfg, pem) =
+            server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+
+        let answers: Vec<_> = (0..16).map(|_| Arc::new(StdMutex::new(Vec::new()))).collect();
+        let probe = |got: &Arc<StdMutex<Vec<u8>>>| {
+            let got = Arc::clone(got);
+            Arc::new(move || {
+                Box::new(ClientProbe {
+                    sent: false,
+                    got: Arc::clone(&got),
+                }) as Box<dyn ProtocolHandler>
+            })
+        };
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            probe(&answers[0]),
+        ))
+        .unwrap();
+        for got in &answers[1..] {
+            client.open_bi(probe(got)).unwrap();
+        }
+        let answered = || answers.iter().filter(|got| got.lock().unwrap().as_slice() == b"ping").count();
+        for _ in 0..200 {
+            if answered() == answers.len() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(answered(), answers.len());
+        client.shutdown();
+        server.shutdown();
+    }
+
+    /// A stream sent in 0-RTT reaches a server whose handlers come from
+    /// connection hooks, which it has only once the handshake completes.
+    #[test]
+    fn a_hooks_server_keeps_a_stream_sent_in_0rtt() {
+        use crate::config::{
+            client_config_for_pem_bytes_with, server_config_self_signed_with, QuicTlsOptions,
+        };
+        struct EchoStreams;
+        impl QuicConnection for EchoStreams {
+            fn connected(&mut self, _api: &mut dyn QuicConnApi) {}
+            fn accept_bi(&mut self, _stream_id: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(Echo)
+            }
+            fn accept_uni(&mut self, _stream_id: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(NopHandler)
+            }
+        }
+
+        // Its 0-RTT dial sets the probe other tests read.
+        let _serial = early_open_probe::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        let tls = QuicTlsOptions::new().with_early_data();
+        let (server_cfg, pem) =
+            server_config_self_signed_with(&["localhost"], &[b"hq-interop"], tls.clone()).unwrap();
+        let client_cfg =
+            client_config_for_pem_bytes_with(&pem, &[b"hq-interop"], tls).unwrap();
+        let server = listen_quic_hooks(crate::QuicListenHooksConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(EchoStreams) as Box<dyn QuicConnection>),
+        ))
+        .unwrap();
+
+        let echo_once = || {
+            let got = Arc::new(StdMutex::new(Vec::new()));
+            let got2 = Arc::clone(&got);
+            let client = connect_quic(QuicConnectConfig::new(
+                server.local_addr,
+                Arc::clone(&client_cfg),
+                "localhost",
+                Arc::new(move || {
+                    Box::new(ClientProbe {
+                        sent: false,
+                        got: Arc::clone(&got2),
+                    }) as Box<dyn ProtocolHandler>
+                }),
+            ))
+            .unwrap();
+            for _ in 0..100 {
+                if got.lock().unwrap().as_slice() == b"ping" {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            client.shutdown();
+            let answer = got.lock().unwrap().clone();
+            answer
+        };
+
+        early_open_probe::reset();
+        assert_eq!(echo_once(), b"ping", "cold dial");
+        assert_eq!(echo_once(), b"ping", "0-RTT dial");
+        assert!(early_open_probe::took(), "the second dial did not use 0-RTT");
         server.shutdown();
     }
 
