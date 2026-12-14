@@ -36,6 +36,9 @@ pub struct TcpListenerConfig {
     /// Close a connection with nothing received or sent for this long; `None`
     /// disables.
     pub idle_timeout: Option<Duration>,
+    /// Close a connection when a sender has waited this long for the peer to
+    /// take anything; `None` disables.
+    pub write_stall_timeout: Option<Duration>,
     /// When true, TLS handshake begins from the first byte (TLS-from-accept).
     pub secure: bool,
     /// TLS acceptor (PEM-backed via `hopf_core::tls`). Required when [`secure`](Self::secure)
@@ -75,6 +78,7 @@ impl TcpListenerConfig {
             max_net_in: DEFAULT_MAX_NET_IN,
             max_net_out: DEFAULT_MAX_NET_OUT,
             idle_timeout: None,
+            write_stall_timeout: Some(crate::connector::DEFAULT_WRITE_STALL_TIMEOUT),
             secure: false,
             tls: None,
             acl: PeerAcl::open(),
@@ -94,6 +98,15 @@ impl TcpListenerConfig {
     /// Override outbound buffer cap.
     pub fn max_net_out(mut self, n: usize) -> Self {
         self.max_net_out = n;
+        self
+    }
+
+    /// Set how long a sender may wait for the peer to take anything before the
+    /// connection is closed
+    /// ([`DEFAULT_WRITE_STALL_TIMEOUT`](crate::DEFAULT_WRITE_STALL_TIMEOUT)
+    /// unless set); `None` waits for ever.
+    pub fn write_stall_timeout(mut self, d: Option<Duration>) -> Self {
+        self.write_stall_timeout = d;
         self
     }
 
@@ -168,6 +181,7 @@ impl TcpListenerConfig {
             max_net_in: self.max_net_in,
             max_net_out: self.max_net_out,
             idle_timeout: self.idle_timeout,
+            write_stall_timeout: self.write_stall_timeout,
             connect_timeout: None,
             secure: self.secure,
             tls_acceptor: self.tls.clone(),
@@ -202,6 +216,9 @@ pub struct UnixListenerConfig {
     pub max_net_out: usize,
     /// Idle timeout (no receive); `None` disables.
     pub idle_timeout: Option<Duration>,
+    /// Close a connection when a sender has waited this long for the peer to
+    /// take anything; `None` disables.
+    pub write_stall_timeout: Option<Duration>,
     /// When true, TLS handshake begins from the first byte. Unusual for a
     /// local UNIX-domain listener, but not disallowed — some deployments
     /// run mTLS even over a local socket.
@@ -233,6 +250,7 @@ impl UnixListenerConfig {
             max_net_in: DEFAULT_MAX_NET_IN,
             max_net_out: DEFAULT_MAX_NET_OUT,
             idle_timeout: None,
+            write_stall_timeout: Some(crate::connector::DEFAULT_WRITE_STALL_TIMEOUT),
             secure: false,
             tls: None,
             peer_allowlist: PeerCredAllowlist::open(),
@@ -249,6 +267,15 @@ impl UnixListenerConfig {
     /// Override outbound buffer cap.
     pub fn max_net_out(mut self, n: usize) -> Self {
         self.max_net_out = n;
+        self
+    }
+
+    /// Set how long a sender may wait for the peer to take anything before the
+    /// connection is closed
+    /// ([`DEFAULT_WRITE_STALL_TIMEOUT`](crate::DEFAULT_WRITE_STALL_TIMEOUT)
+    /// unless set); `None` waits for ever.
+    pub fn write_stall_timeout(mut self, d: Option<Duration>) -> Self {
+        self.write_stall_timeout = d;
         self
     }
 
@@ -291,6 +318,7 @@ impl UnixListenerConfig {
             max_net_in: self.max_net_in,
             max_net_out: self.max_net_out,
             idle_timeout: self.idle_timeout,
+            write_stall_timeout: self.write_stall_timeout,
             connect_timeout: None,
             secure: self.secure,
             tls_acceptor: self.tls.clone(),

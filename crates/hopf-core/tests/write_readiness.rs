@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Chris Burdess <dog@gnu.org>
 
 //! Write backpressure on a TCP connection, plaintext and TLS: `write_room`,
-//! `send_bytes` and `on_write_ready`.
+//! `send_bytes`, `on_write_ready`, the write stall timeout, and
+//! `StorageExecutor::send_from`.
 //!
 //! The server side is driven from the test through its [`ConnHandle`]; the
 //! client is a peer that can be told to stop reading.
@@ -118,7 +119,7 @@ impl ProtocolHandler for Server {
 }
 
 struct Setup {
-    _rt: Runtime,
+    rt: Runtime,
     _dir: tempfile::TempDir,
     server: ConnHandle,
     errors: Receiver<String>,
@@ -126,6 +127,11 @@ struct Setup {
 }
 
 fn setup(transport: Transport, max_net_out: usize) -> Setup {
+    setup_with(transport, move |cfg| cfg.max_net_out(max_net_out))
+}
+
+/// `listener` adjusts the server's side of the connection.
+fn setup_with(transport: Transport, listener: impl FnOnce(TcpListenerConfig) -> TcpListenerConfig) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().self_signed(&key).unwrap();
@@ -144,8 +150,8 @@ fn setup(transport: Transport, max_net_out: usize) -> Setup {
     let (errors_tx, errors_rx) = channel();
     let mut cfg = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
         Box::new(Server { handle: handle_tx.clone(), errors: errors_tx.clone(), secure }) as Box<dyn ProtocolHandler>
-    })
-    .max_net_out(max_net_out);
+    });
+    cfg = listener(cfg);
     if let Some(policy) = policy {
         cfg = cfg.with_tls(acceptor_from_pem_with_tcp_version_policy(&cp, &kp, &[], policy).unwrap());
     }
@@ -167,7 +173,7 @@ fn setup(transport: Transport, max_net_out: usize) -> Setup {
     let server = handle_rx.recv_timeout(TIMEOUT).expect("server never ready");
     // Let the tickets and the rest of the handshake go by.
     std::thread::sleep(Duration::from_millis(200));
-    Setup { _rt: rt, _dir: dir, server, errors: errors_rx, received }
+    Setup { rt, _dir: dir, server, errors: errors_rx, received }
 }
 
 impl Setup {
@@ -362,5 +368,190 @@ fn a_callback_that_sends_and_registers_again_keeps_being_called() {
         s.start_reading();
         s.on_server(|ep| trickle(ep, 0, 200));
         s.expect(2000, &format!("{transport:?}"));
+    }
+}
+
+/// Fills the queue of a connection whose peer is not reading, until the kernel
+/// will take no more either, and leaves a callback waiting for room. Returns
+/// how much was sent, and what says that the callback ran.
+fn wait_on_a_full_connection(s: &Setup) -> (usize, Receiver<()>) {
+    let mut sent = 0;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let offset = sent;
+        sent += s.on_server(move |ep| {
+            let mut added = 0;
+            while ep.write_room() > 0 && added < 1024 * 1024 {
+                ep.send_bytes(block(offset + added, 16 * 1024));
+                added += 16 * 1024;
+            }
+            added
+        });
+        if sent == offset {
+            std::thread::sleep(Duration::from_millis(100));
+            if s.on_server(|ep| ep.write_room()) == 0 {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline && sent < 64 * 1024 * 1024, "never full ({sent})");
+    }
+    let (fired_tx, fired_rx) = channel();
+    s.on_server(move |ep| {
+        ep.on_write_ready(Some(Box::new(move |_| {
+            let _ = fired_tx.send(());
+        })));
+    });
+    (sent, fired_rx)
+}
+
+fn stalling(transport: Transport, timeout: Duration) -> Setup {
+    setup_with(transport, move |cfg| cfg.write_stall_timeout(Some(timeout)))
+}
+
+#[test]
+fn a_wait_for_room_that_the_peer_never_makes_times_out() {
+    for transport in ALL {
+        let s = stalling(transport, Duration::from_millis(700));
+        let (_, fired) = wait_on_a_full_connection(&s);
+        let e = s.errors.recv_timeout(Duration::from_secs(10)).expect("the sender was held for ever");
+        assert!(e.contains("stalled"), "{transport:?}: {e}");
+        assert!(fired.try_recv().is_err(), "{transport:?}: called with no room");
+    }
+}
+
+#[test]
+fn each_wait_for_room_is_timed_afresh() {
+    for transport in ALL {
+        let timeout = Duration::from_millis(1500);
+        let s = stalling(transport, timeout);
+        let mut total = 0;
+        for round in 0..3 {
+            // Not reading for most of a timeout, three times over.
+            s.on_server(|_| ());
+            s.received.handle.lock().unwrap().clone().unwrap().with_endpoint(|ep| ep.pause_read());
+            std::thread::sleep(Duration::from_millis(50));
+            let base = total;
+            let (fired_tx, fired) = channel();
+            total += s.on_server(move |ep| {
+                let mut sent = 0;
+                while ep.write_room() > 0 && sent < 32 * 1024 * 1024 {
+                    ep.send_bytes(block(base + sent, 16 * 1024));
+                    sent += 16 * 1024;
+                }
+                ep.on_write_ready(Some(Box::new(move |_| {
+                    let _ = fired_tx.send(());
+                })));
+                sent
+            });
+            std::thread::sleep(timeout * 2 / 3);
+            s.start_reading();
+            fired.recv_timeout(TIMEOUT).unwrap_or_else(|_| panic!("{transport:?}: round {round}: never called"));
+            s.expect(total, &format!("{transport:?} round {round}"));
+        }
+        assert!(s.errors.try_recv().is_err(), "{transport:?}: timed out though the peer kept reading");
+    }
+}
+
+#[test]
+fn a_close_that_the_peer_never_lets_finish_times_out() {
+    for transport in ALL {
+        let s = stalling(transport, Duration::from_millis(700));
+        s.on_server(|ep| {
+            ep.send_bytes(block(0, 32 * 1024 * 1024));
+            ep.close();
+        });
+        let e = s.errors.recv_timeout(Duration::from_secs(10)).expect("the connection was held for ever");
+        assert!(e.contains("stalled"), "{transport:?}: {e}");
+    }
+}
+
+#[test]
+fn with_nobody_waiting_or_no_timeout_a_quiet_peer_is_left_alone() {
+    for transport in ALL {
+        // Far more is queued than the kernel will hold, but nobody waits on it.
+        const TOTAL: usize = 32 * 1024 * 1024;
+        let s = stalling(transport, Duration::from_millis(300));
+        s.on_server(|ep| ep.send_bytes(block(0, TOTAL)));
+        assert!(s.errors.recv_timeout(Duration::from_millis(900)).is_err(), "{transport:?}");
+        s.start_reading();
+        s.expect(TOTAL, &format!("{transport:?}"));
+
+        let s = setup_with(transport, |cfg| cfg.write_stall_timeout(None));
+        let (sent, fired) = wait_on_a_full_connection(&s);
+        assert!(s.errors.recv_timeout(Duration::from_millis(900)).is_err(), "{transport:?}");
+        s.start_reading();
+        fired.recv_timeout(TIMEOUT).expect("never called");
+        s.expect(sent, &format!("{transport:?}"));
+    }
+}
+
+/// A source of [`pattern`] bytes that counts what has been read of it and can
+/// fail part-way.
+struct Source {
+    read: Arc<AtomicUsize>,
+    len: usize,
+    fail_at: Option<usize>,
+}
+
+impl std::io::Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.read.load(Ordering::SeqCst);
+        if self.fail_at.is_some_and(|f| at >= f) {
+            return Err(std::io::Error::other("the disk caught fire"));
+        }
+        let end = self.len.min(self.fail_at.unwrap_or(usize::MAX));
+        let n = buf.len().min(end - at);
+        for (i, byte) in buf[..n].iter_mut().enumerate() {
+            *byte = pattern(at + i);
+        }
+        self.read.store(at + n, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+fn send_source(s: &Setup, source: Source) -> Receiver<Result<u64, String>> {
+    let (end_tx, end_rx) = channel();
+    let storage = Arc::clone(s.rt.storage());
+    s.on_server(move |ep| {
+        storage.send_from(ep, source, move |_, result| {
+            let _ = end_tx.send(result.map_err(|e| e.to_string()));
+        });
+    });
+    end_rx
+}
+
+#[test]
+fn a_source_is_read_only_as_fast_as_the_peer_takes_it() {
+    for transport in ALL {
+        const TOTAL: usize = 48 * 1024 * 1024;
+        // Reading the whole source ahead of the peer would be over this.
+        let s = setup(transport, 256 * 1024);
+        let read = Arc::new(AtomicUsize::new(0));
+        let ended = send_source(&s, Source { read: Arc::clone(&read), len: TOTAL, fail_at: None });
+
+        std::thread::sleep(Duration::from_millis(500));
+        let stopped_at = read.load(Ordering::SeqCst);
+        assert!(stopped_at > 0 && stopped_at < TOTAL / 2, "{transport:?}: read {stopped_at} ahead of the peer");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(read.load(Ordering::SeqCst), stopped_at, "{transport:?}: still reading with no room");
+        assert!(ended.try_recv().is_err(), "{transport:?}");
+
+        s.start_reading();
+        assert_eq!(ended.recv_timeout(TIMEOUT).unwrap(), Ok(TOTAL as u64), "{transport:?}");
+        s.expect(TOTAL, &format!("{transport:?}"));
+    }
+}
+
+#[test]
+fn a_source_that_fails_is_reported_after_what_was_read_of_it() {
+    for transport in ALL {
+        const GOOD: usize = 300_000;
+        let s = setup(transport, 4 * 1024 * 1024);
+        s.start_reading();
+        let read = Arc::default();
+        let ended = send_source(&s, Source { read, len: 1 << 30, fail_at: Some(GOOD) });
+        let error = ended.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+        assert!(error.contains("caught fire"), "{transport:?}: {error}");
+        s.expect(GOOD, &format!("{transport:?}"));
     }
 }

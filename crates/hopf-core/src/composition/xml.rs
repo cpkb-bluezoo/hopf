@@ -192,6 +192,7 @@ impl CompositionDocument {
                 factory,
                 max_net_in: listen.max_net_in.unwrap_or(DEFAULT_MAX_NET_IN),
                 max_net_out: listen.max_net_out.unwrap_or(DEFAULT_MAX_NET_OUT),
+                write_stall_timeout: Some(crate::connector::DEFAULT_WRITE_STALL_TIMEOUT),
                 idle_timeout: listen
                     .idle_timeout_ms
                     .map(Duration::from_millis),
@@ -249,6 +250,7 @@ impl CompositionDocument {
                 factory,
                 max_net_in: dial.max_net_in.unwrap_or(DEFAULT_MAX_NET_IN),
                 max_net_out: dial.max_net_out.unwrap_or(DEFAULT_MAX_NET_OUT),
+                write_stall_timeout: Some(crate::connector::DEFAULT_WRITE_STALL_TIMEOUT),
                 idle_timeout: dial.idle_timeout_ms.map(Duration::from_millis),
                 connect_timeout: dial.connect_timeout_ms.map(Duration::from_millis),
                 secure: false,

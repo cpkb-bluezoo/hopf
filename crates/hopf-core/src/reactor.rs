@@ -351,7 +351,7 @@ impl Reactor {
         }
         self.conns.insert(token, conn);
         self.open.fetch_add(1, Ordering::AcqRel);
-        self.queue_turn(token);
+        self.after_touch(token);
         if self.draining {
             if let Some(conn) = self.conns.get_mut(&token) {
                 conn.call_drain();
@@ -462,12 +462,15 @@ impl Reactor {
                 sync_interest(&self.poll, conn)?;
             }
         }
-        self.queue_turn(token);
+        self.after_touch(token);
         Ok(())
     }
 
-    fn queue_turn(&mut self, token: Token) {
+    /// What follows anything done with an open connection: time any wait on its
+    /// peer, and give it a write turn if it is due one.
+    fn after_touch(&mut self, token: Token) {
         if let Some(conn) = self.conns.get_mut(&token) {
+            conn.note_wait();
             if !conn.turn_queued && conn.needs_turn() {
                 conn.turn_queued = true;
                 self.turns.push(token);

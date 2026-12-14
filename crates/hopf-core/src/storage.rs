@@ -4,11 +4,14 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::io::{self, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+
+use bytes::Bytes;
 
 use crate::endpoint::Endpoint;
 use crate::handle::ConnHandle;
@@ -197,6 +200,35 @@ impl StorageExecutor {
         self.submit_on(handle, move || op(&stream_handle), callback);
     }
 
+    /// Send everything `source` has to `endpoint`, in constant memory: a block
+    /// is read on a storage thread, queued on the connection's thread with
+    /// [`Endpoint::send_bytes`], and the next is read only once there is room
+    /// again. So a peer that reads slowly is read for slowly.
+    ///
+    /// `on_end` runs on the connection's thread with the number of bytes sent,
+    /// once all of them are queued, or with why the source could not be read
+    /// (what was read before has been sent). Nothing is closed for either. If
+    /// the connection closes first, `on_end` is dropped without being called:
+    /// the protocol handler hears of that through `disconnected`.
+    ///
+    /// The transfer takes over [`Endpoint::on_write_ready`] until it ends, and
+    /// nothing else should be written to the connection meanwhile. A part of a
+    /// file is sent by seeking it first and wrapping it in [`Read::take`].
+    pub fn send_from<R, F>(self: &Arc<Self>, endpoint: &mut dyn Endpoint, source: R, on_end: F)
+    where
+        R: Read + Send + 'static,
+        F: FnOnce(&mut dyn Endpoint, io::Result<u64>) + Send + 'static,
+    {
+        let transfer = Transfer {
+            executor: Arc::clone(self),
+            handle: endpoint.handle(),
+            source,
+            sent: 0,
+            on_end: Box::new(on_end),
+        };
+        transfer.wait_for_room(endpoint);
+    }
+
     /// Approximate number of queued or running jobs.
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Relaxed)
@@ -207,6 +239,90 @@ impl StorageExecutor {
         drop(self.tx);
         for join in self.joins {
             let _ = join.join();
+        }
+    }
+}
+
+/// How much [`StorageExecutor::send_from`] reads at a time.
+const TRANSFER_BLOCK: usize = 64 * 1024;
+
+type TransferEnd = Box<dyn FnOnce(&mut dyn Endpoint, io::Result<u64>) + Send>;
+
+/// A source on its way to a connection. It is in one place at a time: waiting
+/// for room, being read, or being queued.
+struct Transfer<R> {
+    executor: Arc<StorageExecutor>,
+    handle: ConnHandle,
+    source: R,
+    sent: u64,
+    on_end: TransferEnd,
+}
+
+impl<R: Read + Send + 'static> Transfer<R> {
+    fn wait_for_room(self, endpoint: &mut dyn Endpoint) {
+        endpoint.on_write_ready(Some(Box::new(move |_| self.read())));
+    }
+
+    fn read(self) {
+        let executor = Arc::clone(&self.executor);
+        let handle = self.handle.clone();
+        // The job takes the transfer to the storage thread; it is still here if
+        // the pool will not take the job.
+        let here = Arc::new(Mutex::new(Some(self)));
+        let there = Arc::clone(&here);
+        let back = handle.clone();
+        executor.submit_on(
+            handle,
+            move || {
+                let mut transfer = there.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let block = transfer.as_mut().map(Transfer::read_block);
+                Ok(transfer.zip(block))
+            },
+            move |result| match result {
+                Ok(Some((transfer, block))) => back.with_endpoint(move |ep| transfer.queue(ep, block)),
+                Ok(None) => {}
+                Err(e) => {
+                    if let Some(transfer) = here.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        back.with_endpoint(move |ep| (transfer.on_end)(ep, Err(io::Error::other(e.to_string()))));
+                    }
+                }
+            },
+        );
+    }
+
+    /// The next block; empty at the end of the source.
+    fn read_block(&mut self) -> io::Result<Vec<u8>> {
+        let source = &mut self.source;
+        catch_unwind(AssertUnwindSafe(move || {
+            let mut block = vec![0; TRANSFER_BLOCK];
+            let n = loop {
+                match source.read(&mut block) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    result => break result?,
+                }
+            };
+            block.truncate(n);
+            // A short block is not to hold a whole one's memory while queued.
+            if n < TRANSFER_BLOCK / 2 {
+                block.shrink_to_fit();
+            }
+            Ok(block)
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("the source panicked while being read")))
+    }
+
+    fn queue(mut self, endpoint: &mut dyn Endpoint, block: io::Result<Vec<u8>>) {
+        if !endpoint.is_open() {
+            return;
+        }
+        match block {
+            Err(e) => (self.on_end)(endpoint, Err(e)),
+            Ok(block) if block.is_empty() => (self.on_end)(endpoint, Ok(self.sent)),
+            Ok(block) => {
+                self.sent += block.len() as u64;
+                endpoint.send_bytes(Bytes::from(block));
+                self.wait_for_room(endpoint);
+            }
         }
     }
 }

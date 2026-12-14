@@ -89,6 +89,7 @@
 <li><a href="#acl-and-accept-rate-limit">ACL and accept rate limit</a></li>
 <li><a href="#connection-limits">Connection limits</a></li>
 <li><a href="#idle-timeout">Idle timeout</a></li>
+<li><a href="#write-stall-timeout">Write stall timeout</a></li>
 <li><a href="#telemetry-hook">Telemetry hook</a></li>
 <li><a href="#storageexecutor">StorageExecutor</a></li>
 <li><a href="#worker-handles">Worker handles</a></li>
@@ -228,6 +229,12 @@
 <td>Close a connection with nothing received or sent for this long; see <a href="#idle-timeout">idle timeout</a></td>
 </tr>
 <tr>
+<td><code>write_stall_timeout</code></td>
+<td><code>Option&lt;Duration&gt;</code></td>
+<td><code>DEFAULT_WRITE_STALL_TIMEOUT</code> (<code>60 s</code>)</td>
+<td>Close a connection when a sender has waited this long for the peer to take anything; see <a href="#write-stall-timeout">write stall timeout</a></td>
+</tr>
+<tr>
 <td><code>secure</code></td>
 <td><code>bool</code></td>
 <td><code>false</code></td>
@@ -278,6 +285,10 @@
 <tr>
 <td><code>idle_timeout(Option&lt;Duration&gt;)</code></td>
 <td>Set idle timer</td>
+</tr>
+<tr>
+<td><code>write_stall_timeout(Option&lt;Duration&gt;)</code></td>
+<td>Set how long a sender waits for a peer that takes nothing</td>
 </tr>
 <tr>
 <td><code>with_tls(acceptor)</code></td>
@@ -390,7 +401,7 @@
 <td>Plaintext defaults</td>
 </tr>
 <tr>
-<td><code>max_net_in</code> / <code>max_net_out</code> / <code>idle_timeout</code></td>
+<td><code>max_net_in</code> / <code>max_net_out</code> / <code>idle_timeout</code> / <code>write_stall_timeout</code></td>
 <td>Same as listen</td>
 </tr>
 <tr>
@@ -449,6 +460,8 @@
 <h2 id="idle-timeout">Idle timeout</h2>
 <p><code>idle_timeout: Option&lt;Duration&gt;</code>, on both listen and dial configs (and <code>idle-timeout-ms</code> in Composition XML), closes a connection that has had <strong>nothing received and nothing sent</strong> for the whole timeout: bytes read from the socket and bytes written to it both count, so a connection that is slowly sending a large answer is not idle. The timer starts when the connection is established (for a dial, when the TCP connect has completed; with PROXY protocol, when the header has been parsed). A connection that has been idle that long is closed, its handler is told <code>error</code> with <code>ErrorKind::TimedOut</code> and then <code>disconnected</code>. It is checked once per timeout, not on every byte, so a connection may be closed up to one timeout later than its last activity, never sooner.</p>
 <p>The timeout cannot know that a handler is <em>waiting</em>: a connection whose handler is working on a slow answer for longer than the timeout, with nothing exchanged meanwhile, is idle and is closed. Set it above the slowest answer you expect, or leave it unset and keep an application-level timer (<code>Endpoint::schedule_timer</code>) for protocols that wait. Unset (<code>None</code>) is the default, and never closes a connection.</p>
+<h2 id="write-stall-timeout">Write stall timeout</h2>
+<p>A peer that stops reading must not hold a sender for ever. <code>write_stall_timeout: Option&lt;Duration&gt;</code>, on both listen and dial configs, applies while something is waiting on the peer: an <code>Endpoint::on_write_ready</code> callback with no room to run, or a <code>close</code> with data still to be written. If the peer takes nothing for the whole timeout, the connection is closed and its handler is told <code>error</code> with <code>ErrorKind::TimedOut</code>, then <code>disconnected</code>. Anything the peer takes starts the time again, so a slow reader is not cut off. A connection with data queued and nothing waiting on it is left to the idle timeout.</p>
 <h2 id="telemetry-hook">Telemetry hook</h2>
 <div class="sourceCode" id="cb3"><pre class="sourceCode rust"><code class="sourceCode rust"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">hopf_core::</span>TelemetryHook<span class="op">;</span></span>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">std::net::</span>SocketAddr<span class="op">;</span></span>
@@ -506,6 +519,10 @@
 <tr>
 <td><code>submit_on(ConnHandle, op, callback)</code></td>
 <td>Same with a cloned handle</td>
+</tr>
+<tr>
+<td><code>send_from(endpoint, source, on_end)</code></td>
+<td>Send a <code>Read</code> source in constant memory: a block is read off-loop, queued with <code>send_bytes</code>, and the next read only when there is room again. <code>on_end</code> gets the byte count or the read error on the connection's thread; if the connection closes first it is dropped unrun. Call it on an <code>Arc&lt;StorageExecutor&gt;</code>, such as <code>Runtime::storage()</code></td>
 </tr>
 <tr>
 <td><code>pending_count()</code></td>

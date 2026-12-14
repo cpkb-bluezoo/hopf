@@ -12,6 +12,10 @@ use crate::listener::{HandlerFactory, DEFAULT_MAX_NET_IN, DEFAULT_MAX_NET_OUT};
 use crate::peer_addr::PeerAddr;
 use crate::tls::{SharedTlsAcceptor, SharedTlsConnector};
 
+/// How long a sender waits for a peer that takes nothing, unless configured
+/// otherwise.
+pub const DEFAULT_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Shared buffer / TLS parameters for an accepted or dialed Endpoint — TCP
 /// or UNIX domain socket alike (both reduce to registering a stream with
 /// these params on a reactor).
@@ -24,6 +28,9 @@ pub struct TcpConnParams {
     /// Close a connection with nothing received or sent for this long; `None`
     /// disables.
     pub idle_timeout: Option<Duration>,
+    /// Close the connection when a sender has waited this long for the peer to
+    /// take anything; `None` disables.
+    pub write_stall_timeout: Option<Duration>,
     /// Wall-clock budget for the nonblocking TCP connect handshake; `None` disables.
     ///
     /// Only meaningful when registering a dial (`connecting = true`). Enforced by the
@@ -57,6 +64,7 @@ impl TcpConnParams {
             max_net_in: DEFAULT_MAX_NET_IN,
             max_net_out: DEFAULT_MAX_NET_OUT,
             idle_timeout: None,
+            write_stall_timeout: Some(DEFAULT_WRITE_STALL_TIMEOUT),
             connect_timeout: None,
             secure: false,
             tls_acceptor: None,
@@ -82,6 +90,9 @@ pub struct TcpConnectorConfig {
     pub max_net_out: usize,
     /// Idle timeout (no receive); `None` disables.
     pub idle_timeout: Option<Duration>,
+    /// Close the connection when a sender has waited this long for the peer to
+    /// take anything; `None` disables.
+    pub write_stall_timeout: Option<Duration>,
     /// Wall-clock budget for the TCP connect handshake; `None` disables.
     pub connect_timeout: Option<Duration>,
     /// When true, TLS handshake begins immediately after TCP connect.
@@ -106,6 +117,7 @@ impl TcpConnectorConfig {
             max_net_in: DEFAULT_MAX_NET_IN,
             max_net_out: DEFAULT_MAX_NET_OUT,
             idle_timeout: None,
+            write_stall_timeout: Some(DEFAULT_WRITE_STALL_TIMEOUT),
             connect_timeout: None,
             secure: false,
             tls: None,
@@ -122,6 +134,14 @@ impl TcpConnectorConfig {
     /// Override outbound buffer cap.
     pub fn max_net_out(mut self, n: usize) -> Self {
         self.max_net_out = n;
+        self
+    }
+
+    /// Set how long a sender may wait for the peer to take anything before the
+    /// connection is closed ([`DEFAULT_WRITE_STALL_TIMEOUT`] unless set);
+    /// `None` waits for ever.
+    pub fn write_stall_timeout(mut self, d: Option<Duration>) -> Self {
+        self.write_stall_timeout = d;
         self
     }
 
@@ -157,6 +177,7 @@ impl TcpConnectorConfig {
             max_net_in: self.max_net_in,
             max_net_out: self.max_net_out,
             idle_timeout: self.idle_timeout,
+            write_stall_timeout: self.write_stall_timeout,
             connect_timeout: self.connect_timeout,
             secure: self.secure,
             tls_acceptor: None,
@@ -188,6 +209,9 @@ pub struct UnixConnectorConfig {
     pub max_net_out: usize,
     /// Idle timeout (no receive); `None` disables.
     pub idle_timeout: Option<Duration>,
+    /// Close the connection when a sender has waited this long for the peer to
+    /// take anything; `None` disables.
+    pub write_stall_timeout: Option<Duration>,
     /// Wall-clock budget for the connect handshake; `None` disables.
     pub connect_timeout: Option<Duration>,
     /// When true, TLS handshake begins immediately after connect.
@@ -211,6 +235,7 @@ impl UnixConnectorConfig {
             max_net_in: DEFAULT_MAX_NET_IN,
             max_net_out: DEFAULT_MAX_NET_OUT,
             idle_timeout: None,
+            write_stall_timeout: Some(DEFAULT_WRITE_STALL_TIMEOUT),
             connect_timeout: None,
             secure: false,
             tls: None,
@@ -227,6 +252,14 @@ impl UnixConnectorConfig {
     /// Override outbound buffer cap.
     pub fn max_net_out(mut self, n: usize) -> Self {
         self.max_net_out = n;
+        self
+    }
+
+    /// Set how long a sender may wait for the peer to take anything before the
+    /// connection is closed ([`DEFAULT_WRITE_STALL_TIMEOUT`] unless set);
+    /// `None` waits for ever.
+    pub fn write_stall_timeout(mut self, d: Option<Duration>) -> Self {
+        self.write_stall_timeout = d;
         self
     }
 
@@ -264,6 +297,7 @@ impl UnixConnectorConfig {
             max_net_in: self.max_net_in,
             max_net_out: self.max_net_out,
             idle_timeout: self.idle_timeout,
+            write_stall_timeout: self.write_stall_timeout,
             connect_timeout: self.connect_timeout,
             secure: self.secure,
             tls_acceptor: None,

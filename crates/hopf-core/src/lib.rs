@@ -62,7 +62,7 @@ pub use cmd::ReactorHandle;
 pub use composition::{
     Composition, CompositionRegistry, CompositionXmlError, CompositionXmlResult,
 };
-pub use connector::{TcpConnParams, TcpConnectorConfig, UnixConnectorConfig};
+pub use connector::{TcpConnParams, TcpConnectorConfig, UnixConnectorConfig, DEFAULT_WRITE_STALL_TIMEOUT};
 pub use endpoint::{Endpoint, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER};
 pub use error::StartTlsError;
 pub use handle::{ConnHandle, ConnHandleBackend, EndpointTask, ExecuteFn, Task};

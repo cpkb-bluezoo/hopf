@@ -165,6 +165,13 @@ pub(crate) struct TcpConnection {
     write_blocked: bool,
     /// The reactor has this connection down for a write turn.
     pub turn_queued: bool,
+    /// Close the connection when someone has waited this long for the peer to
+    /// take anything; `None` never does.
+    write_stall_timeout: Option<Duration>,
+    /// Since when that wait has gone on with nothing taken.
+    waiting_since: Option<Instant>,
+    /// Stops the stall timer that is armed.
+    stall_cancel: Option<Arc<AtomicBool>>,
     /// Plaintext inbound when TLS is active: a ring too, fed from `net_in`
     /// only while it has room for what the next ciphertext can decrypt to.
     app_in: LoopBuf,
@@ -373,6 +380,9 @@ impl TcpConnection {
             close_notify_due: false,
             write_blocked: false,
             turn_queued: false,
+            write_stall_timeout: params.write_stall_timeout,
+            waiting_since: None,
+            stall_cancel: None,
             app_in,
             max_net_out: params.max_net_out,
             read_paused: false,
@@ -542,6 +552,77 @@ impl TcpConnection {
             ));
         } else {
             self.schedule_idle_check(timeout - idle);
+        }
+    }
+
+    /// Whether something is held up until the peer takes what is queued: a
+    /// sender waiting for room, or a close waiting to be finished.
+    fn waiting_on_peer(&self) -> bool {
+        self.open
+            && !self.connecting
+            && self.queued() > 0
+            && (self.close_requested || (self.write_ready.is_some() && self.write_room() == 0))
+    }
+
+    /// Start or stop timing the wait on the peer, as things now stand. Like the
+    /// idle check, the timer is looked at when it would be due and not reset for
+    /// every write.
+    pub fn note_wait(&mut self) {
+        let Some(timeout) = self.write_stall_timeout else {
+            return;
+        };
+        if !self.waiting_on_peer() {
+            self.waiting_since = None;
+            return;
+        }
+        if self.waiting_since.is_none() {
+            self.waiting_since = Some(Instant::now());
+            if self.stall_cancel.is_none() {
+                self.schedule_stall_check(timeout);
+            }
+        }
+    }
+
+    fn schedule_stall_check(&mut self, delay: Duration) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.stall_cancel = Some(Arc::clone(&cancelled));
+        let (reactor, token) = (self.reactor.clone(), self.token);
+        self.reactor.send(ReactorCmd::ScheduleTimer {
+            delay,
+            callback: Box::new(move || {
+                reactor.send(ReactorCmd::WithConn {
+                    token,
+                    task: Box::new(|conn| conn.on_stall_check()),
+                });
+            }),
+            cancelled,
+        });
+    }
+
+    fn cancel_stall(&mut self) {
+        if let Some(flag) = self.stall_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// The stall timer fired.
+    pub fn on_stall_check(&mut self) {
+        self.stall_cancel = None;
+        let (Some(timeout), Some(since)) = (self.write_stall_timeout, self.waiting_since) else {
+            return;
+        };
+        if !self.waiting_on_peer() {
+            self.waiting_since = None;
+            return;
+        }
+        let stalled = since.elapsed();
+        if stalled >= timeout {
+            self.close_with_error(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("write stalled: the peer took nothing for {} ms", stalled.as_millis()),
+            ));
+        } else {
+            self.schedule_stall_check(timeout - stalled);
         }
     }
 
@@ -907,6 +988,9 @@ impl TcpConnection {
                     self.net_out.advance(n);
                     self.lent = self.lent.min(self.queued());
                     self.touch();
+                    if self.waiting_since.is_some() {
+                        self.waiting_since = Some(Instant::now());
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     self.write_blocked = true;
@@ -1061,6 +1145,7 @@ impl TcpConnection {
 
     pub fn finish_close(&mut self) {
         self.cancel_idle();
+        self.cancel_stall();
         self.open = false;
         self.open_flag.store(false, Ordering::Release);
         self.closing = true;
