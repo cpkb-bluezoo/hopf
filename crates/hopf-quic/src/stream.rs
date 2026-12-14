@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use hopf_core::{
     ConnHandle, ConnHandleBackend, Endpoint, EndpointTask, ExecuteFn, SecurityInfo, StartTlsError,
-    Task, TimerHandle, WriteReadyCallback,
+    Task, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER,
 };
 
 use crate::driver::DriverCmd;
@@ -194,6 +194,13 @@ impl Endpoint for QuicStreamEndpoint {
             stream_id: self.stream_id,
         });
         self.wake();
+    }
+
+    fn write_room(&self) -> usize {
+        if !self.open || self.closing {
+            return 0;
+        }
+        WRITE_HIGH_WATER.saturating_sub(self.queues.lock().unwrap().out.len())
     }
 
     fn is_open(&self) -> bool {

@@ -18,6 +18,7 @@ pub mod acl;
 pub mod asn1;
 pub mod binding;
 pub mod bufpool;
+mod byte_queue;
 pub mod lines;
 pub mod composition;
 pub mod connector;
@@ -62,7 +63,7 @@ pub use composition::{
     Composition, CompositionRegistry, CompositionXmlError, CompositionXmlResult,
 };
 pub use connector::{TcpConnParams, TcpConnectorConfig, UnixConnectorConfig};
-pub use endpoint::{Endpoint, TimerHandle, WriteReadyCallback};
+pub use endpoint::{Endpoint, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER};
 pub use error::StartTlsError;
 pub use handle::{ConnHandle, ConnHandleBackend, EndpointTask, ExecuteFn, Task};
 pub use lines::take_crlf_line;

@@ -1504,6 +1504,9 @@ mod uni_stream_tests {
         close_connection_code: Option<u32>,
     }
     impl Endpoint for RecordingEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, _data: &[u8]) {}
         fn is_open(&self) -> bool {
             !self.closed
@@ -2211,6 +2214,9 @@ mod request_validation_tests {
         close_connection_code: Option<u32>,
     }
     impl Endpoint for RecordingEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, _data: &[u8]) {}
         fn is_open(&self) -> bool {
             !self.closed
@@ -2850,6 +2856,9 @@ mod non_incremental_slot_tests {
         }
     }
     impl Endpoint for RecordingEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, data: &[u8]) {
             self.sent.extend_from_slice(data);
         }

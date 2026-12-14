@@ -38,6 +38,16 @@ impl Aes128GcmKey {
             .map_err(|_| AeadError)
     }
 
+    /// Encrypt `data` in place under `nonce`/`aad` and return the tag, for a
+    /// caller building a record in a buffer of its own.
+    pub fn seal_in_place_separate_tag(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], AeadError> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
+            .map_err(|_| AeadError)?;
+        tag.as_ref().try_into().map_err(|_| AeadError)
+    }
+
     /// Decrypt `ciphertext` (tag included) in place under `nonce`/`aad`.
     /// Returns the plaintext length (tag truncated) on success.
     pub fn open_in_place(
@@ -88,6 +98,16 @@ impl AesGcmKey {
             .map_err(|_| AeadError)
     }
 
+    /// Encrypt `data` in place under `nonce`/`aad` and return the tag, for a
+    /// caller building a record in a buffer of its own.
+    pub fn seal_in_place_separate_tag(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], AeadError> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
+            .map_err(|_| AeadError)?;
+        tag.as_ref().try_into().map_err(|_| AeadError)
+    }
+
     /// Decrypt `ciphertext` (tag included) in place under `nonce`/`aad`.
     /// Returns the plaintext length (tag truncated) on success.
     pub fn open_in_place(&self, nonce: [u8; 12], aad: &[u8], ciphertext: &mut [u8]) -> Result<usize, AeadError> {
@@ -128,6 +148,16 @@ impl ChaCha20Poly1305Key {
         self.key
             .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), plaintext)
             .map_err(|_| AeadError)
+    }
+
+    /// Encrypt `data` in place under `nonce`/`aad` and return the tag, for a
+    /// caller building a record in a buffer of its own.
+    pub fn seal_in_place_separate_tag(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], AeadError> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
+            .map_err(|_| AeadError)?;
+        tag.as_ref().try_into().map_err(|_| AeadError)
     }
 
     /// Decrypt `ciphertext` (tag included) in place under `nonce`/`aad`.

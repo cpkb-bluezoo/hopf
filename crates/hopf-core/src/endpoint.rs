@@ -5,6 +5,8 @@
 use std::io;
 use std::time::Duration;
 
+use bytes::Bytes;
+
 use crate::error::StartTlsError;
 use crate::handle::{ConnHandle, Task};
 use crate::peer_addr::PeerAddr;
@@ -35,13 +37,60 @@ impl TimerHandle {
     }
 }
 
+/// How much may be waiting to be written before [`Endpoint::write_room`]
+/// reports none.
+pub const WRITE_HIGH_WATER: usize = 64 * 1024;
+
 /// Plaintext bidirectional channel (TCP today; UDP/QUIC stream seams later).
 ///
 /// All I/O methods except where noted run on the endpoint's owning reactor
 /// thread when invoked via [`crate::ProtocolHandler`] callbacks.
+///
+/// # Writing without running ahead of the peer
+///
+/// Nothing here blocks: what is sent is queued, and goes as fast as the peer
+/// takes it. A sender of more than a little keeps the queue small with three
+/// methods: ask [`write_room`](Self::write_room), give what there is room for
+/// to [`send_bytes`](Self::send_bytes), and when there is no room register
+/// [`on_write_ready`](Self::on_write_ready) and carry on from there.
+///
+/// ```
+/// use hopf_core::{Bytes, Endpoint};
+///
+/// fn pump(endpoint: &mut dyn Endpoint, mut body: Bytes) {
+///     while !body.is_empty() && endpoint.write_room() > 0 {
+///         let block = body.split_to(body.len().min(16 * 1024));
+///         endpoint.send_bytes(block);
+///     }
+///     if !body.is_empty() {
+///         endpoint.on_write_ready(Some(Box::new(move |endpoint| pump(endpoint, body))));
+///     }
+/// }
+/// ```
 pub trait Endpoint: Send {
-    /// Queue plaintext application data for sending.
+    /// Queue plaintext application data for sending, copying it.
+    ///
+    /// For protocol control data: replies, headers, framing. It is accepted
+    /// whatever the room, up to the connection's outbound limit, beyond which
+    /// the connection is closed.
     fn send(&mut self, data: &[u8]);
+
+    /// Queue plaintext application data for sending, by reference where the
+    /// transport can: a plaintext connection copies none of it, and TLS only
+    /// into the records it seals.
+    ///
+    /// The whole of `data` is taken. Give it no more than
+    /// [`write_room`](Self::write_room) calls for: one block beyond it is
+    /// harmless, but a sender that goes on with no room meets the connection's
+    /// outbound limit.
+    fn send_bytes(&mut self, data: Bytes) {
+        self.send(&data);
+    }
+
+    /// How many bytes may be sent now without queueing more than
+    /// [`WRITE_HIGH_WATER`] (or the connection's own limit, if that is less).
+    /// Zero once the connection is closing.
+    fn write_room(&self) -> usize;
 
     /// Whether the endpoint can still perform I/O.
     fn is_open(&self) -> bool;
@@ -112,13 +161,17 @@ pub trait Endpoint: Send {
     /// Resume inbound delivery after [`pause_read`](Self::pause_read).
     fn resume_read(&mut self);
 
-    /// One-shot callback when the outbound buffer has been fully drained.
-    /// If nothing is buffered when it is registered, it runs as soon as the
-    /// connection next can write.
+    /// Run `callback` once, when there is [room](Self::write_room) to write.
     ///
-    /// Replaces any previously registered callback. Pass `None` to clear.
-    /// Runs on the reactor thread. Not cleared automatically after firing —
-    /// the callback should re-arm or clear as needed.
+    /// It runs on the connection's thread, never from inside this call: if
+    /// there is room already, on the next turn of the event loop. It is then
+    /// forgotten, so a sender with more to write registers again (from inside
+    /// the callback if need be). Register only when there is something to
+    /// write: a callback that writes nothing and registers again runs again at
+    /// once.
+    ///
+    /// Replaces any previously registered callback. Pass `None` to clear. A
+    /// callback still waiting when the connection closes is dropped unrun.
     fn on_write_ready(&mut self, callback: Option<WriteReadyCallback>);
 
     /// Run `task` on this endpoint's reactor thread.

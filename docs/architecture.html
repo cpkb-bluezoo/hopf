@@ -321,7 +321,7 @@
 </tr>
 <tr>
 <td><strong>Outbound buffer</strong> (<code>net_out</code>)</td>
-<td>A pooled byte buffer that <code>Endpoint::send(&amp;[u8])</code> appends to and the reactor drains when the socket is writable. It is capped by <code>max_net_out</code>; a connection that exceeds the cap is closed and the handler is told why.</td>
+<td>A queue of segments that the reactor writes to the socket with vectored writes. <code>Endpoint::send(&amp;[u8])</code> copies onto the end of it; <code>Endpoint::send_bytes(Bytes)</code> adds the buffer by reference. It is capped by <code>max_net_out</code>; a connection that goes on being written to beyond the cap is closed and the handler is told why.</td>
 </tr>
 <tr>
 <td><strong>Buffer pool</strong></td>
@@ -337,7 +337,7 @@
 <li><strong>Hold none of the stream yourself.</strong> A handler keeps bounded parser state (a verb, a partially read number), never a growing copy of the input. Message bodies are passed on as they arrive, not collected.</li>
 <li><strong>The ring can wrap.</strong> <code>buf.readable_spans()</code> returns the readable bytes as up to two slices. <code>hopf_core::take_crlf_line</code> reads a CRLF-terminated line across the wrap, and <code>hopf_core::with_slice</code> lends a single contiguous slice to a parser that wants one (copying only if the ring has wrapped).</li>
 <li><strong>A token that can never fit is an error.</strong> If the ring is full and the handler consumed nothing, the token is larger than the ring will ever hold. Report it with <code>Endpoint::fail</code>; do not start buffering.</li>
-<li><strong>Backpressure is automatic.</strong> While the ring is full and the handler is not consuming, the reactor stops reading the socket. Handlers can also call <code>pause_read</code> / <code>resume_read</code> explicitly (for example while a storage operation is in flight) and use <code>on_write_ready</code> to wait for the outbound buffer to drain.</li>
+<li><strong>Backpressure is automatic.</strong> While the ring is full and the handler is not consuming, the reactor stops reading the socket. Handlers can also call <code>pause_read</code> / <code>resume_read</code> explicitly (for example while a storage operation is in flight) and ask <code>write_room</code> before writing, waiting with <code>on_write_ready</code> when there is none.</li>
 </ul>
 <pre><code>fn receive(&amp;mut self, endpoint: &amp;mut dyn Endpoint, buf: &amp;mut LoopBuf) {
     // A partial line stays in the ring until its CRLF arrives.
@@ -345,7 +345,17 @@
         self.on_command(endpoint, &amp;line);
     }
 }</code></pre>
-<p>Egress is deliberately simpler: <code>send(&amp;[u8])</code> copies into the outbound buffer, which is capped (on a TLS connection what is written in one event is held and sealed together at the end of it, so a handler that makes many small <code>send</code>s makes a few full records, not one each; the held bytes count against the cap, a close seals them first, and a write as large as a record is sealed as it is), so a handler that produces faster than the peer reads is stopped by the cap or by <code>on_write_ready</code>. Callbacks that deliver application payload to user code (an HTTP body chunk, a WebSocket message fragment) hand out slices of the ring or of a decoded frame; they are consumed during the call.</p>
+<p>Egress never blocks: what is sent is queued and goes as fast as the peer takes it. A sender of more than a little keeps the queue small with three methods. <code>write_room()</code> says how many bytes may be sent before more than <code>WRITE_HIGH_WATER</code> (64 KiB, or <code>max_net_out</code> if that is less) is waiting. <code>send_bytes(Bytes)</code> queues a buffer by reference: a plaintext connection copies none of it, and TLS seals it into records only as the socket takes what is ahead of it. <code>on_write_ready</code> runs a callback once, when there is room: on the connection's thread, never from inside the call that registers it, and on the next turn of the loop if there is room already. <code>send(&amp;[u8])</code> copies, and is for protocol control data; on a TLS connection what is written in one event is held and sealed together at the end of it, so a handler that makes many small <code>send</code>s makes a few full records, not one each. A buffer offered while there is room is taken whole, however large; a sender that carries on with no room meets <code>max_net_out</code> and the connection is closed.</p>
+<pre><code>fn pump(endpoint: &amp;mut dyn Endpoint, mut body: Bytes) {
+    while !body.is_empty() &amp;&amp; endpoint.write_room() &gt; 0 {
+        let block = body.split_to(body.len().min(16 * 1024));
+        endpoint.send_bytes(block);
+    }
+    if !body.is_empty() {
+        endpoint.on_write_ready(Some(Box::new(move |endpoint| pump(endpoint, body))));
+    }
+}</code></pre>
+<p>Callbacks that deliver application payload to user code (an HTTP body chunk, a WebSocket message fragment) hand out slices of the ring or of a decoded frame; they are consumed during the call.</p>
 <h2 id="storage-and-dns">Storage and DNS</h2>
 <p>mio covers <strong>sockets</strong>, not arbitrary filesystem I/O. Mail, FTP, WebDAV and large body paths use an explicit <strong>storage executor</strong>: blocking or off-loop file work, <strong>never</strong> on the reactor thread. A handler pauses reads, submits the operation, and resumes from the completion callback, which runs back on the connection's own reactor.</p>
 <p>Name resolution is a <strong>substrate</strong> in <code>hopf-dns</code>, not a bolt-on product, and every dialling crate uses it:</p>
@@ -496,7 +506,7 @@
 <tbody>
 <tr>
 <td><code>Endpoint</code></td>
-<td>Transport face: <code>send</code>, <code>close</code>, <code>fail</code>, <code>start_tls</code> / <code>start_client_tls</code>, <code>pause_read</code> / <code>resume_read</code>, <code>on_write_ready</code>, <code>execute</code>, <code>schedule_timer</code>, <code>handle</code> (a cloneable <code>ConnHandle</code>), local and remote addresses, PROXY protocol TLVs, <code>security_info</code></td>
+<td>Transport face: <code>send</code>, <code>close</code>, <code>fail</code>, <code>start_tls</code> / <code>start_client_tls</code>, <code>pause_read</code> / <code>resume_read</code>, <code>write_room</code>, <code>send_bytes</code>, <code>on_write_ready</code>, <code>execute</code>, <code>schedule_timer</code>, <code>handle</code> (a cloneable <code>ConnHandle</code>), local and remote addresses, PROXY protocol TLVs, <code>security_info</code></td>
 </tr>
 <tr>
 <td><code>ProtocolHandler</code></td>

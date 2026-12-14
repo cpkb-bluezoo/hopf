@@ -142,6 +142,10 @@ impl<S: TunnelSink> Endpoint for StreamEndpoint<'_, S> {
         self.inner.resume_read();
     }
 
+    fn write_room(&self) -> usize {
+        self.inner.write_room()
+    }
+
     fn on_write_ready(&mut self, callback: Option<WriteReadyCallback>) {
         self.inner.on_write_ready(callback);
     }

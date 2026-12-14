@@ -118,10 +118,10 @@ impl AeadDirection {
         }
     }
 
-    fn seal_in_place_append_tag(&self, nonce: [u8; 12], aad: &[u8], plaintext: &mut Vec<u8>) -> Result<(), AeadError> {
+    fn seal_in_place_separate_tag(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], AeadError> {
         match &self.key {
-            DirectionKey::Gcm { key, .. } => key.seal_in_place_append_tag(nonce, aad, plaintext),
-            DirectionKey::ChaCha { key, .. } => key.seal_in_place_append_tag(nonce, aad, plaintext),
+            DirectionKey::Gcm { key, .. } => key.seal_in_place_separate_tag(nonce, aad, data),
+            DirectionKey::ChaCha { key, .. } => key.seal_in_place_separate_tag(nonce, aad, data),
         }
     }
 
@@ -214,18 +214,21 @@ fn additional_data(seq: u64, content_type: u8, plaintext_len: usize) -> [u8; 13]
 fn write_encrypted_record(dir: &mut AeadDirection, content_type: u8, payload: &[u8], out: &mut Vec<u8>) {
     let aad = additional_data(dir.seq, content_type, payload.len());
     let nonce = dir.local_nonce();
-    let mut ciphertext = payload.to_vec();
-    dir.seal_in_place_append_tag(nonce, &aad, &mut ciphertext)
-        .expect("seal with a freshly derived key never fails");
     let has_explicit = dir.has_explicit_nonce();
     let explicit_nonce = dir.seq.to_be_bytes();
-    let record_len = (if has_explicit { explicit_nonce.len() } else { 0 } + ciphertext.len()) as u16;
+    let record_len = (if has_explicit { explicit_nonce.len() } else { 0 } + payload.len() + 16) as u16;
+    out.reserve(5 + record_len as usize);
     out.extend_from_slice(&[content_type, 0x03, 0x03]);
     out.extend_from_slice(&record_len.to_be_bytes());
     if has_explicit {
         out.extend_from_slice(&explicit_nonce);
     }
-    out.extend_from_slice(&ciphertext);
+    let start = out.len();
+    out.extend_from_slice(payload);
+    let tag = dir
+        .seal_in_place_separate_tag(nonce, &aad, &mut out[start..])
+        .expect("seal with a freshly derived key never fails");
+    out.extend_from_slice(&tag);
     dir.seq = dir.seq.wrapping_add(1);
 }
 
@@ -239,7 +242,7 @@ fn write_fragmented<S: Tls12RecordSink + ?Sized>(state: &mut RecordState, conten
         }
     }
     if !out.is_empty() {
-        sink.ciphertext_ready(&out);
+        sink.ciphertext_owned(out);
     }
 }
 

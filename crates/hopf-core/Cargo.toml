@@ -75,3 +75,8 @@ required-features = ["integration"]
 name = "tls_shared_records"
 path = "tests/tls_shared_records.rs"
 required-features = ["integration"]
+
+[[test]]
+name = "write_readiness"
+path = "tests/write_readiness.rs"
+required-features = ["integration"]

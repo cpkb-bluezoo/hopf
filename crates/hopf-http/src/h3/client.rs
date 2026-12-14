@@ -1180,6 +1180,9 @@ mod status_validation_tests {
         sent: Vec<u8>,
     }
     impl Endpoint for RecordingEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, data: &[u8]) {
             self.sent.extend_from_slice(data);
         }
@@ -2026,6 +2029,9 @@ mod client_upgrade_tests {
         sent: Vec<u8>,
     }
     impl Endpoint for RecordingEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, data: &[u8]) {
             self.sent.extend_from_slice(data);
         }

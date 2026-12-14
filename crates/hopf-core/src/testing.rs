@@ -197,6 +197,13 @@ impl Endpoint for TestEndpoint {
     fn resume_read(&mut self) {
         self.0.paused.store(false, Ordering::Relaxed);
     }
+    /// What has not been taken by the test counts as queued.
+    fn write_room(&self) -> usize {
+        if self.0.closed.load(Ordering::Relaxed) {
+            return 0;
+        }
+        crate::endpoint::WRITE_HIGH_WATER.saturating_sub(self.0.out.lock().unwrap().len())
+    }
     fn on_write_ready(&mut self, callback: Option<crate::endpoint::WriteReadyCallback>) {
         *self.0.write_ready.lock().unwrap() = callback;
     }

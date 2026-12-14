@@ -156,11 +156,10 @@ impl H1SessionClientCodec {
     }
 
     /// If a short-write resume callback is registered (see
-    /// [`MAX_UNFLUSHED_BODY`]), have it run once `endpoint` has drained
-    /// everything sent to it so far, and not before: the staging buffer being
-    /// handed over says nothing about the socket, and a writer that carries on
-    /// at every callback would outrun a slow peer. Call after the bytes from
-    /// [`Self::take_outbound`] have been sent.
+    /// [`MAX_UNFLUSHED_BODY`]), have it run once `endpoint` has room again,
+    /// and not before: the staging buffer being handed over says nothing about
+    /// the socket, and a writer that carries on regardless would outrun a slow
+    /// peer. Call after the bytes from [`Self::take_outbound`] have been sent.
     pub fn arm_writable(&mut self, endpoint: &mut dyn Endpoint) {
         if !self.inner.lock().unwrap().has_writable_callback() {
             return;

@@ -282,6 +282,9 @@ mod tests {
     struct FakeEndpoint;
 
     impl Endpoint for FakeEndpoint {
+        fn write_room(&self) -> usize {
+            crate::WRITE_HIGH_WATER
+        }
         fn send(&mut self, _data: &[u8]) {}
         fn is_open(&self) -> bool {
             true

@@ -7,6 +7,7 @@ use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::Duration;
 use std::thread::{self, JoinHandle};
 
 use mio::net::UdpSocket;
@@ -45,6 +46,9 @@ pub(crate) struct Reactor {
     open: Arc<std::sync::atomic::AtomicUsize>,
     /// A drain has begun: handlers are told as they register.
     draining: bool,
+    /// Connections due a write turn on the next pass of the loop, whether or
+    /// not their sockets report anything.
+    turns: Vec<Token>,
 }
 
 impl Reactor {
@@ -79,6 +83,7 @@ impl Reactor {
                     active,
                     open,
                     draining: false,
+                    turns: Vec::new(),
                 };
                 if let Err(e) = reactor.run() {
                     crate::telemetry::subsystem_log(
@@ -97,10 +102,19 @@ impl Reactor {
             self.drain_commands()?;
             self.timers.fire_due();
 
-            let timeout = self.timers.poll_timeout();
+            // Turns asked for from here on wait for the pass after this one.
+            let due = std::mem::take(&mut self.turns);
+            let timeout = if due.is_empty() {
+                self.timers.poll_timeout()
+            } else {
+                Some(Duration::ZERO)
+            };
             match self.poll.poll(&mut self.events, timeout) {
                 Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    self.turns.extend(due);
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
 
@@ -131,6 +145,12 @@ impl Reactor {
             }
             for token in writable {
                 if !self.udps.contains_key(&token) {
+                    self.handle_writable(token)?;
+                }
+            }
+            for token in due {
+                if let Some(conn) = self.conns.get_mut(&token) {
+                    conn.turn_queued = false;
                     self.handle_writable(token)?;
                 }
             }
@@ -331,6 +351,7 @@ impl Reactor {
         }
         self.conns.insert(token, conn);
         self.open.fetch_add(1, Ordering::AcqRel);
+        self.queue_turn(token);
         if self.draining {
             if let Some(conn) = self.conns.get_mut(&token) {
                 conn.call_drain();
@@ -434,12 +455,24 @@ impl Reactor {
         };
         if !open {
             self.close_conn(token);
-        } else if dirty {
+            return Ok(());
+        }
+        if dirty {
             if let Some(conn) = self.conns.get_mut(&token) {
                 sync_interest(&self.poll, conn)?;
             }
         }
+        self.queue_turn(token);
         Ok(())
+    }
+
+    fn queue_turn(&mut self, token: Token) {
+        if let Some(conn) = self.conns.get_mut(&token) {
+            if !conn.turn_queued && conn.needs_turn() {
+                conn.turn_queued = true;
+                self.turns.push(token);
+            }
+        }
     }
 
     fn close_conn(&mut self, token: Token) {

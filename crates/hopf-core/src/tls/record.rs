@@ -53,6 +53,12 @@ pub trait TlsRecordSink {
     /// TLS record bytes to write to the socket.
     fn ciphertext_ready(&mut self, data: &[u8]);
 
+    /// TLS record bytes to write to the socket, in a buffer the sink may keep,
+    /// sparing a copy.
+    fn ciphertext_owned(&mut self, data: Vec<u8>) {
+        self.ciphertext_ready(&data);
+    }
+
     /// Decrypted application data (post-handshake `ApplicationData` records).
     fn application_data(&mut self, plaintext: &[u8]);
 
@@ -146,11 +152,11 @@ impl DirectionalKeys {
             && self.seq >= AES_GCM_CONFIDENTIALITY_LIMIT
     }
 
-    fn seal_in_place_append_tag(&self, nonce: [u8; 12], aad: &[u8], plaintext: &mut Vec<u8>) -> Result<(), AeadError> {
+    fn seal_in_place_separate_tag(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], AeadError> {
         match &self.key {
-            AeadKeyKind::Aes128Gcm(k) => k.seal_in_place_append_tag(nonce, aad, plaintext),
-            AeadKeyKind::Aes256Gcm(k) => k.seal_in_place_append_tag(nonce, aad, plaintext),
-            AeadKeyKind::ChaCha20Poly1305(k) => k.seal_in_place_append_tag(nonce, aad, plaintext),
+            AeadKeyKind::Aes128Gcm(k) => k.seal_in_place_separate_tag(nonce, aad, data),
+            AeadKeyKind::Aes256Gcm(k) => k.seal_in_place_separate_tag(nonce, aad, data),
+            AeadKeyKind::ChaCha20Poly1305(k) => k.seal_in_place_separate_tag(nonce, aad, data),
         }
     }
 
@@ -277,10 +283,8 @@ fn write_plaintext_record(content_type: u8, payload: &[u8], out: &mut Vec<u8>) {
 }
 
 fn write_encrypted_record(write: &mut DirectionalKeys, inner_type: u8, payload: &[u8], out: &mut Vec<u8>) {
-    let mut plain = Vec::with_capacity(payload.len() + 1);
-    plain.extend_from_slice(payload);
-    plain.push(inner_type);
-    let cipher_len = (plain.len() + 16) as u16;
+    // The content type octet and the tag follow the payload.
+    let cipher_len = (payload.len() + 1 + 16) as u16;
     let header = [
         CONTENT_APPLICATION_DATA,
         0x03,
@@ -289,12 +293,16 @@ fn write_encrypted_record(write: &mut DirectionalKeys, inner_type: u8, payload: 
         cipher_len as u8,
     ];
     let nonce = write.nonce();
-    write
-        .seal_in_place_append_tag(nonce, &header, &mut plain)
-        .expect("seal with a freshly derived key never fails");
-    write.advance();
+    out.reserve(header.len() + cipher_len as usize);
     out.extend_from_slice(&header);
-    out.extend_from_slice(&plain);
+    let start = out.len();
+    out.extend_from_slice(payload);
+    out.push(inner_type);
+    let tag = write
+        .seal_in_place_separate_tag(nonce, &header, &mut out[start..])
+        .expect("seal with a freshly derived key never fails");
+    out.extend_from_slice(&tag);
+    write.advance();
 }
 
 fn write_fragmented<S: TlsRecordSink + ?Sized>(state: &mut RecordState, content_type: u8, data: &[u8], sink: &mut S) {
@@ -317,7 +325,7 @@ fn write_fragmented<S: TlsRecordSink + ?Sized>(state: &mut RecordState, content_
         }
     }
     if !out.is_empty() {
-        sink.ciphertext_ready(&out);
+        sink.ciphertext_owned(out);
     }
 }
 

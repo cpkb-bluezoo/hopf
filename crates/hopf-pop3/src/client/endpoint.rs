@@ -1070,6 +1070,9 @@ mod tests {
     }
 
     impl Endpoint for FakeEp {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, data: &[u8]) {
             self.sent.extend_from_slice(data);
         }

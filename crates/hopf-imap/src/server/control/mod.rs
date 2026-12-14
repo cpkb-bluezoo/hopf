@@ -2213,6 +2213,9 @@ mod append_offload_tests {
     /// and `sync_pending_append`/`enqueue_or_dispatch` can run.
     struct NoopEndpoint;
     impl Endpoint for NoopEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, _data: &[u8]) {}
         fn is_open(&self) -> bool {
             true

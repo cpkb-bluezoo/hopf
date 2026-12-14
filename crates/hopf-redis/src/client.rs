@@ -1764,7 +1764,7 @@ fn drain_writes(inner: &Arc<Inner>, conn_id: u64, ep: &mut dyn Endpoint, from_dr
     }
 }
 
-/// Ask to be called again when the connection's outbound buffer has drained.
+/// Ask to be called again when the connection has room to write.
 fn wait_for_drain(inner: &Arc<Inner>, conn_id: u64, ep: &mut dyn Endpoint) {
     inner.state.lock().unwrap().drain_wait = true;
     let inner = Arc::clone(inner);

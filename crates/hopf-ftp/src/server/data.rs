@@ -741,6 +741,9 @@ mod tests {
     }
 
     impl Endpoint for FakeEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, _data: &[u8]) {}
         fn is_open(&self) -> bool {
             !self.closed

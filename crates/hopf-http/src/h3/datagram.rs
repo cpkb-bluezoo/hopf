@@ -124,6 +124,9 @@ mod tests {
     }
 
     impl hopf_core::Endpoint for RecordingEndpoint {
+        fn write_room(&self) -> usize {
+            hopf_core::WRITE_HIGH_WATER
+        }
         fn send(&mut self, _data: &[u8]) {}
         fn is_open(&self) -> bool {
             true

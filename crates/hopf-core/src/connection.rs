@@ -2,7 +2,7 @@
 
 //! TCP connection state implementing [`Endpoint`].
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,17 +10,18 @@ use std::time::{Duration, Instant};
 
 use mio::event::Source;
 use mio::net::{TcpStream, UnixStream};
+use bytes::Bytes;
 use loopbuf::LoopBuf;
 use mio::{Interest, Registry, Token};
 
 use crate::bufpool::BufferPool;
+use crate::byte_queue::ByteQueue;
 use crate::cmd::{ReactorCmd, ReactorHandle};
 use crate::connector::TcpConnParams;
-use crate::endpoint::{Endpoint, TimerHandle, WriteReadyCallback};
+use crate::endpoint::{Endpoint, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER};
 use crate::error::StartTlsError;
 use crate::handle::{ConnHandle, Task};
 use crate::handler::ProtocolHandler;
-use crate::listener::DEFAULT_BUFFER_SIZE;
 use crate::peer_addr::PeerAddr;
 use crate::proxy_protocol::{self, ProxyHeaderOutcome, ProxyTlv};
 use crate::security::SecurityInfo;
@@ -89,6 +90,13 @@ impl Write for Stream {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(s) => s.write_vectored(bufs),
+            Stream::Unix(s) => s.write_vectored(bufs),
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Stream::Tcp(s) => s.flush(),
@@ -139,13 +147,24 @@ pub(crate) struct TcpConnection {
     /// Wire ring (ciphertext when TLS is active, plaintext otherwise). Its
     /// size is fixed for the life of the connection.
     net_in: LoopBuf,
-    net_out: Vec<u8>,
-    /// Application data written while TLS is active and not yet sealed, so
-    /// that what a handler writes in one go shares records instead of making
-    /// one each. Sealed when it fills a record, before the write to the
-    /// socket (which is at the end of whatever event the writes were made in)
-    /// and before a close; it counts against `max_net_out` like `net_out`.
-    plain_out: Vec<u8>,
+    /// What is to go to the socket: ciphertext when TLS is active.
+    net_out: ByteQueue,
+    /// Application data written while TLS is active and not yet sealed. What a
+    /// handler writes in one go shares records instead of making one each, and
+    /// a large buffer is sealed only as the socket takes what is before it, so
+    /// that its ciphertext is never held whole. It counts against
+    /// `max_net_out` like `net_out`.
+    plain_out: ByteQueue,
+    /// How much of what is queued was given by reference while there was room,
+    /// and so is over `max_net_out` without any fault in the sender.
+    lent: usize,
+    /// A `close_notify` is to follow what is still to be sealed.
+    close_notify_due: bool,
+    /// The socket would not take all that was offered it: a writable event
+    /// will say when it will take more.
+    write_blocked: bool,
+    /// The reactor has this connection down for a write turn.
+    pub turn_queued: bool,
     /// Plaintext inbound when TLS is active: a ring too, fed from `net_in`
     /// only while it has room for what the next ciphertext can decrypt to.
     app_in: LoopBuf,
@@ -203,9 +222,18 @@ fn placeholder_ring() -> LoopBuf {
     LoopBuf::with_capacity(1)
 }
 
-/// How much application data is staged before it is sealed without waiting for
-/// the end of the event: a full TLS record.
+/// Application data of at least this much, a full TLS record, is sealed as it is
+/// written rather than copied to wait for the end of the event.
 const STAGE_LIMIT: usize = 16 * 1024;
+
+/// Waiting plaintext is sealed while less than this is sealed and unsent.
+const SEAL_AHEAD: usize = 64 * 1024;
+
+/// How much plaintext is taken to be sealed at a time.
+const SEAL_CHUNK: usize = 64 * 1024;
+
+/// Segments offered to one vectored write.
+const IOV_MAX: usize = 64;
 
 /// The smallest inbound ring a connection gets: a TLS record is up to 16 KiB
 /// and the ring must hold one whole.
@@ -251,14 +279,18 @@ struct TlsPumpOutcome {
 /// caller to act on once this adapter's borrow ends (handler callbacks need
 /// `&mut TcpConnection` as a whole, which this partial borrow can't offer).
 struct TlsSinkAdapter<'a> {
-    net_out: &'a mut Vec<u8>,
+    net_out: &'a mut ByteQueue,
     app_in: &'a mut LoopBuf,
     outcome: &'a mut TlsPumpOutcome,
 }
 
 impl TlsRecordSink for TlsSinkAdapter<'_> {
     fn ciphertext_ready(&mut self, data: &[u8]) {
-        self.net_out.extend_from_slice(data);
+        self.net_out.push_slice(data);
+    }
+
+    fn ciphertext_owned(&mut self, data: Vec<u8>) {
+        self.net_out.push_vec(data);
     }
 
     fn application_data(&mut self, plaintext: &[u8]) {
@@ -304,8 +336,6 @@ impl TcpConnection {
             .local_addr()
             .unwrap_or_else(|_| PeerAddr::Inet(SocketAddr::from(([0, 0, 0, 0], 0))));
         let net_in = pool.acquire_ring(params.max_net_in.max(MIN_NET_IN_BYTES));
-        let net_out = pool.acquire(DEFAULT_BUFFER_SIZE);
-        let plain_out = Vec::new();
         let tls = if params.secure {
             if let Some(connector) = params.tls_connector.as_ref() {
                 let name = params.server_name.as_deref().ok_or_else(|| {
@@ -337,8 +367,12 @@ impl TcpConnection {
             stream,
             handler: Some(handler),
             net_in,
-            net_out,
-            plain_out,
+            net_out: ByteQueue::default(),
+            plain_out: ByteQueue::default(),
+            lent: 0,
+            close_notify_due: false,
+            write_blocked: false,
+            turn_queued: false,
             app_in,
             max_net_out: params.max_net_out,
             read_paused: false,
@@ -721,7 +755,9 @@ impl TcpConnection {
                 "plaintext buffer overflow",
             ));
         }
-        if self.net_out.len() > self.max_net_out {
+        // What the engine writes of its own accord (handshake, alerts, key
+        // updates) is bounded too.
+        if self.queued() > self.max_net_out.saturating_add(self.lent).saturating_add(SEAL_AHEAD) {
             return Err(io::Error::new(ErrorKind::OutOfMemory, "outbound buffer overflow during TLS flush"));
         }
         if let Some(info) = outcome.established {
@@ -818,44 +854,86 @@ impl TcpConnection {
             self.interest_dirty = true;
             return Ok(WriteOutcome::WouldBlock);
         }
-        // What was written in this event is sealed together, now that there
-        // is no more of it to come.
-        self.flush_plain();
-        while !self.net_out.is_empty() {
-            match self.stream.write(&self.net_out) {
+        self.write_blocked = false;
+        self.flush_queues()?;
+        if !self.close_requested && self.write_ready.is_some() && self.write_room() > 0 {
+            if let Some(cb) = self.write_ready.take() {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cb(self);
+                }));
+                if let Err(payload) = outcome {
+                    self.log_runtime_error(
+                        "connection.write_ready.panic",
+                        format!("on_write_ready panicked on {}: {payload:?}", self.remote),
+                    );
+                    self.force_close();
+                    return Ok(WriteOutcome::Closed);
+                }
+                // What it wrote goes now; if it registered again it has
+                // another turn coming.
+                if self.open {
+                    self.flush_queues()?;
+                }
+            }
+        }
+        self.interest_dirty = true;
+        Ok(if self.write_blocked {
+            WriteOutcome::WouldBlock
+        } else if self.close_requested {
+            WriteOutcome::CloseAfterFlush
+        } else {
+            WriteOutcome::Drained
+        })
+    }
+
+    /// Writes what is queued until there is none left or the socket will take
+    /// no more, sealing waiting plaintext as room is made for it.
+    fn flush_queues(&mut self) -> io::Result<()> {
+        loop {
+            self.seal_pending();
+            if self.net_out.is_empty() {
+                return Ok(());
+            }
+            let written = {
+                let mut slices = [IoSlice::new(&[]); IOV_MAX];
+                let n = self.net_out.io_slices(&mut slices);
+                self.stream.write_vectored(&slices[..n])
+            };
+            match written {
                 Ok(0) => {
                     return Err(io::Error::new(ErrorKind::WriteZero, "write returned 0"));
                 }
                 Ok(n) => {
-                    self.net_out.drain(..n);
+                    self.net_out.advance(n);
+                    self.lent = self.lent.min(self.queued());
                     self.touch();
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.write_blocked = true;
                     self.interest_dirty = true;
-                    return Ok(WriteOutcome::WouldBlock);
+                    return Ok(());
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
-        if self.close_requested {
-            self.interest_dirty = true;
-            return Ok(WriteOutcome::CloseAfterFlush);
+    }
+
+    /// Whether the reactor should give this connection a write turn without
+    /// waiting for the socket to report one: there is room for a sender that
+    /// is waiting for it, or something queued that has not been offered to the
+    /// socket yet.
+    pub fn needs_turn(&self) -> bool {
+        if !self.open || self.connecting {
+            return false;
         }
-        if let Some(cb) = self.write_ready.take() {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                cb(self);
-            }));
-            if let Err(payload) = outcome {
-                self.log_runtime_error(
-                    "connection.write_ready.panic",
-                    format!("on_write_ready panicked on {}: {payload:?}", self.remote),
-                );
-                self.force_close();
-                return Ok(WriteOutcome::Closed);
-            }
-        }
-        self.interest_dirty = true;
-        Ok(WriteOutcome::Drained)
+        let waiter = self.write_ready.is_some() && self.write_room() > 0;
+        let unoffered = !self.write_blocked && (self.queued() > 0 || self.close_requested);
+        waiter || unoffered
+    }
+
+    fn queued(&self) -> usize {
+        self.net_out.len() + self.plain_out.len()
     }
 
     /// Whether a PROXY protocol header is still awaited, i.e. `connected`
@@ -965,6 +1043,8 @@ impl TcpConnection {
         self.close_requested = true;
         self.net_out.clear();
         self.plain_out.clear();
+        self.lent = 0;
+        self.close_notify_due = false;
         self.interest_dirty = true;
     }
 
@@ -996,44 +1076,27 @@ impl TcpConnection {
 
     pub fn release_buffers(&mut self) {
         let inn = std::mem::replace(&mut self.net_in, placeholder_ring());
-        let out = std::mem::take(&mut self.net_out);
-        let staged = std::mem::take(&mut self.plain_out);
         self.pool.release_ring(inn);
-        self.pool.release(out);
-        if staged.capacity() > 0 {
-            self.pool.release(staged);
-        }
+        self.net_out.clear();
+        self.plain_out.clear();
         let app = std::mem::replace(&mut self.app_in, placeholder_ring());
         self.pool.release_ring(app);
     }
 
-    fn append_out(&mut self, data: &[u8]) {
-        if !self.open || self.closing {
-            return;
+    /// Whether `add` more bytes may be queued. If not, the sender has gone on
+    /// writing with no room, and the connection is closed.
+    fn admit(&mut self, add: usize) -> bool {
+        let held = self.queued().saturating_add(add);
+        if held <= self.max_net_out.saturating_add(self.lent) {
+            return true;
         }
-        let new_len = self.net_out.len() + data.len();
-        if new_len > self.max_net_out {
-            let message = format!(
-                "outbound buffer overflow on {} ({new_len} > {})",
-                self.remote, self.max_net_out
-            );
-            self.log_runtime_error("connection.outbound.overflow", message.clone());
-            self.close_with_error(io::Error::new(ErrorKind::OutOfMemory, message));
-            return;
-        }
-        if new_len > self.net_out.capacity() {
-            let grow_to = new_len
-                .next_power_of_two()
-                .min(self.max_net_out)
-                .max(new_len);
-            let mut new_buf = self.pool.acquire(grow_to);
-            new_buf.clear();
-            new_buf.extend_from_slice(&self.net_out);
-            let old = std::mem::replace(&mut self.net_out, new_buf);
-            self.pool.release(old);
-        }
-        self.net_out.extend_from_slice(data);
-        self.interest_dirty = true;
+        let message = format!(
+            "outbound buffer overflow on {} ({held} > {})",
+            self.remote, self.max_net_out
+        );
+        self.log_runtime_error("connection.outbound.overflow", message.clone());
+        self.close_with_error(io::Error::new(ErrorKind::OutOfMemory, message));
+        false
     }
 
     fn send_plaintext(&mut self, data: &[u8]) {
@@ -1041,71 +1104,84 @@ impl TcpConnection {
             return;
         }
         match self.tls.as_ref() {
-            // Once the handshake is done what is written is staged, to be
-            // sealed with whatever else is written in the same event.
-            Some(tls) if tls.is_complete() => self.stage(data),
-            Some(_) => self.seal(data),
-            None => self.append_out(data),
+            Some(tls) if !tls.is_complete() => self.seal(data),
+            Some(_) => self.stage(data),
+            None => {
+                if self.admit(data.len()) {
+                    self.net_out.push_slice(data);
+                    self.interest_dirty = true;
+                }
+            }
         }
+    }
+
+    /// Queues a buffer by reference.
+    fn send_shared(&mut self, data: Bytes) {
+        if !self.open || self.closing || data.is_empty() {
+            return;
+        }
+        let secure = match self.tls.as_ref() {
+            Some(tls) if !tls.is_complete() => return self.seal(&data),
+            tls => tls.is_some(),
+        };
+        // A buffer offered while there is room is taken whole, however large:
+        // holding it costs the connection nothing.
+        if self.write_room() > 0 {
+            self.lent = self.lent.saturating_add(data.len());
+        }
+        if !self.admit(data.len()) {
+            return;
+        }
+        if secure {
+            self.plain_out.push_bytes(data);
+        } else {
+            self.net_out.push_bytes(data);
+        }
+        self.interest_dirty = true;
     }
 
     /// Takes application data to be sealed with what else is written before the
-    /// socket is next written to. A write as large as a record is not copied:
-    /// what was staged before it is sealed, then it is.
+    /// socket is next written to, which is at the end of whatever event the
+    /// writes were made in. A write as large as a record is sealed at once
+    /// instead, after what was waiting, if little is queued ahead of it.
     fn stage(&mut self, data: &[u8]) {
-        if data.len() >= STAGE_LIMIT {
-            self.flush_plain();
+        if !self.admit(data.len()) {
+            return;
+        }
+        if data.len() >= STAGE_LIMIT && self.queued() < SEAL_AHEAD {
+            while let Some(waiting) = self.plain_out.pop_chunk(SEAL_CHUNK) {
+                self.seal(&waiting);
+            }
             if self.open {
                 self.seal(data);
             }
-            return;
+        } else {
+            self.plain_out.push_slice(data);
         }
-        let held = self.net_out.len() + self.plain_out.len() + data.len();
-        if held > self.max_net_out {
-            let message = format!("outbound buffer overflow on {} ({held} > {})", self.remote, self.max_net_out);
-            self.log_runtime_error("connection.outbound.overflow", message.clone());
-            self.close_with_error(io::Error::new(ErrorKind::OutOfMemory, message));
-            return;
-        }
-        if self.plain_out.capacity() == 0 {
-            self.plain_out = self.pool.acquire(STAGE_LIMIT * 2);
-            self.plain_out.clear();
-        }
-        self.plain_out.extend_from_slice(data);
         self.interest_dirty = true;
-        if self.plain_out.len() >= STAGE_LIMIT {
-            self.seal_full_records();
-        }
     }
 
-    /// Seals the whole records' worth of what is staged and keeps the rest,
-    /// which has still room to share a record with what comes.
-    fn seal_full_records(&mut self) {
-        let mut staged = std::mem::take(&mut self.plain_out);
-        let whole = staged.len() / STAGE_LIMIT * STAGE_LIMIT;
-        if self.open && whole > 0 {
-            self.seal(&staged[..whole]);
+    /// Seals waiting plaintext as far ahead of the socket as is wanted, then
+    /// any `close_notify` that was to follow it.
+    fn seal_pending(&mut self) {
+        while self.open && self.net_out.len() < SEAL_AHEAD {
+            let Some(chunk) = self.plain_out.pop_chunk(SEAL_CHUNK) else {
+                break;
+            };
+            self.seal(&chunk);
         }
-        staged.drain(..whole);
-        if self.plain_out.capacity() == 0 {
-            self.plain_out = staged;
-        }
-    }
-
-    /// Seals what has been staged into records.
-    fn flush_plain(&mut self) {
-        if self.plain_out.is_empty() {
-            return;
-        }
-        let staged = std::mem::take(&mut self.plain_out);
-        if self.open {
-            self.seal(&staged);
-        }
-        // The buffer is kept for the next time.
-        let mut staged = staged;
-        staged.clear();
-        if self.plain_out.capacity() == 0 {
-            self.plain_out = staged;
+        if self.open && self.close_notify_due && self.plain_out.is_empty() {
+            self.close_notify_due = false;
+            let Some(tls) = self.tls.as_mut() else {
+                return;
+            };
+            let mut outcome = TlsPumpOutcome::default();
+            let mut adapter = TlsSinkAdapter {
+                net_out: &mut self.net_out,
+                app_in: &mut self.app_in,
+                outcome: &mut outcome,
+            };
+            tls.send_close_notify(&mut adapter);
         }
     }
 
@@ -1121,12 +1197,13 @@ impl TcpConnection {
             };
             tls.send_application_data(data, &mut adapter);
         }
-        if let Err(e) = self.apply_tls_outcome(outcome) {
+        self.interest_dirty = true;
+        if let Some(message) = outcome.error {
             self.log_runtime_error(
                 "connection.tls.send_failed",
-                format!("TLS send failed on {}: {e}", self.remote),
+                format!("TLS send failed on {}: {message}", self.remote),
             );
-            self.close_with_error(e);
+            self.close_with_error(io::Error::new(ErrorKind::InvalidData, message));
         }
     }
 
@@ -1145,6 +1222,17 @@ impl Endpoint for TcpConnection {
         self.send_plaintext(data);
     }
 
+    fn send_bytes(&mut self, data: Bytes) {
+        self.send_shared(data);
+    }
+
+    fn write_room(&self) -> usize {
+        if !self.open || self.closing {
+            return 0;
+        }
+        WRITE_HIGH_WATER.min(self.max_net_out).saturating_sub(self.queued())
+    }
+
     fn is_open(&self) -> bool {
         self.open
     }
@@ -1157,19 +1245,12 @@ impl Endpoint for TcpConnection {
         if self.closing {
             return;
         }
-        // What was written before the close goes before it.
-        self.flush_plain();
         self.closing = true;
         self.close_requested = true;
-        if let Some(tls) = self.tls.as_mut() {
-            let mut outcome = TlsPumpOutcome::default();
-            let mut adapter = TlsSinkAdapter {
-                net_out: &mut self.net_out,
-                app_in: &mut self.app_in,
-                outcome: &mut outcome,
-            };
-            tls.send_close_notify(&mut adapter);
-        }
+        // What was written before the close goes before it, the TLS closure
+        // alert included.
+        self.close_notify_due = self.tls.is_some();
+        self.seal_pending();
         self.interest_dirty = true;
     }
 
@@ -1415,10 +1496,9 @@ mod tests {
         fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
     }
 
-    /// `on_write_ready` promises a call once the outbound buffer is drained.
-    /// Registered on an idle connection, whose buffer is already empty, that
-    /// is straight away; waiting for a write event that nothing will provoke
-    /// would leave the caller stalled.
+    /// `on_write_ready` promises a call once there is room to write.
+    /// Registered on an idle connection that is straight away; waiting for a
+    /// write event that nothing will provoke would leave the caller stalled.
     #[test]
     fn write_ready_fires_on_an_idle_connection_with_nothing_buffered() {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
