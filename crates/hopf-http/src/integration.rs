@@ -927,6 +927,79 @@ fn h3_session_supports_two_sequential_requests_over_one_connection() {
     server.shutdown();
 }
 
+/// A response completed from another thread, after the request has ended and
+/// nothing more will arrive on the stream, must still be sent.
+#[test]
+fn h3_response_completed_from_another_thread_is_sent() {
+    use crate::client::h3_session::connect_h3_session;
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+
+    struct LateReply;
+    impl ServerHandler for LateReply {
+        fn headers(&mut self, _: &mut dyn ServerWriter, _: &Headers) {}
+        fn request_complete(&mut self, response: &mut dyn ServerWriter) {
+            let handle = response.response_handle();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                handle.execute(|w| {
+                    let mut h = Headers::new();
+                    h.status(200);
+                    w.headers(h);
+                    w.start_response_body();
+                    w.response_body_content(b"late");
+                    w.end_response_body();
+                    w.complete();
+                });
+            });
+        }
+    }
+    struct LateReplyFactory;
+    impl ServerHandlerFactory for LateReplyFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(LateReply)
+        }
+    }
+
+    struct Get {
+        out: Arc<Mutex<GumdropOutcome>>,
+    }
+    impl HttpConnectionHandler for Get {
+        fn on_connected(&mut self, session: &mut HttpClientSessionHandle) {
+            session
+                .get("/")
+                .send(Box::new(RecordingResponseHandler { out: Arc::clone(&self.out) }))
+                .unwrap();
+        }
+    }
+
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let server = crate::h3::listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(LateReplyFactory),
+        HttpLimits::default(),
+    )
+    .unwrap();
+
+    let out = Arc::new(Mutex::new(GumdropOutcome::default()));
+    connect_h3_session(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        "localhost",
+        server.local_addr.port(),
+        HttpLimits::default(),
+        Box::new(Get { out: Arc::clone(&out) }),
+    )
+    .unwrap();
+
+    assert!(wait_gumdrop_done(&out, Duration::from_secs(5)), "the deferred response never arrived");
+    assert_eq!(out.lock().unwrap().status, 200);
+    assert_eq!(out.lock().unwrap().body, b"late");
+    server.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // connect_auto: DNS HTTPS-record tier and Alt-Svc tier
 // ---------------------------------------------------------------------------

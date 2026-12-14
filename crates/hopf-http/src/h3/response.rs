@@ -3,8 +3,11 @@
 //! Shared H3 request-stream response state for in-callback and deferred writes.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use hopf_core::ConnHandle;
+use hopf_core::{
+    subsystem_log, ConnHandle, ConnHandleBackend, EndpointTask, LogLevel, Task, TimerHandle,
+};
 
 use crate::headers::Headers;
 use crate::stream::{ProtocolUpgradeHandler, ResponseControl, ServerResponseHandle, ServerWriter};
@@ -114,6 +117,44 @@ impl H3ResponseControl {
         if let Some(cb) = self.flush.lock().unwrap().clone() {
             cb();
         }
+    }
+}
+
+/// The [`ConnHandle`] a request's handler holds: work runs on the thread that
+/// owns the stream, and `poke` re-runs the stream there, which sends what has
+/// been queued since.
+///
+/// `send`, `close` and `with_endpoint` are dropped: the response is framed as
+/// HTTP/3, so nothing may be written to the stream around it.
+pub(crate) struct H3StreamHandle {
+    pub(crate) stream: ConnHandle,
+}
+
+impl ConnHandleBackend for H3StreamHandle {
+    fn with_endpoint(&self, _task: EndpointTask) {
+        subsystem_log(
+            LogLevel::Warn,
+            "hopf-http",
+            "h3.response_handle.no_endpoint",
+            "send, close or with_endpoint on an HTTP/3 request's ConnHandle was dropped; \
+             use ServerResponseHandle::execute",
+        );
+    }
+
+    fn execute(&self, task: Task) {
+        self.stream.execute(task);
+    }
+
+    fn is_probably_open(&self) -> bool {
+        self.stream.is_probably_open()
+    }
+
+    fn schedule_timer(&self, delay: Duration, callback: Task) -> TimerHandle {
+        self.stream.schedule_timer(delay, callback)
+    }
+
+    fn poke(&self) {
+        self.stream.poke();
     }
 }
 

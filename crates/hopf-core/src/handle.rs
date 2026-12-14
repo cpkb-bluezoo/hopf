@@ -37,6 +37,11 @@ pub trait ConnHandleBackend: Send + Sync {
     fn is_probably_open(&self) -> bool;
     /// See [`ConnHandle::schedule_timer`].
     fn schedule_timer(&self, delay: Duration, callback: Task) -> TimerHandle;
+    /// See [`ConnHandle::poke`]. A backend that accepts no endpoint tasks
+    /// from outside can still pass a wake-up on by overriding this.
+    fn poke(&self) {
+        self.with_endpoint(Box::new(|ep| ep.poke_handler()));
+    }
 }
 
 /// Cloneable handle to a connection pinned to one reactor.
@@ -234,7 +239,13 @@ impl ConnHandle {
     /// [`Self::from_execute`]) — works correctly for a [`Self::from_backend`]
     /// handle. See [`Self::with_endpoint`].
     pub fn poke(&self) {
-        self.with_endpoint(|ep| ep.poke_handler());
+        match &self.inner {
+            ConnHandleInner::Custom(backend) => backend.poke(),
+            ConnHandleInner::Framed { inner, .. } => inner.poke(),
+            ConnHandleInner::Tcp { .. } | ConnHandleInner::Tasks { .. } => {
+                self.with_endpoint(|ep| ep.poke_handler())
+            }
+        }
     }
 
     /// Schedule `callback` after `delay` on this connection's reactor (TCP /

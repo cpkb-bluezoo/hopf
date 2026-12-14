@@ -20,7 +20,7 @@ use crate::stream::{
 };
 use crate::{Headers, HttpLimits};
 
-use super::response::{ArcH3ResponseControl, H3ResponseControl, H3SessionWriter};
+use super::response::{ArcH3ResponseControl, H3ResponseControl, H3SessionWriter, H3StreamHandle};
 use super::{datagram, frame, message_body, qpack, stream_phase, H3FrameHandler, H3Parser};
 
 /// HTTP/3 connection state installed in the QUIC hooks driver.
@@ -413,7 +413,11 @@ struct H3RequestStream {
     writer: H3Writer,
     body_started: bool,
     paused_body: Vec<u8>,
-    needs_protocol_flush: Arc<Mutex<bool>>,
+    /// The request ended while its body was still held: the handler is told
+    /// once the body has been delivered.
+    end_held: bool,
+    /// Whether the handler's handles lead back to this stream yet.
+    bound: bool,
     upgraded: Option<Box<dyn ProtocolUpgradeHandler>>,
     /// Set when the request HEADERS failed pseudo-header validation (RFC
     /// 9114 §4.3.1) — checked in `receive()`'s tail, where an `Endpoint` is
@@ -456,8 +460,7 @@ impl H3RequestStream {
         qpack: Arc<qpack::H3Qpack>,
         peer_state: Arc<Mutex<H3PeerState>>,
     ) -> Self {
-        let needs_protocol_flush = Arc::new(Mutex::new(false));
-        let stream = Self {
+        Self {
             factory,
             limits,
             stream_id,
@@ -467,7 +470,8 @@ impl H3RequestStream {
             writer: H3Writer::new(stream_id, qpack, peer_state),
             body_started: false,
             paused_body: Vec::new(),
-            needs_protocol_flush: Arc::clone(&needs_protocol_flush),
+            end_held: false,
+            bound: false,
             upgraded: None,
             malformed: false,
             aborted: false,
@@ -481,22 +485,22 @@ impl H3RequestStream {
             capsule_parser: crate::capsule::CapsuleParser::new(),
             body_tracker: message_body::MessageBodyTracker::default(),
             message_phase: stream_phase::StreamMessagePhase::default(),
-        };
-        let flag = Arc::clone(&needs_protocol_flush);
-        stream.writer.control.set_flush(Some(Arc::new(move || {
-            *flag.lock().unwrap() = true;
-        })));
-        stream
+        }
     }
 
-    fn bind_execute_conn(&mut self) {
-        let flag = Arc::clone(&self.needs_protocol_flush);
-        self.writer.control.bind_conn(ConnHandle::from_execute(Arc::new(
-            move |task| {
-                task();
-                *flag.lock().unwrap() = true;
-            },
-        )));
+    /// Give the handler's handles a way back to this stream: what they queue
+    /// from outside a callback goes nowhere until the stream is run again.
+    fn bind_stream(&mut self, endpoint: &dyn Endpoint) {
+        if self.bound {
+            return;
+        }
+        self.bound = true;
+        let stream = endpoint.handle();
+        let waker = stream.clone();
+        self.writer.control.set_flush(Some(Arc::new(move || waker.poke())));
+        self.writer
+            .control
+            .bind_conn(ConnHandle::from_backend(Arc::new(H3StreamHandle { stream })));
     }
 
     /// Install an upgrade the handler requested from a deferred task
@@ -523,6 +527,11 @@ impl H3RequestStream {
     fn maybe_flush_after_deferred(&mut self, endpoint: &mut dyn Endpoint) {
         self.install_deferred_upgrade();
         self.deliver_paused_body();
+        if self.end_held && (self.paused_body.is_empty() || self.response_complete()) {
+            self.end_held = false;
+            self.finish_request(endpoint);
+            return;
+        }
         if let Some(up) = self.upgraded.as_mut() {
             let wants_close = up.wants_close();
             let out = up.take_outbound();
@@ -596,7 +605,7 @@ impl H3RequestStream {
             }
             return;
         }
-        if self.writer.control.body_paused() {
+        if self.writer.control.body_paused() || !self.paused_body.is_empty() {
             if !payload.is_empty() {
                 self.paused_body.extend_from_slice(payload);
             }
@@ -621,6 +630,10 @@ impl H3RequestStream {
         }
     }
 
+    fn response_complete(&self) -> bool {
+        self.writer.control.shared.lock().unwrap().complete
+    }
+
     fn finish_request(&mut self, endpoint: &mut dyn Endpoint) {
         if self.aborted {
             return;
@@ -642,6 +655,15 @@ impl H3RequestStream {
         }
         if self.extended_connect && self.upgraded.is_none() {
             self.tunnel_fin = true;
+        }
+        // The end follows the body it ends. Once the response is complete
+        // nothing is waiting to resume, so there is nothing to hold it for.
+        if !self.paused_body.is_empty() && !self.response_complete() {
+            if self.writer.control.body_paused() {
+                self.end_held = true;
+                return;
+            }
+            self.deliver_paused_body();
         }
         if let Some(handler) = &mut self.handler {
             if self.body_started {
@@ -831,12 +853,12 @@ impl H3FrameHandler for H3RequestStream {
 }
 
 impl ProtocolHandler for H3RequestStream {
-    fn connected(&mut self, _: &mut dyn Endpoint) {
-        self.bind_execute_conn();
+    fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+        self.bind_stream(endpoint);
     }
 
     fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut LoopBuf) {
-        self.bind_execute_conn();
+        self.bind_stream(endpoint);
         let mut parser = std::mem::take(&mut self.parser);
         parser.receive(buf, self);
         self.parser = parser;
@@ -865,7 +887,7 @@ impl ProtocolHandler for H3RequestStream {
     }
 
     fn disconnected(&mut self, endpoint: &mut dyn Endpoint) {
-        self.bind_execute_conn();
+        self.bind_stream(endpoint);
         if self.capsule_mode && self.capsule_parser.finish().is_err() {
             endpoint.abort(frame::H3_MESSAGE_ERROR);
             return;
@@ -878,11 +900,11 @@ impl ProtocolHandler for H3RequestStream {
         self.finish_request(endpoint);
     }
 
-    fn error(&mut self, _endpoint: &mut dyn Endpoint, err: &io::Error) {
+    fn error(&mut self, endpoint: &mut dyn Endpoint, err: &io::Error) {
         // Abnormal teardown (RESET_STREAM / STOP_SENDING / CONNECTION_CLOSE /
         // idle timeout): cancel QPACK refs, and tell the application the
         // request was aborted, not completed.
-        self.bind_execute_conn();
+        self.bind_stream(endpoint);
         // RFC 9204 §4.4.2: this stream won't be acknowledged now — let the
         // peer's encoder release any dynamic-table references it held open
         // for it.
@@ -916,7 +938,7 @@ impl ProtocolHandler for H3RequestStream {
     }
 
     fn datagram_received(&mut self, endpoint: &mut dyn Endpoint, data: &[u8]) {
-        self.bind_execute_conn();
+        self.bind_stream(endpoint);
         if let Some(up) = self.upgraded.as_mut() {
             if up.wants_datagrams() {
                 up.datagram_received(data);
@@ -1519,7 +1541,7 @@ mod uni_stream_tests {
             unimplemented!("not exercised by these unit tests")
         }
         fn handle(&self) -> hopf_core::ConnHandle {
-            unimplemented!("not exercised by these unit tests")
+            hopf_core::ConnHandle::from_execute(Arc::new(|task| task()))
         }
     }
 
@@ -2226,7 +2248,7 @@ mod request_validation_tests {
             unimplemented!("not exercised by these unit tests")
         }
         fn handle(&self) -> hopf_core::ConnHandle {
-            unimplemented!("not exercised by these unit tests")
+            hopf_core::ConnHandle::from_execute(Arc::new(|task| task()))
         }
     }
 
@@ -2937,6 +2959,114 @@ mod non_incremental_slot_tests {
         assert!(b_ep.sent.ends_with(&small_data), "held body is sent once the slot is free");
         assert!(b_ep.closed);
         assert_eq!(peer_state.lock().unwrap().non_inc_active[3], None);
+    }
+
+    /// What a handler holds on to must reach the stream from outside a
+    /// callback: `execute`, `resume_request_body` and `poke` all wake it.
+    /// `send` stays dropped, as unframed bytes must not go onto the stream.
+    #[test]
+    fn response_handles_wake_the_stream() {
+        let factory: Arc<dyn ServerHandlerFactory> = Arc::new(ScriptedFactory {
+            responses: Mutex::new([(Vec::new(), false)].into()),
+        });
+        let mut a = H3RequestStream::new(
+            factory,
+            HttpLimits::default(),
+            0,
+            Arc::new(qpack::H3Qpack::new()),
+            Arc::new(Mutex::new(H3PeerState::default())),
+        );
+        let mut a_ep = RecordingEndpoint::default();
+        let req = request_headers_frame();
+        hopf_core::forward_slice(&mut a, &mut a_ep, &mut &req[..]);
+        assert_eq!(a_ep.pokes(), 0);
+
+        let handle = a.writer.response_handle();
+        handle.execute(|_| {});
+        assert_eq!(a_ep.pokes(), 1, "execute");
+        handle.resume_request_body();
+        assert_eq!(a_ep.pokes(), 2, "resume_request_body");
+        a.writer.conn_handle().poke();
+        assert_eq!(a_ep.pokes(), 3, "poke");
+        a.writer.conn_handle().send(b"raw".to_vec());
+        assert_eq!(a_ep.pokes(), 3, "send must not reach the stream unframed");
+    }
+
+    /// Pauses the request body and records what it is then told.
+    struct PausingHandler(Arc<Mutex<Vec<String>>>);
+    impl ServerHandler for PausingHandler {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+            response.pause_request_body();
+        }
+        fn request_body_content(&mut self, _: &mut dyn ServerWriter, data: &[u8]) {
+            self.0.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
+        }
+        fn end_request_body(&mut self, _: &mut dyn ServerWriter) {
+            self.0.lock().unwrap().push("end".into());
+        }
+        fn request_complete(&mut self, _: &mut dyn ServerWriter) {
+            self.0.lock().unwrap().push("complete".into());
+        }
+    }
+    struct PausingFactory(Arc<Mutex<Vec<String>>>);
+    impl ServerHandlerFactory for PausingFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(PausingHandler(Arc::clone(&self.0)))
+        }
+    }
+
+    fn paused_stream(events: &Arc<Mutex<Vec<String>>>) -> (H3RequestStream, RecordingEndpoint) {
+        let mut stream = H3RequestStream::new(
+            Arc::new(PausingFactory(Arc::clone(events))),
+            HttpLimits::default(),
+            0,
+            Arc::new(qpack::H3Qpack::new()),
+            Arc::new(Mutex::new(H3PeerState::default())),
+        );
+        let mut endpoint = RecordingEndpoint::default();
+        let mut req = request_headers_frame();
+        frame::write_data(&mut req, b"abc");
+        hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &req[..]);
+        assert!(events.lock().unwrap().is_empty(), "the body is held while paused");
+        (stream, endpoint)
+    }
+
+    /// The end of a request is held with its body, not reported ahead of it.
+    #[test]
+    fn request_end_waits_for_a_paused_body() {
+        let events = Arc::default();
+        let (mut stream, mut endpoint) = paused_stream(&events);
+        stream.disconnected(&mut endpoint);
+        assert!(events.lock().unwrap().is_empty(), "{:?}", events.lock().unwrap());
+
+        stream.writer.response_handle().resume_request_body();
+        hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &[][..]);
+        assert_eq!(*events.lock().unwrap(), ["abc", "end", "complete"]);
+    }
+
+    /// Data arriving after a resume but before the stream is run again must
+    /// not overtake what was held.
+    #[test]
+    fn a_held_body_is_delivered_before_later_data() {
+        let events = Arc::default();
+        let (mut stream, mut endpoint) = paused_stream(&events);
+        stream.writer.response_handle().resume_request_body();
+        let mut more = Vec::new();
+        frame::write_data(&mut more, b"def");
+        hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &more[..]);
+        assert_eq!(events.lock().unwrap().concat(), "abcdef");
+    }
+
+    /// Once the response is complete nothing will resume the body, so the
+    /// end of the request is not held for it.
+    #[test]
+    fn a_completed_response_does_not_hold_the_request_end() {
+        let events = Arc::default();
+        let (mut stream, mut endpoint) = paused_stream(&events);
+        stream.disconnected(&mut endpoint);
+        stream.writer.response_handle().execute(|w| w.complete());
+        hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &[][..]);
+        assert_eq!(*events.lock().unwrap(), ["complete"]);
     }
 }
 
