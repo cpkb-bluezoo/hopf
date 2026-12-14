@@ -27,6 +27,11 @@ pub(crate) struct H2WriterShared {
     pub upgrade_handler: Option<Box<dyn ProtocolUpgradeHandler>>,
     /// Stream is an upgraded byte tunnel — never END_STREAM on response headers.
     pub upgraded: bool,
+    /// The tunnel was closed through the request's `ConnHandle`: END_STREAM
+    /// once what is queued has gone.
+    pub upgrade_fin: bool,
+    /// END_STREAM has gone out; nothing more may be sent on the stream.
+    pub end_sent: bool,
 }
 
 impl H2WriterShared {
@@ -41,6 +46,8 @@ impl H2WriterShared {
             needs_flush: false,
             upgrade_handler: None,
             upgraded: false,
+            upgrade_fin: false,
+            end_sent: false,
         }
     }
 }

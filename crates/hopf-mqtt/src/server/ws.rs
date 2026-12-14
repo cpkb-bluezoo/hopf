@@ -1009,7 +1009,6 @@ fn finish_ws_connect_after_auth(
         pc.receive_maximum,
         pc.clean_session,
         handler.conn.clone(),
-        true,
     );
     if let Some(evicted) = evicted {
         evicted.close();

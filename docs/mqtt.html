@@ -123,7 +123,7 @@
                     ├── MqttFrameParser (push, streaming PUBLISH) ── BrokerState (Arc)
 WebSocket (mqtt) ───┘                                                   │
                                                                           └── ConnHandle::send (fan-out)</code></pre>
-<p><code>BrokerState</code> is shared behind <code>Arc</code> by every connection regardless of transport or reactor. Delivery to a subscriber never touches that subscriber's <code>Endpoint</code> directly from another thread - it goes through <a href="architecture.html"><code>hopf_core::ConnHandle::send</code></a>, which hops to the owning reactor. PUBLISH payloads are streamed through the codec (<code>MqttFrameHandler::publish_data</code> chunks), never buffered in full.</p>
+<p><code>BrokerState</code> is shared behind <code>Arc</code> by every connection regardless of transport or reactor. Delivery to a subscriber never touches that subscriber's <code>Endpoint</code> directly from another thread - it goes through <a href="architecture.html"><code>hopf_core::ConnHandle::send</code></a>, which hops to the owning reactor. PUBLISH payloads arrive from the codec in chunks (<code>MqttFrameHandler::publish_data</code>). Each subscriber is sent a PUBLISH as a single write once its payload is complete, because its connection carries the packets of many publishers: QoS 0 payloads are held in memory until then, and QoS 1/2 and retained ones are spooled to disk. Both are bounded by <code>max_publish_payload</code>.</p>
 <h2 id="server-quick-start">Server quick start</h2>
 <div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">use</span> std::sync::Arc;
 <span class="kw">use</span> hopf_core::{Runtime, RuntimeConfig};

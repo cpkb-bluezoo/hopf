@@ -549,4 +549,12 @@ impl ServerHandler for ContentEncodingHandler {
         let mut w = self.writer(response);
         self.inner.request_complete(&mut w);
     }
+
+    fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
+        if self.rejected {
+            return;
+        }
+        let mut w = self.writer(response);
+        self.inner.aborted(&mut w, err);
+    }
 }

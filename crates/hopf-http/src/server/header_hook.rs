@@ -181,4 +181,9 @@ impl ServerHandler for HookHandler {
         let mut w = self.writer(response);
         self.inner.request_complete(&mut w);
     }
+
+    fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
+        let mut w = self.writer(response);
+        self.inner.aborted(&mut w, err);
+    }
 }

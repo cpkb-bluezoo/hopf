@@ -18,9 +18,10 @@ use crate::priority::PriorityParams;
 use crate::stream::{
     ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory, ServerResponseHandle, ServerWriter,
 };
+use crate::tunnel::stream_handle;
 use crate::{Headers, HttpLimits};
 
-use super::response::{ArcH3ResponseControl, H3ResponseControl, H3SessionWriter, H3StreamHandle};
+use super::response::{ArcH3ResponseControl, H3ResponseControl, H3ServerSink, H3SessionWriter};
 use super::{datagram, frame, message_body, qpack, stream_phase, H3FrameHandler, H3Parser};
 
 /// HTTP/3 connection state installed in the QUIC hooks driver.
@@ -498,9 +499,11 @@ impl H3RequestStream {
         let stream = endpoint.handle();
         let waker = stream.clone();
         self.writer.control.set_flush(Some(Arc::new(move || waker.poke())));
-        self.writer
-            .control
-            .bind_conn(ConnHandle::from_backend(Arc::new(H3StreamHandle { stream })));
+        let sink = H3ServerSink {
+            shared: Arc::downgrade(&self.writer.control.shared),
+            stream: stream.clone(),
+        };
+        self.writer.control.bind_conn(stream_handle(stream, sink));
     }
 
     /// Install an upgrade the handler requested from a deferred task
@@ -2816,10 +2819,12 @@ mod non_incremental_slot_tests {
     #[derive(Default)]
     struct PokeRecorder {
         pokes: Mutex<usize>,
+        tasks: Mutex<Vec<EndpointTask>>,
     }
     impl ConnHandleBackend for PokeRecorder {
-        fn with_endpoint(&self, _task: EndpointTask) {
+        fn with_endpoint(&self, task: EndpointTask) {
             *self.pokes.lock().unwrap() += 1;
+            self.tasks.lock().unwrap().push(task);
         }
         fn execute(&self, task: Task) {
             task();
@@ -3014,7 +3019,12 @@ mod non_incremental_slot_tests {
         a.writer.conn_handle().poke();
         assert_eq!(a_ep.pokes(), 3, "poke");
         a.writer.conn_handle().send(b"raw".to_vec());
-        assert_eq!(a_ep.pokes(), 3, "send must not reach the stream unframed");
+        let sent_before = a_ep.sent.len();
+        let tasks = std::mem::take(&mut *a_ep.pokes.tasks.lock().unwrap());
+        for task in tasks {
+            task(&mut a_ep);
+        }
+        assert_eq!(a_ep.sent.len(), sent_before, "send must not reach the stream unframed");
     }
 
     /// Pauses the request body and records what it is then told.

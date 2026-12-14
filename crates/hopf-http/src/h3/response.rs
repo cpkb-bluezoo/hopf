@@ -2,15 +2,13 @@
 
 //! Shared H3 request-stream response state for in-callback and deferred writes.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
 
-use hopf_core::{
-    subsystem_log, ConnHandle, ConnHandleBackend, EndpointTask, LogLevel, Task, TimerHandle,
-};
+use hopf_core::{subsystem_log, ConnHandle, Endpoint, LogLevel};
 
 use crate::headers::Headers;
 use crate::stream::{ProtocolUpgradeHandler, ResponseControl, ServerResponseHandle, ServerWriter};
+use crate::tunnel::TunnelSink;
 
 /// Outbound response fields for one HTTP/3 request stream.
 pub(crate) struct H3WriterShared {
@@ -120,41 +118,55 @@ impl H3ResponseControl {
     }
 }
 
-/// The [`ConnHandle`] a request's handler holds: work runs on the thread that
-/// owns the stream, and `poke` re-runs the stream there, which sends what has
-/// been queued since.
-///
-/// `send`, `close` and `with_endpoint` are dropped: the response is framed as
-/// HTTP/3, so nothing may be written to the stream around it.
-pub(crate) struct H3StreamHandle {
+/// The tunnel side of the [`ConnHandle`] a request's handler holds.
+#[derive(Clone)]
+pub(crate) struct H3ServerSink {
+    pub(crate) shared: Weak<Mutex<H3WriterShared>>,
     pub(crate) stream: ConnHandle,
 }
 
-impl ConnHandleBackend for H3StreamHandle {
-    fn with_endpoint(&self, _task: EndpointTask) {
+impl H3ServerSink {
+    /// Change the stream's outbound state and have the stream send it.
+    fn update(&self, change: impl FnOnce(&mut H3WriterShared)) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        {
+            let mut shared = shared.lock().unwrap();
+            if shared.upgrade_fin {
+                return;
+            }
+            change(&mut shared);
+            shared.needs_flush = true;
+        }
+        self.stream.poke();
+    }
+}
+
+impl TunnelSink for H3ServerSink {
+    fn is_tunnel(&self) -> bool {
+        self.shared.upgrade().is_some_and(|s| s.lock().unwrap().upgraded)
+    }
+
+    fn write(&self, data: &[u8]) {
+        self.update(|shared| shared.body.extend_from_slice(data));
+    }
+
+    fn finish(&self) {
+        self.update(|shared| {
+            shared.complete = true;
+            shared.upgrade_fin = true;
+        });
+    }
+
+    fn close_request(&self, _endpoint: &mut dyn Endpoint) {
+        // A FIN here would make a cut-off response look complete.
         subsystem_log(
             LogLevel::Warn,
             "hopf-http",
-            "h3.response_handle.no_endpoint",
-            "send, close or with_endpoint on an HTTP/3 request's ConnHandle was dropped; \
-             use ServerResponseHandle::execute",
+            "h3.response_handle.close",
+            "close on an HTTP/3 request's ConnHandle was dropped; use ServerResponseHandle::execute",
         );
-    }
-
-    fn execute(&self, task: Task) {
-        self.stream.execute(task);
-    }
-
-    fn is_probably_open(&self) -> bool {
-        self.stream.is_probably_open()
-    }
-
-    fn schedule_timer(&self, delay: Duration, callback: Task) -> TimerHandle {
-        self.stream.schedule_timer(delay, callback)
-    }
-
-    fn poke(&self) {
-        self.stream.poke();
     }
 }
 

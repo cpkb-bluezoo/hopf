@@ -158,11 +158,23 @@ impl ServerHandler for BasicAuthHandler {
         }
     }
 
+    fn request_trailers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
+        if self.authorized {
+            self.inner.request_trailers(response, headers);
+        }
+    }
+
     fn request_complete(&mut self, response: &mut dyn ServerWriter) {
         if self.authorized {
             self.inner.request_complete(response);
         } else if !self.challenged {
             self.send_challenge(response);
+        }
+    }
+
+    fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
+        if self.authorized {
+            self.inner.aborted(response, err);
         }
     }
 }
@@ -408,11 +420,23 @@ impl ServerHandler for DigestAuthHandler {
         }
     }
 
+    fn request_trailers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
+        if self.authorized {
+            self.inner.request_trailers(response, headers);
+        }
+    }
+
     fn request_complete(&mut self, response: &mut dyn ServerWriter) {
         if self.authorized {
             self.inner.request_complete(response);
         } else if !self.challenged {
             self.send_challenge(response);
+        }
+    }
+
+    fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
+        if self.authorized {
+            self.inner.aborted(response, err);
         }
     }
 }
@@ -523,11 +547,23 @@ impl ServerHandler for BearerAuthHandler {
         }
     }
 
+    fn request_trailers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
+        if self.authorized {
+            self.inner.request_trailers(response, headers);
+        }
+    }
+
     fn request_complete(&mut self, response: &mut dyn ServerWriter) {
         if self.authorized {
             self.inner.request_complete(response);
         } else if !self.challenged {
             self.send_challenge(response);
+        }
+    }
+
+    fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
+        if self.authorized {
+            self.inner.aborted(response, err);
         }
     }
 }

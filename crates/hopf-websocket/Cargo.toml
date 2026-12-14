@@ -26,3 +26,4 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+hopf-quic = { workspace = true }

@@ -1140,7 +1140,6 @@ pub(crate) fn finish_connect_after_auth(
         pc.receive_maximum,
         pc.clean_session,
         endpoint.handle(),
-        false,
     );
     if let Some(evicted) = evicted {
         evicted.close();

@@ -9,9 +9,9 @@
 //! transform, not a per-command frame. [`ImapCompressLayer`] holds the one
 //! compressor/decompressor pair for that; [`ImapControlHandler::receive`]
 //! decompresses inbound bytes before they ever reach the command lexer,
-//! and [`CompressingEndpoint`] compresses every outbound `send()` — both
-//! reuse hopf-imap's existing incremental parser and response-writing
-//! paths unchanged, since neither knows compression is active.
+//! [`CompressingEndpoint`] compresses every outbound `send()`, and
+//! [`compressing_handle`] does the same for writes made outside `receive`;
+//! the incremental parser and response-writing paths know nothing of it.
 //!
 //! Each outbound write is flushed with `Z_SYNC_FLUSH` so the peer can
 //! decode it without waiting for the stream to end — necessary since IMAP
@@ -19,11 +19,15 @@
 //! literal continuations) with tagged completions at unpredictable points.
 
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
-use hopf_core::{ConnHandle, Endpoint, PeerAddr, SecurityInfo, StartTlsError, TimerHandle, WriteReadyCallback};
+use hopf_core::{
+    ConnHandle, ConnHandleBackend, Endpoint, PeerAddr, SecurityInfo, StartTlsError, TimerHandle,
+    WriteReadyCallback,
+};
 
 const SCRATCH_LEN: usize = 8192;
 
@@ -130,27 +134,66 @@ impl ImapCompressLayer {
     }
 }
 
-/// Wraps a connection's real [`Endpoint`] so every `send()` is transparently
-/// DEFLATE-compressed; every other method delegates straight through. Used
-/// for the duration of one `receive()` call once COMPRESS DEFLATE is active,
-/// so hopf-imap's existing response-writing code (`self.send`, the
-/// `*View::endpoint.send()` call sites) needs no changes at all to become
-/// compression-aware.
+/// A connection's compression: `None` until COMPRESS DEFLATE is accepted.
+/// Shared by everything that writes to the connection, so that all output
+/// goes through the one compressor.
+pub(crate) type SharedCompress = Arc<Mutex<Option<ImapCompressLayer>>>;
+
+/// Wraps a connection's real [`Endpoint`] so every `send()` is DEFLATE
+/// compressed once the layer is in place; every other method delegates
+/// straight through, so the response-writing code needs no knowledge of
+/// compression. The lock is held only within `send`: other methods may
+/// re-enter the control handler.
 pub(crate) struct CompressingEndpoint<'a> {
     inner: &'a mut dyn Endpoint,
-    layer: &'a mut ImapCompressLayer,
+    layer: SharedCompress,
 }
 
 impl<'a> CompressingEndpoint<'a> {
-    pub(crate) fn new(inner: &'a mut dyn Endpoint, layer: &'a mut ImapCompressLayer) -> Self {
+    pub(crate) fn new(inner: &'a mut dyn Endpoint, layer: SharedCompress) -> Self {
         Self { inner, layer }
+    }
+}
+
+/// `inner`, with what is written through it compressed as `layer` stands at
+/// the moment of writing. Writes made from storage jobs and timers go this
+/// way, in the order they reach the connection.
+pub(crate) fn compressing_handle(inner: ConnHandle, layer: SharedCompress) -> ConnHandle {
+    ConnHandle::from_backend(Arc::new(CompressingBackend { inner, layer }))
+}
+
+struct CompressingBackend {
+    inner: ConnHandle,
+    layer: SharedCompress,
+}
+
+impl ConnHandleBackend for CompressingBackend {
+    fn with_endpoint(&self, task: Box<dyn FnOnce(&mut dyn Endpoint) + Send>) {
+        let layer = Arc::clone(&self.layer);
+        self.inner.with_endpoint(move |ep| task(&mut CompressingEndpoint::new(ep, layer)));
+    }
+
+    fn execute(&self, task: Box<dyn FnOnce() + Send>) {
+        self.inner.execute(task);
+    }
+
+    fn is_probably_open(&self) -> bool {
+        self.inner.is_probably_open()
+    }
+
+    fn schedule_timer(&self, delay: Duration, callback: Box<dyn FnOnce() + Send>) -> TimerHandle {
+        self.inner.schedule_timer(delay, callback)
+    }
+
+    fn poke(&self) {
+        self.inner.poke();
     }
 }
 
 impl Endpoint for CompressingEndpoint<'_> {
     fn send(&mut self, data: &[u8]) {
-        let compressed = self.layer.deflate_and_flush(data);
-        self.inner.send(&compressed);
+        let compressed = self.layer.lock().unwrap().as_mut().map(|l| l.deflate_and_flush(data));
+        self.inner.send(compressed.as_deref().unwrap_or(data));
     }
 
     fn is_open(&self) -> bool {
@@ -206,7 +249,7 @@ impl Endpoint for CompressingEndpoint<'_> {
     }
 
     fn handle(&self) -> ConnHandle {
-        self.inner.handle()
+        compressing_handle(self.inner.handle(), Arc::clone(&self.layer))
     }
 
     fn poke_handler(&mut self) {

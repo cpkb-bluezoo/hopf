@@ -25,14 +25,15 @@
 //! schedules response DATA via the `Priority` header and `PRIORITY_UPDATE`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use hopf_core::{Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, TimerHandle};
 
 use super::hpack::{Decoder, Encoder};
-use super::response::{ArcH2ResponseControl, H2ResponseControl, H2SessionWriter};
+use super::response::{ArcH2ResponseControl, H2ResponseControl, H2SessionWriter, H2WriterShared};
 use crate::headers::Headers;
+use crate::tunnel::{stream_handle, TunnelSink};
 use crate::limits::HttpLimits;
 use crate::version::HttpVersion;
 use crate::stream::{ClientRequestHandle, ClientWriterTask};
@@ -135,6 +136,98 @@ enum H2Role {
 /// Stream IDs queued by deferred [`ResponseControl::execute`] flush callbacks.
 struct H2DeferredFlush {
     streams: Mutex<Vec<u32>>,
+}
+
+/// The tunnel side of a server stream's [`hopf_core::ConnHandle`].
+#[derive(Clone)]
+struct H2ServerSink {
+    shared: Weak<Mutex<H2WriterShared>>,
+    deferred: Arc<H2DeferredFlush>,
+    stream_id: u32,
+    conn: hopf_core::ConnHandle,
+}
+
+impl H2ServerSink {
+    /// Change the stream's outbound state and have the connection send it.
+    fn update(&self, change: impl FnOnce(&mut H2WriterShared)) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        {
+            let mut shared = shared.lock().unwrap();
+            if shared.upgrade_fin || shared.end_sent {
+                return;
+            }
+            change(&mut shared);
+            shared.needs_flush = true;
+        }
+        self.deferred.streams.lock().unwrap().push(self.stream_id);
+        self.conn.poke();
+    }
+}
+
+impl TunnelSink for H2ServerSink {
+    fn is_tunnel(&self) -> bool {
+        self.shared.upgrade().is_some_and(|s| s.lock().unwrap().upgraded)
+    }
+
+    fn write(&self, data: &[u8]) {
+        self.update(|shared| shared.body.extend_from_slice(data));
+    }
+
+    fn finish(&self) {
+        self.update(|shared| shared.upgrade_fin = true);
+    }
+
+    fn close_request(&self, endpoint: &mut dyn Endpoint) {
+        endpoint.close();
+    }
+}
+
+/// The tunnel side of a client stream's [`hopf_core::ConnHandle`].
+#[derive(Clone)]
+struct H2ClientSink {
+    control: Weak<H2ClientRequestControl>,
+    conn: hopf_core::ConnHandle,
+}
+
+impl H2ClientSink {
+    fn update(&self, change: impl FnOnce(&mut H2ClientRequestShared)) {
+        let Some(control) = self.control.upgrade() else {
+            return;
+        };
+        {
+            let mut shared = control.shared.lock().unwrap();
+            if shared.end {
+                return;
+            }
+            change(&mut shared);
+        }
+        if let Some(flush) = control.flush.lock().unwrap().clone() {
+            flush();
+        }
+        self.conn.poke();
+    }
+}
+
+impl TunnelSink for H2ClientSink {
+    fn is_tunnel(&self) -> bool {
+        self.control
+            .upgrade()
+            .is_some_and(|c| c.shared.lock().unwrap().tunnel)
+    }
+
+    fn write(&self, data: &[u8]) {
+        self.update(|shared| shared.body.extend_from_slice(data));
+    }
+
+    fn finish(&self) {
+        self.update(|shared| shared.end = true);
+    }
+
+    fn close_request(&self, endpoint: &mut dyn Endpoint) {
+        endpoint.close();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +399,8 @@ struct H2ClientRequestShared {
     body: Vec<u8>,
     end: bool,
     cancel: bool,
+    /// Set once the stream has switched to an upgraded tunnel.
+    tunnel: bool,
 }
 
 impl H2ClientRequestControl {
@@ -499,6 +594,10 @@ struct H2ClientStream {
     /// 9297 §3.4) rather than a raw byte/DATA-frame stream.
     capsule_mode: bool,
     capsule_parser: crate::capsule::CapsuleParser,
+    /// Our END_STREAM has gone out on an upgraded stream.
+    end_sent: bool,
+    /// The server has ended an upgraded stream we still have bytes for.
+    remote_ended: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +837,8 @@ impl H2Endpoint {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
         ep
@@ -806,10 +907,18 @@ impl H2Endpoint {
         df: &Arc<H2DeferredFlush>,
         stream: &mut H2ServerStream,
     ) {
-        stream.writer.control.bind_conn(conn.clone());
+        let sid = stream.id;
+        stream.writer.control.bind_conn(stream_handle(
+            conn.clone(),
+            H2ServerSink {
+                shared: Arc::downgrade(&stream.writer.control.shared),
+                deferred: Arc::clone(df),
+                stream_id: sid,
+                conn: conn.clone(),
+            },
+        ));
         stream.writer.control.bind_connection_info(info.clone());
         let df = Arc::clone(df);
-        let sid = stream.id;
         stream.writer.control.set_flush(Some(Arc::new(move || {
             df.streams.lock().unwrap().push(sid);
         })));
@@ -1077,7 +1186,13 @@ impl H2Endpoint {
         let mut writer = H2ClientStreamWriter::new(stream_id, scheme);
         {
             let control = &writer.control;
-            *control.conn.lock().unwrap() = self.conn.clone();
+            *control.conn.lock().unwrap() = stream_handle(
+                self.conn.clone(),
+                H2ClientSink {
+                    control: Arc::downgrade(control),
+                    conn: self.conn.clone(),
+                },
+            );
             let df = Arc::clone(&self.deferred_flush);
             *control.flush.lock().unwrap() = Some(Arc::new(move || {
                 df.streams.lock().unwrap().push(stream_id);
@@ -1143,6 +1258,8 @@ impl H2Endpoint {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
     }
@@ -1222,6 +1339,8 @@ impl H2Endpoint {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
 
@@ -1643,9 +1762,17 @@ impl H2Endpoint {
                     stream.capsule_mode = crate::capsule::capsule_protocol_enabled(&headers);
                     let mut uw = H2ClientUpgradeWriter {
                         pending: &mut stream.upgraded,
-                        conn: self.conn.clone(),
+                        conn: match stream.control.as_ref() {
+                            Some(control) => control.conn_handle(),
+                            None => self.conn.clone(),
+                        },
                     };
                     stream.handler.switching_protocols(&mut uw, &headers);
+                    if stream.upgraded.is_some() {
+                        if let Some(control) = stream.control.as_ref() {
+                            control.shared.lock().unwrap().tunnel = true;
+                        }
+                    }
                 } else {
                     stream.handler.response_headers(&mut w, &headers);
                 }
@@ -1788,6 +1915,13 @@ impl H2Endpoint {
                         }
                     }
                 }
+                if end_stream {
+                    stream.half_closed_remote = true;
+                    if stream.writer.control.shared.lock().unwrap().end_sent {
+                        self.flow.close_stream(stream_id);
+                        self.server_streams.remove(&stream_id);
+                    }
+                }
                 return;
             }
             if !stream.half_closed_remote {
@@ -1859,11 +1993,7 @@ impl H2Endpoint {
                     }
                 }
                 if end_stream {
-                    if let Some(up) = stream.upgraded.as_mut() {
-                        up.closed();
-                    }
-                    self.flow.close_stream(stream_id);
-                    self.client_streams.remove(&stream_id);
+                    self.end_client_tunnel(stream_id);
                 }
                 return;
             }
@@ -2182,6 +2312,32 @@ impl H2Endpoint {
         }
     }
 
+    /// The server has ended an upgraded stream: tell the handler, and end our
+    /// side once what it still has to say has gone.
+    fn end_client_tunnel(&mut self, stream_id: u32) {
+        let Some(stream) = self.client_streams.get_mut(&stream_id) else {
+            return;
+        };
+        let mut body = std::mem::take(&mut stream.pending_body);
+        if let Some(up) = stream.upgraded.as_mut() {
+            up.closed();
+            body.extend_from_slice(&up.take_outbound());
+        }
+        if !stream.end_sent {
+            let remaining = self.write_data_flow_controlled(stream_id, &body, true);
+            if !remaining.is_empty() {
+                if let Some(stream) = self.client_streams.get_mut(&stream_id) {
+                    stream.pending_body = remaining;
+                    stream.pending_end_stream = true;
+                    stream.remote_ended = true;
+                }
+                return;
+            }
+        }
+        self.flow.close_stream(stream_id);
+        self.client_streams.remove(&stream_id);
+    }
+
     /// Retry any client request body left unsent by a prior flow-control
     /// stall. Called at the same point as `flush_server_streams()`, so it
     /// runs on every `receive()` — including one that just processed the
@@ -2196,11 +2352,11 @@ impl H2Endpoint {
         for stream in self.client_streams.values_mut() {
             if let Some(up) = stream.upgraded.as_mut() {
                 let out = up.take_outbound();
-                if !out.is_empty() {
+                if !stream.end_sent {
                     stream.pending_body.extend_from_slice(&out);
-                }
-                if up.wants_close() {
-                    stream.pending_end_stream = true;
+                    if up.wants_close() {
+                        stream.pending_end_stream = true;
+                    }
                 }
             }
         }
@@ -2226,6 +2382,11 @@ impl H2Endpoint {
                 s.pending_body = remaining;
                 if sent_end_stream {
                     s.pending_end_stream = false;
+                    s.end_sent |= end_stream && s.upgraded.is_some();
+                    if s.remote_ended {
+                        self.flow.close_stream(id);
+                        self.client_streams.remove(&id);
+                    }
                 }
             }
         }
@@ -2256,14 +2417,14 @@ impl H2Endpoint {
             };
             let mut shared = stream.writer.control.shared.lock().unwrap();
             shared.needs_flush = false;
+            if shared.end_sent {
+                shared.body.clear();
+                return;
+            }
             let upgraded = shared.upgraded || stream.upgraded.is_some();
             let upgrade_closing = upgraded
-                && stream
-                    .upgraded
-                    .as_ref()
-                    .map(|u| u.wants_close())
-                    .unwrap_or(false)
-                && shared.done;
+                && (shared.upgrade_fin
+                    || (shared.done && stream.upgraded.as_ref().is_some_and(|u| u.wants_close())));
             if shared.response_headers.is_none()
                 && !shared.headers_sent
                 && body_empty(&shared)
@@ -2279,7 +2440,7 @@ impl H2Endpoint {
             };
             let body = std::mem::take(&mut shared.body);
             // Normal responses: END_STREAM when done. Upgraded streams stay open
-            // unless the upgrade handler requested close (WS Close / protocol error).
+            // until the tunnel is closed (WS Close, protocol error, `ConnHandle::close`).
             let done = (shared.done && !upgraded) || upgrade_closing;
             let already_sent = shared.headers_sent;
             if headers.is_some() {
@@ -2300,7 +2461,7 @@ impl H2Endpoint {
                     .encoder
                     .encode(headers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
 
-                let end_stream_no_body = done && body.is_empty() && !upgraded && !has_trailers;
+                let end_stream_no_body = done && body.is_empty() && !has_trailers;
                 let extra_flags = if end_stream_no_body {
                     FLAG_END_STREAM
                 } else {
@@ -2312,15 +2473,14 @@ impl H2Endpoint {
             return;
         }
 
-        let end_stream_wanted = done && !upgraded && !has_trailers;
-        let mut end_stream_sent =
-            headers_this_flush && !already_sent && body.is_empty() && end_stream_wanted;
+        // Exactly one frame carries END_STREAM: the HEADERS above, the last
+        // DATA (an empty one if need be) or the trailers.
+        let ended_on_headers =
+            headers_this_flush && !already_sent && body.is_empty() && done && !has_trailers;
+        let end_stream_wanted = done && !has_trailers && !ended_on_headers;
 
         let remaining_body = self.write_data_flow_controlled(stream_id, &body, end_stream_wanted);
         let body_fully_sent = remaining_body.is_empty();
-        if body_fully_sent && !body.is_empty() && end_stream_wanted {
-            end_stream_sent = true;
-        }
 
         if body_fully_sent {
             if let Some(trailers) = trailers.take() {
@@ -2328,15 +2488,22 @@ impl H2Endpoint {
                     .encoder
                     .encode(trailers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
                 frame::write_headers(&mut self.out, &block, FLAG_END_STREAM, stream_id);
-            } else if done && !upgraded && !end_stream_sent {
-                // Headers were sent on a prior flush; body empty this flush; no trailers.
-                frame::write_data(&mut self.out, &[], FLAG_END_STREAM, stream_id);
             }
         }
 
-        if body_fully_sent && done && !upgraded {
-            self.flow.close_stream(stream_id);
-            self.server_streams.remove(&stream_id);
+        if body_fully_sent && done {
+            // A tunnel's peer may carry on sending after our END_STREAM.
+            let mut retire = true;
+            if upgraded {
+                if let Some(stream) = self.server_streams.get_mut(&stream_id) {
+                    stream.writer.control.shared.lock().unwrap().end_sent = true;
+                    retire = stream.half_closed_remote;
+                }
+            }
+            if retire {
+                self.flow.close_stream(stream_id);
+                self.server_streams.remove(&stream_id);
+            }
         } else if !body_fully_sent {
             // Flow control exhausted mid-body — requeue whatever's left
             // unsent (and any trailers, which must follow the body) for the
@@ -3350,6 +3517,8 @@ mod client_goaway_tests {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
         ep.flow.open_stream(id, crate::h2::flow::INITIAL_WINDOW_SIZE);
@@ -3526,6 +3695,8 @@ mod client_rst_stream_tests {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
         ep.flow.open_stream(id, crate::h2::flow::INITIAL_WINDOW_SIZE);
@@ -3622,6 +3793,8 @@ mod client_connection_specific_header_tests {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
         ep.flow.open_stream(id, crate::h2::flow::INITIAL_WINDOW_SIZE);
@@ -3717,6 +3890,8 @@ mod flow_control_error_tests {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
         ep.flow.open_stream(id, i32::MAX - 5);
@@ -3996,6 +4171,8 @@ mod client_informational_response_tests {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
     }
@@ -4089,6 +4266,7 @@ mod client_upgrade_tests {
         received: Vec<u8>,
         outbound: Vec<u8>,
         closed: bool,
+        closing: bool,
     }
 
     struct RecordingUpgradeHandler(Arc<std::sync::Mutex<RecordingUpgrade>>);
@@ -4102,6 +4280,9 @@ mod client_upgrade_tests {
         }
         fn closed(&mut self) {
             self.0.lock().unwrap().closed = true;
+        }
+        fn wants_close(&self) -> bool {
+            self.0.lock().unwrap().closing
         }
     }
 
@@ -4158,8 +4339,185 @@ mod client_upgrade_tests {
                 upgraded: None,
                 capsule_mode: false,
                 capsule_parser: crate::capsule::CapsuleParser::new(),
+                end_sent: false,
+                remote_ended: false,
             },
         );
+    }
+
+    struct NoopServerFactory;
+    impl ServerHandlerFactory for NoopServerFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            unimplemented!("not exercised by these unit tests")
+        }
+    }
+
+    struct NoopServerHandler;
+    impl ServerHandler for NoopServerHandler {
+        fn headers(&mut self, _response: &mut dyn ServerWriter, _headers: &Headers) {}
+        fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}
+    }
+
+    fn server_endpoint() -> H2Endpoint {
+        H2Endpoint::server(Arc::new(NoopServerFactory), HttpLimits::default(), false)
+    }
+
+    /// The `(payload, END_STREAM)` of every DATA frame written for `id`.
+    fn data_frames(mut out: &[u8], id: u32) -> Vec<(Vec<u8>, bool)> {
+        let mut frames = Vec::new();
+        while out.len() >= 9 {
+            let header = frame::parse_frame_header(&out[..9]);
+            let end = 9 + header.length as usize;
+            if header.ty == frame::TYPE_DATA && header.stream_id == id {
+                frames.push((out[9..end].to_vec(), header.flags & FLAG_END_STREAM != 0));
+            }
+            out = &out[end..];
+        }
+        frames
+    }
+
+    fn insert_tunnel_server_stream(
+        ep: &mut H2Endpoint,
+        id: u32,
+        upgrade: &Arc<std::sync::Mutex<RecordingUpgrade>>,
+    ) {
+        ep.flow.open_stream(id, ep.peer_initial_window_size);
+        ep.last_stream_id = id;
+        let writer = H2StreamWriter::new(id);
+        {
+            let mut shared = writer.control.shared.lock().unwrap();
+            shared.upgraded = true;
+            shared.headers_sent = true;
+        }
+        ep.server_streams.insert(
+            id,
+            H2ServerStream {
+                id,
+                handler: Box::new(NoopServerHandler),
+                writer,
+                half_closed_remote: false,
+                paused_body: Vec::new(),
+                paused_end_stream: false,
+                upgraded: Some(Box::new(RecordingUpgradeHandler(Arc::clone(upgrade)))),
+                capsule_mode: false,
+                capsule_parser: crate::capsule::CapsuleParser::new(),
+                extended_connect: true,
+                pending_tunnel: Vec::new(),
+                tunnel_fin: false,
+                request_body_started: false,
+                priority: PriorityParams::default(),
+            },
+        );
+    }
+
+    /// A tunnel that asks to close ends its side of the stream once, and the
+    /// stream is retired when the peer has ended its side too.
+    #[test]
+    fn closing_server_tunnel_ends_the_stream_once_and_retires_it() {
+        let mut ep = server_endpoint();
+        let upgrade = Arc::new(std::sync::Mutex::new(RecordingUpgrade::default()));
+        insert_tunnel_server_stream(&mut ep, 1, &upgrade);
+
+        {
+            let mut up = upgrade.lock().unwrap();
+            up.outbound = b"bye".to_vec();
+            up.closing = true;
+        }
+        ep.flush_one_server_stream(1);
+        assert_eq!(data_frames(&ep.out, 1), [(b"bye".to_vec(), true)]);
+
+        ep.out.clear();
+        ep.flush_one_server_stream(1);
+        assert!(data_frames(&ep.out, 1).is_empty(), "END_STREAM must go out once");
+        assert!(ep.server_streams.contains_key(&1), "the peer may still send");
+
+        ep.on_data(1, FLAG_END_STREAM, b"");
+        assert!(!ep.server_streams.contains_key(&1), "both sides have ended");
+        assert!(upgrade.lock().unwrap().closed);
+    }
+
+    /// A response ends with exactly one END_STREAM, whether it ends with
+    /// its headers or in a later flush.
+    #[test]
+    fn a_bodyless_response_sends_end_stream_once() {
+        for headers_already_sent in [false, true] {
+            let mut ep = server_endpoint();
+            let upgrade = Arc::new(std::sync::Mutex::new(RecordingUpgrade::default()));
+            insert_tunnel_server_stream(&mut ep, 1, &upgrade);
+            {
+                let stream = ep.server_streams.get_mut(&1).unwrap();
+                stream.upgraded = None;
+                let mut shared = stream.writer.control.shared.lock().unwrap();
+                shared.upgraded = false;
+                shared.headers_sent = headers_already_sent;
+                if !headers_already_sent {
+                    let mut headers = Headers::new();
+                    headers.status(204);
+                    shared.response_headers = Some(headers);
+                }
+                shared.done = true;
+            }
+            ep.flush_one_server_stream(1);
+
+            let mut out = &ep.out[..];
+            let mut ends = 0;
+            while out.len() >= 9 {
+                let header = frame::parse_frame_header(&out[..9]);
+                ends += usize::from(header.flags & FLAG_END_STREAM != 0);
+                out = &out[9 + header.length as usize..];
+            }
+            assert_eq!(ends, 1, "headers already sent: {headers_already_sent}");
+        }
+    }
+
+    /// The same, with the peer ending its side first.
+    #[test]
+    fn server_tunnel_is_retired_when_the_peer_ends_first() {
+        let mut ep = server_endpoint();
+        let upgrade = Arc::new(std::sync::Mutex::new(RecordingUpgrade::default()));
+        insert_tunnel_server_stream(&mut ep, 1, &upgrade);
+
+        ep.on_data(1, FLAG_END_STREAM, b"");
+        upgrade.lock().unwrap().closing = true;
+        ep.flush_one_server_stream(1);
+
+        assert_eq!(data_frames(&ep.out, 1), [(Vec::new(), true)]);
+        assert!(!ep.server_streams.contains_key(&1), "both sides have ended");
+    }
+
+    #[test]
+    fn closing_client_tunnel_ends_the_stream_once() {
+        let mut ep = client_endpoint();
+        let rec = Arc::new(std::sync::Mutex::new(Recorded::default()));
+        let upgrade = Arc::new(std::sync::Mutex::new(RecordingUpgrade::default()));
+        insert_extended_connect_stream(&mut ep, 1, &rec, &upgrade);
+        ep.process_client_response_headers(1, &encode_headers(&[(":status", "200")]), false);
+        ep.out.clear();
+
+        upgrade.lock().unwrap().closing = true;
+        ep.flush_client_streams();
+        upgrade.lock().unwrap().outbound = b"late".to_vec();
+        ep.flush_client_streams();
+
+        assert_eq!(data_frames(&ep.out, 1), [(Vec::new(), true)]);
+    }
+
+    /// The server ending the tunnel first must be answered, or its side of
+    /// the stream stays half open.
+    #[test]
+    fn client_answers_the_server_ending_a_tunnel() {
+        let mut ep = client_endpoint();
+        let rec = Arc::new(std::sync::Mutex::new(Recorded::default()));
+        let upgrade = Arc::new(std::sync::Mutex::new(RecordingUpgrade::default()));
+        insert_extended_connect_stream(&mut ep, 1, &rec, &upgrade);
+        ep.process_client_response_headers(1, &encode_headers(&[(":status", "200")]), false);
+        ep.out.clear();
+
+        ep.on_data(1, FLAG_END_STREAM, b"");
+
+        assert!(upgrade.lock().unwrap().closed);
+        assert_eq!(data_frames(&ep.out, 1), [(Vec::new(), true)]);
+        assert!(!ep.client_streams.contains_key(&1));
     }
 
     /// A `2xx` response to an Extended CONNECT request fires

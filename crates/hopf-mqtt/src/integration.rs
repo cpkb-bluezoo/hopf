@@ -135,10 +135,8 @@ fn connect_subscribe_publish_fanout_round_trip() {
 
 /// A QoS-1 subscriber's PUBLISH is resolved from the broker's spool once
 /// the whole payload has arrived (`BrokerState::deliver_deferred`), rather
-/// than the live QoS-0 fast path — exercised here with a payload spanning
-/// several of the 8KB chunks `stream_file_publish` reads the spool in, to
-/// prove the spool-then-replay round-trips byte for byte regardless of
-/// chunk boundaries.
+/// than from memory as QoS 0 is; exercised here with a payload larger than
+/// one read, to prove the spool-then-replay round-trips byte for byte.
 #[test]
 fn qos1_subscriber_receives_large_multi_chunk_publish() {
     let rt = Arc::new(Runtime::start(RuntimeConfig {

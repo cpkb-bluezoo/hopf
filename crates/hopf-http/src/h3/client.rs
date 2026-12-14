@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use hopf_core::{Endpoint, LoopBuf, ProtocolHandler};
 use hopf_quic::{
@@ -12,6 +12,7 @@ use hopf_quic::{
     QuicDriverHandle, StreamId, StreamKey,
 };
 
+use crate::tunnel::{stream_handle, TunnelSink};
 use crate::{
     ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWriter, ClientWriterTask,
     Headers, HttpLimits, ProtocolUpgradeHandler,
@@ -256,13 +257,64 @@ struct H3ClientRequestShared {
     body: Vec<u8>,
     end: bool,
     cancel: bool,
+    /// Set once the stream has switched to an upgraded tunnel.
+    tunnel: bool,
+}
+
+/// The tunnel side of a client stream's [`hopf_core::ConnHandle`].
+#[derive(Clone)]
+struct H3ClientSink {
+    control: Weak<H3ClientRequestControl>,
+    stream: hopf_core::ConnHandle,
+}
+
+impl H3ClientSink {
+    fn update(&self, change: impl FnOnce(&mut H3ClientRequestShared)) {
+        let Some(control) = self.control.upgrade() else {
+            return;
+        };
+        {
+            let mut shared = control.shared.lock().unwrap();
+            if shared.end {
+                return;
+            }
+            change(&mut shared);
+        }
+        self.stream.poke();
+    }
+}
+
+impl TunnelSink for H3ClientSink {
+    fn is_tunnel(&self) -> bool {
+        self.control
+            .upgrade()
+            .is_some_and(|c| c.shared.lock().unwrap().tunnel)
+    }
+
+    fn write(&self, data: &[u8]) {
+        self.update(|shared| shared.body.extend_from_slice(data));
+    }
+
+    fn finish(&self) {
+        self.update(|shared| shared.end = true);
+    }
+
+    fn close_request(&self, endpoint: &mut dyn Endpoint) {
+        endpoint.close();
+    }
 }
 
 impl H3ClientRequestControl {
-    fn new(conn: hopf_core::ConnHandle) -> Arc<Self> {
-        Arc::new(Self {
-            conn: Mutex::new(conn),
-            shared: Mutex::new(H3ClientRequestShared::default()),
+    fn new(stream: hopf_core::ConnHandle) -> Arc<Self> {
+        Arc::new_cyclic(|control| {
+            let sink = H3ClientSink {
+                control: control.clone(),
+                stream: stream.clone(),
+            };
+            Self {
+                conn: Mutex::new(stream_handle(stream, sink)),
+                shared: Mutex::new(H3ClientRequestShared::default()),
+            }
         })
     }
 
@@ -942,9 +994,17 @@ impl H3FrameHandler for H3ClientStream {
                     self.capsule_mode = crate::capsule::capsule_protocol_enabled(&headers);
                     let mut uw = H3ClientUpgradeWriter {
                         pending: &mut self.upgraded,
-                        conn: self.conn.clone(),
+                        conn: match self.request_control.as_ref() {
+                            Some(control) => control.conn_handle(),
+                            None => self.conn.clone(),
+                        },
                     };
                     handler.switching_protocols(&mut uw, &headers);
+                    if self.upgraded.is_some() {
+                        if let Some(control) = self.request_control.as_ref() {
+                            control.shared.lock().unwrap().tunnel = true;
+                        }
+                    }
                 } else {
                     handler.response_headers(&mut w, &headers);
                 }

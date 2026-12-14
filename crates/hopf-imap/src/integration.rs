@@ -2025,3 +2025,119 @@ fn server_status_unseen_is_a_count() {
     read_until(&mut stream, &mut buf, |s| s.contains("a3 "));
     drop(rt);
 }
+
+// ── Output written outside the command turn, under COMPRESS=DEFLATE ───────────
+
+/// A logged-in connection with INBOX selected, speaking raw DEFLATE once
+/// [`Self::compress`] has run, independently of the server's own layer.
+struct DeflatedSession {
+    stream: TcpStream,
+    codec: Option<(flate2::Compress, flate2::Decompress)>,
+}
+
+impl DeflatedSession {
+    fn open(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut s = Self { stream, codec: None };
+        s.read_until("* OK");
+        s.command("a1 LOGIN alice secret\r\n", "a1 OK");
+        s.command("a2 SELECT INBOX\r\n", "a2 OK");
+        s
+    }
+
+    fn compress(&mut self) {
+        self.command("z COMPRESS DEFLATE\r\n", "z OK");
+        self.codec = Some((
+            flate2::Compress::new(flate2::Compression::default(), false),
+            flate2::Decompress::new(false),
+        ));
+    }
+
+    fn command(&mut self, line: &str, expect: &str) -> String {
+        let mut wire = line.as_bytes().to_vec();
+        if let Some((deflate, _)) = self.codec.as_mut() {
+            let mut out = Vec::with_capacity(wire.len() + 64);
+            deflate.compress_vec(&wire, &mut out, flate2::FlushCompress::Sync).unwrap();
+            wire = out;
+        }
+        self.stream.write_all(&wire).unwrap();
+        self.read_until(expect)
+    }
+
+    fn read_until(&mut self, expect: &str) -> String {
+        let mut text = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while !String::from_utf8_lossy(&text).contains(expect) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {expect:?} in {:?}",
+                String::from_utf8_lossy(&text)
+            );
+            let n = match self.stream.read(&mut buf) {
+                Ok(0) => panic!("connection closed"),
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let Some((_, inflate)) = self.codec.as_mut() else {
+                text.extend_from_slice(&buf[..n]);
+                continue;
+            };
+            let mut input = &buf[..n];
+            while !input.is_empty() {
+                text.reserve(16 * 1024);
+                let before = inflate.total_in();
+                inflate
+                    .decompress_vec(input, &mut text, flate2::FlushDecompress::Sync)
+                    .unwrap_or_else(|e| {
+                        panic!("not DEFLATE ({e}): {:?}", String::from_utf8_lossy(input))
+                    });
+                input = &input[(inflate.total_in() - before) as usize..];
+            }
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    }
+}
+
+/// Appends a message to alice's INBOX from another connection.
+fn append_elsewhere(addr: SocketAddr) {
+    let mut other = DeflatedSession::open(addr);
+    let payload = "Subject: pushed\r\n\r\nnew\r\n";
+    other.command(&format!("b1 APPEND INBOX {{{}}}\r\n", payload.len()), "+ ");
+    other.command(&format!("{payload}\r\n"), "b1 OK");
+}
+
+#[test]
+fn fetch_is_compressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_rt, addr) = start_imap_server(&dir);
+    let mut s = DeflatedSession::open(addr);
+    s.compress();
+    let r = s.command("a3 FETCH 1 (BODY[])\r\n", "a3 OK");
+    assert!(r.contains("* 1 FETCH") && r.contains("Subject:"), "{r}");
+}
+
+#[test]
+fn idle_updates_are_compressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_rt, addr) = start_imap_server(&dir);
+    let mut s = DeflatedSession::open(addr);
+    s.compress();
+    s.command("a3 IDLE\r\n", "+ ");
+    append_elsewhere(addr);
+    s.read_until("2 EXISTS");
+    s.command("DONE\r\n", "a3 OK");
+}
+
+/// NOTIFY turned on before compression keeps running under it.
+#[test]
+fn notify_updates_are_compressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_rt, addr) = start_imap_server(&dir);
+    let mut s = DeflatedSession::open(addr);
+    s.command("a3 NOTIFY SET (SELECTED MessageNew MessageExpunge FlagChange)\r\n", "a3 OK");
+    s.compress();
+    append_elsewhere(addr);
+    s.read_until("2 EXISTS");
+}

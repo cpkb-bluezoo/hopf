@@ -4,14 +4,13 @@
 //! ([`super::control::MqttControlHandler`]) and the WebSocket bridge
 //! (`super::ws::MqttWsHandler`, feature `websocket`).
 //!
-//! A client's PUBLISH payload is never buffered whole in memory. QoS-0
-//! recipients are streamed their payload live, chunk by chunk, as it
-//! arrives ([`PublishFanout::feed`], already sent its header up front via
-//! [`BrokerState::begin_publish`]). If any recipient is QoS 1/2, or the
-//! publish is retained, the same chunks are *also* written to a temp
-//! file — read back once per deferred recipient (and handed to the
-//! retained store) in [`PendingPublish::finish`], rather than ever being
-//! held whole in memory here.
+//! Every subscriber is sent a PUBLISH whole, once its payload is complete
+//! (see [`BrokerState::begin_publish`]). QoS-0 recipients' payload is
+//! collected by [`PublishFanout::feed`], bounded by `max_publish_payload`.
+//! If any recipient is QoS 1/2, or the publish is retained, the chunks are
+//! written to a temp file, read back once per deferred recipient (and
+//! handed to the retained store) in [`PendingPublish::finish`], so that an
+//! offline or slow group doesn't each hold a copy here.
 //!
 //! Chunk writes are offloaded to [`hopf_core::StorageExecutor`] (issue
 //! #187) rather than done inline on the reactor thread — `feed` only
@@ -166,8 +165,7 @@ pub(crate) struct PendingPublish {
 }
 
 impl PendingPublish {
-    /// Begin fan-out for `header` (live QoS-0 headers already sent by the
-    /// time this returns — see [`BrokerState::begin_publish`]). `runtime`/
+    /// Begin fan-out for `header` (see [`BrokerState::begin_publish`]). `runtime`/
     /// `handle` are the publisher's own connection, used to offload spool
     /// writes (issue #187).
     pub(crate) fn begin(
@@ -196,7 +194,7 @@ impl PendingPublish {
         }
     }
 
-    /// Forward one chunk to live QoS-0 recipients and, if needed, queue it
+    /// Keep one chunk for the QoS-0 recipients and, if needed, queue it
     /// for the (offloaded) spool write. Never blocks.
     pub(crate) fn feed(&mut self, data: &[u8]) {
         self.fanout.feed(data);
@@ -233,11 +231,13 @@ impl PendingPublish {
         }
     }
 
-    /// Resolve any deferred QoS-1/2 recipients and/or retain the payload,
+    /// Deliver to the QoS-0 recipients, resolve any deferred QoS-1/2
+    /// recipients and/or retain the payload,
     /// from the spool if one was opened. Must only be called once
     /// [`Self::is_ready`] is `true`.
     pub(crate) fn finish(self, broker: &BrokerState) {
-        let PendingPublish { header, fanout, spool_state, runtime, handle, .. } = self;
+        let PendingPublish { header, mut fanout, spool_state, runtime, handle, .. } = self;
+        fanout.complete();
         if header.retain || fanout.has_deferred() {
             let (path, bytes_written, error) = match &spool_state {
                 None => (None, 0, false),
@@ -327,8 +327,9 @@ pub(crate) fn publish_whole(
     runtime: Arc<Runtime>,
     handle: ConnHandle,
 ) {
-    let fanout = broker.begin_publish(publisher, topic, payload.len() as u64, qos, retain, properties);
+    let mut fanout = broker.begin_publish(publisher, topic, payload.len() as u64, qos, retain, properties);
     fanout.feed(payload);
+    fanout.complete();
     if !retain && !fanout.has_deferred() {
         return;
     }
@@ -374,7 +375,8 @@ pub(crate) fn publish_whole(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::packet::ProtocolVersion;
+    use crate::codec::encode::{encode_publish, PublishFields};
+    use crate::codec::packet::{ProtocolVersion, SubscribeFilter};
     use crate::server::broker::UNLIMITED_RECEIVE_MAXIMUM;
     use hopf_core::RuntimeConfig;
 
@@ -417,7 +419,7 @@ mod tests {
         let (rt, handle) = test_runtime_and_handle();
         let broker = BrokerState::new();
         let (publisher, _, _) = broker.register(
-            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(), false,
+            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
         );
 
         let mut expected = Vec::new();
@@ -457,7 +459,7 @@ mod tests {
         let (rt, handle) = test_runtime_and_handle();
         let broker = BrokerState::new();
         let (publisher, _, _) = broker.register(
-            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(), false,
+            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
         );
         let header = PublishHeader {
             dup: false,
@@ -474,5 +476,146 @@ mod tests {
         assert!(pending.is_ready(), "no subscriber/retain means nothing is queued for spooling");
         pending.finish(&broker);
         assert!(broker.retained_matching("t/plain").is_empty());
+    }
+
+    /// Every write a subscriber's connection is given, one entry per `send`.
+    type Sends = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    /// A subscriber to `t/#` at `qos`, recording what is written to it.
+    fn recording_subscriber(broker: &BrokerState, handle: &ConnHandle, qos: QoS) -> Sends {
+        let sends: Sends = Arc::default();
+        let record = Arc::clone(&sends);
+        let inner = handle.framed(Arc::new(move |data: Vec<u8>| {
+            record.lock().unwrap().push(data.clone());
+            data
+        }));
+        // The write itself goes to a handle that has nowhere to put it.
+        let (id, _, _) = broker.register(
+            "sub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, inner,
+        );
+        broker
+            .subscribe(id, &SubscribeFilter {
+                topic_filter: "t/#".to_string(),
+                max_qos: qos,
+                no_local: false,
+                retain_as_published: false,
+                retain_handling: Default::default(),
+            })
+            .unwrap();
+        sends
+    }
+
+    fn header(topic: &str, qos: QoS, payload_len: u32) -> PublishHeader {
+        PublishHeader {
+            dup: false,
+            qos,
+            retain: false,
+            topic: topic.to_string(),
+            packet_id: 1,
+            properties: Properties::new(),
+            payload_len,
+        }
+    }
+
+    fn whole_publish(topic: &str, qos: QoS, packet_id: u16, payload: &[u8]) -> Vec<u8> {
+        encode_publish(
+            &PublishFields {
+                topic,
+                qos,
+                dup: false,
+                retain: false,
+                packet_id,
+                props: &Properties::new(),
+                version: ProtocolVersion::V311,
+            },
+            payload,
+        )
+    }
+
+    /// Issue #557: two publishers whose payloads arrive in turns must not
+    /// have their packets mixed on the subscriber's connection.
+    #[test]
+    fn concurrent_publishes_are_delivered_as_whole_packets() {
+        let (rt, handle) = test_runtime_and_handle();
+        let broker = BrokerState::new();
+        let sends = recording_subscriber(&broker, &handle, QoS::AtMostOnce);
+        let (a, _, _) = broker.register(
+            "a", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
+        );
+        let (b, _, _) = broker.register(
+            "b", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
+        );
+
+        let mut first = PendingPublish::begin(
+            &broker, a, header("t/a", QoS::AtMostOnce, 6), Arc::clone(&rt), handle.clone(),
+        );
+        let mut second = PendingPublish::begin(
+            &broker, b, header("t/b", QoS::AtMostOnce, 6), Arc::clone(&rt), handle.clone(),
+        );
+        first.feed(b"aaa");
+        second.feed(b"bbb");
+        first.feed(b"AAA");
+        second.feed(b"BBB");
+        first.finish(&broker);
+        second.finish(&broker);
+
+        assert_eq!(
+            *sends.lock().unwrap(),
+            [
+                whole_publish("t/a", QoS::AtMostOnce, 0, b"aaaAAA"),
+                whole_publish("t/b", QoS::AtMostOnce, 0, b"bbbBBB"),
+            ]
+        );
+    }
+
+    /// A publisher that goes away mid-payload must not leave a subscriber
+    /// with part of a packet, which would corrupt all that follows.
+    #[test]
+    fn an_abandoned_publish_writes_nothing() {
+        let (rt, handle) = test_runtime_and_handle();
+        let broker = BrokerState::new();
+        let sends = recording_subscriber(&broker, &handle, QoS::AtMostOnce);
+        let (publisher, _, _) = broker.register(
+            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
+        );
+
+        let mut pending = PendingPublish::begin(
+            &broker, publisher, header("t/a", QoS::AtMostOnce, 6), rt, handle,
+        );
+        pending.feed(b"aaa");
+        drop(pending);
+
+        assert!(sends.lock().unwrap().is_empty(), "{:?}", sends.lock().unwrap());
+    }
+
+    /// The same for a delivery read back from the spool, where the payload
+    /// is larger than one read of the file.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_spooled_delivery_is_one_write() {
+        let (rt, handle) = test_runtime_and_handle();
+        let broker = BrokerState::new();
+        let sends = recording_subscriber(&broker, &handle, QoS::AtLeastOnce);
+        let (publisher, _, _) = broker.register(
+            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
+        );
+        let payload = vec![b'x'; 20_000];
+
+        let mut pending = PendingPublish::begin(
+            &broker,
+            publisher,
+            header("t/a", QoS::AtLeastOnce, payload.len() as u32),
+            rt,
+            handle,
+        );
+        pending.feed(&payload);
+        assert!(wait_for(|| pending.is_ready(), 2000));
+        pending.finish(&broker);
+        assert!(wait_for(|| !sends.lock().unwrap().is_empty(), 2000));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let sends = sends.lock().unwrap();
+        assert_eq!(sends.len(), 1, "{} writes", sends.len());
+        assert_eq!(sends[0], whole_publish("t/a", QoS::AtLeastOnce, 1, &payload));
     }
 }

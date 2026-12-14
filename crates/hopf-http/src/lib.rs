@@ -34,6 +34,7 @@ mod headers;
 mod limits;
 mod pseudo_headers;
 mod status;
+mod tunnel;
 mod utils;
 mod varint;
 mod version;

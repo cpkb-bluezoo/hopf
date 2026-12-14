@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use hopf_http::{
-    Headers, ServerHandler, ServerHandlerFactory, ServerWriter,
+    ConnectionInfo, Headers, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
+    ServerWriter,
 };
 
 use crate::access_log::{build_record, client_host, AccessRecordParams};
@@ -299,6 +300,38 @@ impl ServerHandler for InstrumentedHandler {
         }
     }
 
+    fn request_trailers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
+        if self.state.is_none() {
+            return;
+        }
+        let done = {
+            let Self { inner, state, .. } = self;
+            let mut wrapped = InstrumentedWriter {
+                inner: response,
+                state: state.as_mut().unwrap(),
+                completed: false,
+            };
+            inner.request_trailers(&mut wrapped, headers);
+            wrapped.completed
+        };
+        if done {
+            self.finish();
+        }
+    }
+
+    fn aborted(&mut self, response: &mut dyn ServerWriter, err: &std::io::Error) {
+        let Self { inner, state, .. } = self;
+        let Some(state) = state.as_mut() else {
+            return inner.aborted(response, err);
+        };
+        let mut wrapped = InstrumentedWriter {
+            inner: response,
+            state,
+            completed: false,
+        };
+        inner.aborted(&mut wrapped, err);
+    }
+
     fn request_complete(&mut self, response: &mut dyn ServerWriter) {
         if self.state.is_none() {
             self.inner.request_complete(response);
@@ -352,9 +385,26 @@ impl ServerWriter for InstrumentedWriter<'_> {
         self.inner.end_response_body();
     }
 
+    fn trailers(&mut self, headers: Headers) {
+        self.inner.trailers(headers);
+    }
+
     fn complete(&mut self) {
         self.inner.complete();
         self.completed = true;
+    }
+
+    fn upgrade(&mut self, headers: Headers, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
+        let status = headers.status_code();
+        let upgraded = self.inner.upgrade(headers, handler);
+        if upgraded {
+            self.state.status = status;
+        }
+        upgraded
+    }
+
+    fn connection_info(&self) -> ConnectionInfo {
+        self.inner.connection_info()
     }
 
     fn traceparent(&self) -> Option<&str> {
@@ -583,6 +633,99 @@ mod tests {
         assert_eq!(
             h.get("traceparent").unwrap(),
             "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"
+        );
+    }
+
+    /// Everything the wrapper passes between the application and the
+    /// transport, in either direction.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn instrumented_forwards_every_event_and_response_method() {
+        type Events = Arc<Mutex<Vec<&'static str>>>;
+
+        struct Upgrade;
+        impl hopf_http::ProtocolUpgradeHandler for Upgrade {
+            fn receive(&mut self, _: &[u8]) {}
+            fn take_outbound(&mut self) -> Vec<u8> {
+                Vec::new()
+            }
+        }
+
+        struct App(Events);
+        impl ServerHandler for App {
+            fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+                let _ = response.connection_info();
+                response.trailers(Headers::new());
+                assert!(response.upgrade(Headers::new(), Box::new(Upgrade)), "upgrade refused");
+            }
+            fn request_trailers(&mut self, _: &mut dyn ServerWriter, _: &Headers) {
+                self.0.lock().unwrap().push("request trailers");
+            }
+            fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
+            fn aborted(&mut self, _: &mut dyn ServerWriter, _: &std::io::Error) {
+                self.0.lock().unwrap().push("aborted");
+            }
+        }
+        struct AppFactory(Events);
+        impl ServerHandlerFactory for AppFactory {
+            fn create_handler(&self) -> Box<dyn ServerHandler> {
+                Box::new(App(Arc::clone(&self.0)))
+            }
+        }
+
+        struct Transport(Events);
+        impl ServerWriter for Transport {
+            fn headers(&mut self, _: Headers) {}
+            fn start_response_body(&mut self) {}
+            fn response_body_content(&mut self, _: &[u8]) {}
+            fn end_response_body(&mut self) {}
+            fn complete(&mut self) {}
+            fn trailers(&mut self, _: Headers) {
+                self.0.lock().unwrap().push("response trailers");
+            }
+            fn upgrade(&mut self, _: Headers, _: Box<dyn hopf_http::ProtocolUpgradeHandler>) -> bool {
+                self.0.lock().unwrap().push("upgrade");
+                true
+            }
+            fn connection_info(&self) -> hopf_http::ConnectionInfo {
+                self.0.lock().unwrap().push("connection info");
+                Default::default()
+            }
+            fn conn_handle(&self) -> hopf_core::ConnHandle {
+                hopf_core::ConnHandle::from_execute(Arc::new(|task| task()))
+            }
+            fn response_handle(&self) -> hopf_http::ServerResponseHandle {
+                hopf_http::ServerResponseHandle::detached(self.conn_handle())
+            }
+            fn pause_request_body(&mut self) {}
+            fn resume_request_body(&mut self) {}
+        }
+
+        let pipeline = TelemetryPipeline::start(crate::OtelConfig::new("forwarding")).unwrap();
+        let events = Events::default();
+        let factory =
+            InstrumentedServerFactory::new(Arc::new(AppFactory(Arc::clone(&events))), &pipeline);
+        let mut handler = factory.create_handler();
+        let mut transport = Transport(Arc::clone(&events));
+
+        let mut request = Headers::new();
+        request.set(":method", "GET");
+        handler.headers(&mut transport, &request);
+        handler.request_trailers(&mut transport, &Headers::new());
+        handler.aborted(&mut transport, &std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        pipeline.shutdown();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                // The wrapper's own, for the access record.
+                "connection info",
+                "connection info",
+                "response trailers",
+                "upgrade",
+                "request trailers",
+                "aborted",
+            ]
         );
     }
 }

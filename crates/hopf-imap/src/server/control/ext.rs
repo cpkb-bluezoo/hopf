@@ -118,7 +118,7 @@ impl ImapControlHandler {
             self.send(endpoint, tagged_bad(&tag, "COMPRESS not available"));
             return;
         }
-        if self.compress_active {
+        if self.compress_active() {
             self.send(
                 endpoint,
                 tagged_no(&tag, "COMPRESS DEFLATE already active"),
@@ -134,8 +134,7 @@ impl ImapControlHandler {
         }
         self.send(endpoint, tagged_ok(&tag, "DEFLATE active"));
         self.record_compress();
-        self.compress = Some(ImapCompressLayer::new());
-        self.compress_active = true;
+        *self.compress.lock().unwrap() = Some(ImapCompressLayer::new());
     }
 
     pub(super) fn cmd_namespace(&mut self, endpoint: &mut dyn Endpoint, tag: &str) {
@@ -198,7 +197,7 @@ impl ImapControlHandler {
     }
 
     fn arm_idle_timer(&mut self, endpoint: &mut dyn Endpoint) {
-        let handle = endpoint.handle();
+        let handle = self.control_handle.clone().unwrap_or_else(|| endpoint.handle());
         let bundle = Arc::clone(&self.bundle);
         let shared = self.idle.shared.clone();
         let runtime = Arc::clone(&self.runtime);
@@ -316,7 +315,7 @@ impl ImapControlHandler {
     /// baseline, so an event already reported by one is never re-reported
     /// by the other.
     fn arm_notify_timer(&mut self, endpoint: &mut dyn Endpoint) {
-        let handle = endpoint.handle();
+        let handle = self.control_handle.clone().unwrap_or_else(|| endpoint.handle());
         let bundle = Arc::clone(&self.bundle);
         let runtime = Arc::clone(&self.runtime);
         let notify = self.notify.clone();

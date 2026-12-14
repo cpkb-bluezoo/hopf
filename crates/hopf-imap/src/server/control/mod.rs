@@ -19,7 +19,7 @@ use hopf_otel::{
 
 use rmimeparser::charset::base64;
 
-use crate::compress::{CompressingEndpoint, ImapCompressLayer};
+use crate::compress::{compressing_handle, CompressingEndpoint, SharedCompress};
 use crate::enable::EnabledExtensions;
 use crate::server::capability::build_capabilities;
 use crate::server::grammar::Request;
@@ -218,18 +218,9 @@ pub struct ImapControlHandler {
     traces_enabled: bool,
     conn_trace: Option<Trace>,
     pending_cmd_tel: Option<CommandTelemetry>,
-    /// RFC 4978 COMPRESS DEFLATE layer, once negotiated — `None` means the
-    /// connection is (still) uncompressed. Temporarily taken out (and put
-    /// back) by `receive()` while draining one inbound chunk, so
-    /// `cmd_compress`'s "already active" check cannot use this directly —
-    /// see `compress_active`.
-    compress: Option<ImapCompressLayer>,
-    /// Mirrors `compress.is_some()`, except it stays `true` for the whole
-    /// `receive()` call that activated compression — including a
-    /// re-entrant `COMPRESS` command the lexer produces from the *same*
-    /// inbound chunk, while `compress` itself is transiently `None`
-    /// (taken out for that call's `CompressingEndpoint`).
-    compress_active: bool,
+    /// COMPRESS DEFLATE state (RFC 4978). Shared with `control_handle`, so
+    /// that what storage jobs and timers write is compressed too.
+    compress: SharedCompress,
 }
 
 impl ImapControlHandler {
@@ -294,8 +285,7 @@ impl ImapControlHandler {
             traces_enabled: false,
             conn_trace: None,
             pending_cmd_tel: None,
-            compress: None,
-            compress_active: false,
+            compress: SharedCompress::default(),
         }
     }
 
@@ -412,6 +402,10 @@ impl ImapControlHandler {
         }
     }
 
+    pub(super) fn compress_active(&self) -> bool {
+        self.compress.lock().unwrap().is_some()
+    }
+
     pub(super) fn send(&mut self, endpoint: &mut dyn Endpoint, bytes: Vec<u8>) {
         endpoint.send(&bytes);
     }
@@ -425,7 +419,7 @@ impl ImapControlHandler {
     }
 
     fn capabilities_as(&self, authenticated: bool) -> String {
-        build_capabilities(&self.config, authenticated, self.tls, self.compress_active)
+        build_capabilities(&self.config, authenticated, self.tls, self.compress_active())
     }
 
     fn greet(&mut self, endpoint: &mut dyn Endpoint) {
@@ -1943,7 +1937,7 @@ impl ProtocolHandler for ImapControlHandler {
         }
         self.sync_meta_addrs();
         self.begin_connection_telemetry();
-        self.control_handle = Some(endpoint.handle());
+        self.control_handle = Some(compressing_handle(endpoint.handle(), Arc::clone(&self.compress)));
         if !self.expect_implicit_tls || self.tls {
             self.greet(endpoint);
         }
@@ -1951,29 +1945,23 @@ impl ProtocolHandler for ImapControlHandler {
 
     fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
         hopf_core::with_slice(buf, |data| {
-            let Some(mut layer) = self.compress.take() else {
-                self.receive_inner(endpoint, data);
-                return;
-            };
             // RFC 4978: once negotiated, every byte in both directions is raw
             // DEFLATE for the rest of the session — inflate what just arrived,
             // then let `receive_inner` process it exactly as it would an
             // uncompressed connection, through a `CompressingEndpoint` that
-            // transparently deflates every `send()` it forwards.
-            let result = layer.inflate(data);
-            *data = &[];
+            // deflates every `send()` it forwards.
+            let result = self.compress.lock().unwrap().as_mut().map(|layer| layer.inflate(data));
             match result {
-                Ok(plaintext) => {
+                None => self.receive_inner(endpoint, data),
+                Some(Ok(plaintext)) => {
+                    *data = &[];
+                    let mut wrapped = CompressingEndpoint::new(endpoint, Arc::clone(&self.compress));
                     let mut cursor: &[u8] = &plaintext;
-                    {
-                        let mut wrapped = CompressingEndpoint::new(endpoint, &mut layer);
-                        self.receive_inner(&mut wrapped, &mut cursor);
-                    }
-                    self.compress = Some(layer);
+                    self.receive_inner(&mut wrapped, &mut cursor);
                 }
-                Err(_) => {
+                Some(Err(_)) => {
                     // Malformed compressed data: nothing safe to recover to.
-                    self.compress = Some(layer);
+                    *data = &[];
                     endpoint.close();
                 }
             }

@@ -56,14 +56,6 @@ struct ConnState {
     conn: Option<ConnHandle>,
     version: ProtocolVersion,
     receive_maximum: u16,
-    /// `true` when `conn` needs each PUBLISH delivered as a single write
-    /// (MQTT-over-WebSocket requires exactly one Control Packet per WS
-    /// message, and this codebase's WS layer doesn't support constructing
-    /// one WS message out of several sends) — such connections never get
-    /// the live per-chunk QoS-0 fast path in [`BrokerState::begin_publish`],
-    /// even at QoS 0; they're always resolved like a QoS-1/2 recipient,
-    /// from a fully-spooled, bounded (`max_publish_payload`-capped) copy.
-    atomic_send: bool,
 }
 
 struct Subscriber {
@@ -152,7 +144,6 @@ impl BrokerState {
         receive_maximum: u16,
         clean_start: bool,
         conn: ConnHandle,
-        atomic_send: bool,
     ) -> (SubscriberId, Option<ConnHandle>, bool) {
         // Reconnect / takeover cancels any pending Will Delay for this client.
         self.cancel_delayed_will(client_id);
@@ -167,7 +158,6 @@ impl BrokerState {
                         state.conn = Some(conn);
                         state.version = version;
                         state.receive_maximum = receive_maximum;
-                        state.atomic_send = atomic_send;
                         drop(state);
                         sub.in_flight.store(0, Ordering::Relaxed);
                         return (existing_id, None, true);
@@ -197,7 +187,6 @@ impl BrokerState {
                     conn: Some(conn),
                     version,
                     receive_maximum,
-                    atomic_send,
                 }),
                 client_id: client_id.to_string(),
                 next_packet_id: AtomicU16::new(1),
@@ -387,18 +376,23 @@ impl BrokerState {
     /// Begin fan-out for a PUBLISH of `payload_len` bytes arriving (or
     /// about to arrive) in chunks: snapshots matching subscribers
     /// (including the publisher itself, if subscribed and it didn't
-    /// request No Local) and, for every QoS-0 recipient, sends its PUBLISH
-    /// header immediately — its payload is forwarded live via
-    /// [`PublishFanout::feed`] as chunks arrive, never assembled into one
-    /// buffer.
+    /// request No Local).
     ///
-    /// QoS-1/2 recipients can't be given a live streamed header this way:
-    /// each needs its own freshly-allocated packet id (only handed out if
-    /// Receive Maximum credit is free *once delivery is actually
-    /// possible*, not before), so they're recorded in the returned
+    /// Every recipient gets its PUBLISH as a single write once the payload
+    /// is complete. A connection carries the packets of many publishers, so
+    /// one written in pieces as it arrives would have others land inside it,
+    /// and an abandoned one would leave the stream unreadable.
+    ///
+    /// For QoS 0 the returned [`PublishFanout`] collects the payload, which
+    /// `max_publish_payload` bounds, and sends it from
+    /// [`PublishFanout::complete`].
+    ///
+    /// QoS-1/2 recipients each need their own freshly-allocated packet id
+    /// (only handed out if Receive Maximum credit is free *once delivery is
+    /// actually possible*, not before), so they're recorded in the returned
     /// [`PublishFanout`] for the caller to resolve with
     /// [`Self::deliver_deferred`] once the complete payload is available
-    /// (spooled to disk — see the module docs' note on why QoS-1/2/retain
+    /// (spooled to disk; see the module docs' note on why QoS-1/2/retain
     /// re-reads the spool once per recipient instead of buffering the
     /// payload in memory for the whole delivery). A subscriber already at
     /// Receive Maximum is silently skipped. An orphaned subscriber with
@@ -418,10 +412,7 @@ impl BrokerState {
         let now = Instant::now();
         // Message Expiry Interval of 0 (or already elapsed) → drop before fan-out.
         if is_expired(properties, now, now) {
-            return PublishFanout {
-                live: Vec::new(),
-                deferred: Vec::new(),
-            };
+            return PublishFanout::default();
         }
 
         let matches = self.topics.write().unwrap().matching_subscribers(topic);
@@ -438,23 +429,18 @@ impl BrokerState {
                 };
                 let effective_qos = min_qos(qos, opts.max_qos);
                 let effective_retain = retain && opts.retain_as_published;
-                let atomic_send = sub.state.lock().unwrap().atomic_send;
-                if effective_qos == QoS::AtMostOnce && !atomic_send {
-                    let Some((conn, version, _, _)) = try_reserve_delivery(sub, effective_qos) else {
+                if effective_qos == QoS::AtMostOnce {
+                    let Some((conn, version, _)) = try_reserve_delivery(sub, effective_qos) else {
                         continue;
                     };
                     let header = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic, qos: effective_qos, dup: false, retain: effective_retain, packet_id: 0, props: properties, version }, payload_len);
-                    conn.send(header);
-                    live.push(conn);
+                    live.push((conn, header));
                 } else {
-                    // QoS-1/2, or a connection that needs every PUBLISH
-                    // delivered as a single write (see `ConnState::atomic_send`)
-                    // even at QoS 0 — resolved from the spool once complete.
                     deferred.push((sub_id, effective_qos, effective_retain));
                 }
             }
         }
-        PublishFanout { live, deferred }
+        PublishFanout { live, payload: Vec::new(), deferred }
     }
 
     /// Deliver the now-complete payload to every QoS-1/2 recipient
@@ -513,7 +499,7 @@ impl BrokerState {
                 continue;
             }
 
-            let (conn, version, packet_id, atomic_send) = {
+            let (conn, version, packet_id) = {
                 let subscribers = self.subscribers.read().unwrap();
                 let Some(sub) = subscribers.get(&sub_id) else {
                     continue;
@@ -534,9 +520,9 @@ impl BrokerState {
                 move |c: &ConnHandle| -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
                     match &spool_op {
                         Some((sh, len)) => {
-                            stream_file_publish(
+                            send_file_publish(
                                 c, &topic_op, effective_qos, effective_retain, packet_id, sh.path(), *len,
-                                &properties_op, version, atomic_send,
+                                &properties_op, version,
                             );
                             if effective_qos != QoS::AtMostOnce {
                                 Ok(read_spool_payload(sh.path()))
@@ -650,7 +636,7 @@ impl BrokerState {
             (conn, state.version, pid)
         } else {
             match try_reserve_delivery(sub, msg.qos) {
-                Some((conn, version, packet_id, _)) => (conn, version, packet_id),
+                Some(reserved) => reserved,
                 None => return false,
             }
         };
@@ -733,7 +719,7 @@ impl BrokerState {
             return;
         };
         let effective_qos = min_qos(msg.qos, max_qos);
-        let Some((conn, version, packet_id, atomic_send)) = try_reserve_delivery(sub, effective_qos) else {
+        let Some((conn, version, packet_id)) = try_reserve_delivery(sub, effective_qos) else {
             return;
         };
         drop(subscribers);
@@ -744,9 +730,8 @@ impl BrokerState {
             conn,
             move |c: &ConnHandle| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 match &path {
-                    Some(sh) => stream_file_publish(
+                    Some(sh) => send_file_publish(
                         c, &topic_owned, effective_qos, true, packet_id, sh.path(), payload_len, &props, version,
-                        atomic_send,
                     ),
                     None => {
                         let header = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic: &topic_owned, qos: effective_qos, dup: false, retain: true, packet_id, props: &props, version }, 0);
@@ -760,19 +745,31 @@ impl BrokerState {
     }
 }
 
-/// Fan-out plan produced by [`BrokerState::begin_publish`]: live QoS-0
-/// connections (headers already sent, ready for [`Self::feed`]) plus the
-/// QoS-1/2 subscribers deferred until the payload is fully known.
+/// Fan-out plan produced by [`BrokerState::begin_publish`]: the QoS-0
+/// recipients, with the payload collected for them so far, plus the
+/// QoS-1/2 subscribers deferred until it is fully known.
+#[derive(Default)]
 pub struct PublishFanout {
-    live: Vec<ConnHandle>,
+    /// Each QoS-0 connection with the header its packet starts with.
+    live: Vec<(ConnHandle, Vec<u8>)>,
+    payload: Vec<u8>,
     deferred: Vec<(SubscriberId, QoS, bool)>,
 }
 
 impl PublishFanout {
-    /// Forward one payload chunk to every live QoS-0 recipient.
-    pub fn feed(&self, chunk: &[u8]) {
-        for conn in &self.live {
-            conn.send(chunk.to_vec());
+    /// Add one payload chunk for the QoS-0 recipients.
+    pub fn feed(&mut self, chunk: &[u8]) {
+        if !self.live.is_empty() {
+            self.payload.extend_from_slice(chunk);
+        }
+    }
+
+    /// The payload is complete: send every QoS-0 recipient its packet.
+    pub fn complete(&mut self) {
+        let payload = std::mem::take(&mut self.payload);
+        for (conn, mut packet) in self.live.drain(..) {
+            packet.extend_from_slice(&payload);
+            conn.send(packet);
         }
     }
 
@@ -802,18 +799,12 @@ fn read_spool_payload(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Send a PUBLISH header for `payload_size` bytes, then stream `path`'s
-/// contents to `conn` in bounded chunks — used for retained-message and
-/// deferred QoS-1/2 delivery, where the payload lives on disk rather than
-/// in memory.
-///
-/// `atomic`, when set, sends the whole encoded packet (header + payload) in
-/// one write instead — required for a connection whose transport frames
-/// every write as an independent message (MQTT-over-WebSocket: see
-/// `ConnState::atomic_send`). Still bounded, never buffering more than one
-/// `max_publish_payload`-capped packet at a time.
+/// Send a PUBLISH whose `payload_size` bytes of payload are in `path`, for
+/// retained-message and deferred QoS-1/2 delivery. The packet goes as one
+/// write, bounded by `max_publish_payload`; nothing is sent if the file
+/// can't be read in full.
 #[allow(clippy::too_many_arguments)]
-fn stream_file_publish(
+fn send_file_publish(
     conn: &ConnHandle,
     topic: &str,
     qos: QoS,
@@ -823,41 +814,27 @@ fn stream_file_publish(
     payload_size: u64,
     properties: &Properties,
     version: ProtocolVersion,
-    atomic: bool,
 ) {
-    let mut header = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic, qos, dup: false, retain, packet_id, props: properties, version }, payload_size);
-    if atomic {
-        if let Ok(mut f) = std::fs::File::open(path) {
-            let _ = f.read_to_end(&mut header);
-        }
-        conn.send(header);
+    let mut packet = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic, qos, dup: false, retain, packet_id, props: properties, version }, payload_size);
+    let start = packet.len();
+    let read = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut packet));
+    if read.is_err() || (packet.len() - start) as u64 != payload_size {
         return;
     }
-    conn.send(header);
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return;
-    };
-    let mut buf = [0u8; 8192];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => conn.send(buf[..n].to_vec()),
-            Err(_) => break,
-        }
-    }
+    conn.send(packet);
 }
 
 /// Try to claim capacity to deliver at `effective_qos` to `sub`: `None` if
 /// orphaned or at its Receive Maximum, otherwise `(conn, version,
-/// packet_id, atomic_send)` with a freshly allocated packet id (0 for QoS
+/// packet_id)` with a freshly allocated packet id (0 for QoS
 /// 0) and the in-flight counter already incremented for QoS 1/2.
-fn try_reserve_delivery(sub: &Subscriber, effective_qos: QoS) -> Option<(ConnHandle, ProtocolVersion, u16, bool)> {
-    let (conn, version, receive_maximum, atomic_send) = {
+fn try_reserve_delivery(sub: &Subscriber, effective_qos: QoS) -> Option<(ConnHandle, ProtocolVersion, u16)> {
+    let (conn, version, receive_maximum) = {
         let state = sub.state.lock().unwrap();
-        (state.conn.clone()?, state.version, state.receive_maximum, state.atomic_send)
+        (state.conn.clone()?, state.version, state.receive_maximum)
     };
     if effective_qos == QoS::AtMostOnce {
-        return Some((conn, version, 0, atomic_send));
+        return Some((conn, version, 0));
     }
     let reserved = sub
         .in_flight
@@ -872,7 +849,7 @@ fn try_reserve_delivery(sub: &Subscriber, effective_qos: QoS) -> Option<(ConnHan
     if !reserved {
         return None;
     }
-    Some((conn, version, next_packet_id(&sub.next_packet_id), atomic_send))
+    Some((conn, version, next_packet_id(&sub.next_packet_id)))
 }
 
 fn min_qos(a: QoS, b: QoS) -> QoS {
@@ -940,13 +917,13 @@ mod tests {
     fn session_takeover_evicts_old_connection() {
         let broker = BrokerState::new();
         let (id1, evicted1, present1) =
-            broker.register("client-a", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle(), false);
+            broker.register("client-a", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
         assert!(evicted1.is_none());
         assert!(!present1);
         broker.subscribe(id1, &filter("a/b", QoS::AtMostOnce)).unwrap();
 
         let (id2, evicted2, present2) =
-            broker.register("client-a", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle(), false);
+            broker.register("client-a", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
         assert!(evicted2.is_some());
         assert!(!present2);
         assert_ne!(id1, id2);
@@ -959,7 +936,7 @@ mod tests {
     fn unregister_drops_subscriptions() {
         let broker = BrokerState::new();
         let (id, _, _) =
-            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
         broker.subscribe(id, &filter("x/y", QoS::AtLeastOnce)).unwrap();
         broker.unregister(id);
         assert!(broker.topics.write().unwrap().matching_subscribers("x/y").is_empty());
@@ -969,7 +946,7 @@ mod tests {
     fn orphan_then_resume_preserves_subscriptions_and_reports_session_present() {
         let broker = BrokerState::new();
         let (id, _, _) =
-            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         broker.subscribe(id, &filter("x/y", QoS::AtLeastOnce)).unwrap();
 
         let epoch = broker.orphan(id);
@@ -979,7 +956,7 @@ mod tests {
         assert_eq!(broker.topics.write().unwrap().matching_subscribers("x/y").len(), 1);
 
         let (resumed_id, evicted, present) =
-            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         assert_eq!(resumed_id, id);
         assert!(evicted.is_none());
         assert!(present);
@@ -990,12 +967,12 @@ mod tests {
     fn expire_orphan_reaps_only_matching_epoch() {
         let broker = Arc::new(BrokerState::new());
         let (id, _, _) =
-            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         broker.subscribe(id, &filter("x/y", QoS::AtMostOnce)).unwrap();
         let epoch = broker.orphan(id);
 
         // A resume bumps things back to live; the stale timer must not reap it.
-        broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+        broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         broker.expire_orphan(&broker, id, epoch, test_runtime(), noop_handle());
         assert_eq!(broker.topics.write().unwrap().matching_subscribers("x/y").len(), 1);
 
@@ -1009,12 +986,12 @@ mod tests {
     fn clean_start_ignores_orphaned_session() {
         let broker = BrokerState::new();
         let (id, _, _) =
-            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         broker.subscribe(id, &filter("x/y", QoS::AtMostOnce)).unwrap();
         broker.orphan(id);
 
         let (id2, _, present) =
-            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
         assert_ne!(id, id2);
         assert!(!present);
         assert!(broker.topics.write().unwrap().matching_subscribers("x/y").is_empty());
@@ -1023,7 +1000,7 @@ mod tests {
     #[test]
     fn receive_maximum_caps_in_flight_qos1_deliveries() {
         let broker = BrokerState::new();
-        let (sub_id, _, _) = broker.register("sub", ProtocolVersion::V5, 1, true, noop_handle(), false);
+        let (sub_id, _, _) = broker.register("sub", ProtocolVersion::V5, 1, true, noop_handle());
         broker.subscribe(sub_id, &filter("t", QoS::AtLeastOnce)).unwrap();
 
         // First delivery consumes the one credit; a second while still
@@ -1043,7 +1020,7 @@ mod tests {
     #[test]
     fn no_local_suppresses_delivery_to_publisher() {
         let broker = BrokerState::new();
-        let (id, _, _) = broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle(), false);
+        let (id, _, _) = broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
         broker
             .subscribe(
                 id,
@@ -1061,7 +1038,7 @@ mod tests {
         // with no_local set and the match options carry it through.
         let matches = broker.topics.write().unwrap().matching_subscribers("t");
         assert!(matches[0].1.no_local);
-        let fanout = broker.begin_publish(Some(id), "t", 1, QoS::AtMostOnce, false, &Properties::new());
+        let mut fanout = broker.begin_publish(Some(id), "t", 1, QoS::AtMostOnce, false, &Properties::new());
         fanout.feed(b"x");
     }
 
@@ -1070,7 +1047,7 @@ mod tests {
     fn orphaned_qos1_is_queued_and_drained_on_resume() {
         let broker = Arc::new(BrokerState::new());
         let (id, _, _) =
-            broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         broker.subscribe(id, &filter("t", QoS::AtLeastOnce)).unwrap();
         broker.orphan(id);
 
@@ -1091,7 +1068,7 @@ mod tests {
         );
 
         let (resumed, _, present) =
-            broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle(), false);
+            broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         assert!(present);
         assert_eq!(resumed, id);
         broker.drain_offline(id);
