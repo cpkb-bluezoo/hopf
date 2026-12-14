@@ -721,6 +721,13 @@ fn pump_stream(
     }
 }
 
+/// Put what was not written back ahead of anything queued meanwhile, keeping
+/// its buffer rather than copying it.
+fn requeue(queue: &mut Vec<u8>, mut unsent: Vec<u8>) {
+    unsent.append(queue);
+    *queue = unsent;
+}
+
 /// Translate the soonest absolute deadline into a mio poll wait.
 ///
 /// `None` means block indefinitely (no timer / no quinn deadline); a past
@@ -1178,11 +1185,7 @@ impl Driver {
                     // Handled in poll_connections via queue state.
                 }
                 DriverCmd::ConnectionClose { conn, error_code } => {
-                    if let Some(slot) = self.connections.get_mut(&conn) {
-                        if let Ok(code) = VarInt::from_u64(error_code) {
-                            slot.conn.close(Instant::now(), code, Bytes::new());
-                        }
-                    }
+                    self.close_connection(conn, error_code);
                 }
                 DriverCmd::OpenBi { factory, reply } => {
                     let result = self.open_bi_stream(factory);
@@ -2082,7 +2085,7 @@ impl Driver {
             }
 
             // Write pending bytes.
-            let pending = self
+            let mut pending = self
                 .connections
                 .get(&ch)
                 .and_then(|s| s.streams.get(&id))
@@ -2098,9 +2101,8 @@ impl Driver {
                     match send.write(&pending) {
                         Ok(n) if n < pending.len() => {
                             if let Some(st) = slot.streams.get_mut(&id) {
-                                let mut q = st.queues.lock().unwrap();
-                                let rest = pending[n..].to_vec();
-                                q.out.splice(0..0, rest);
+                                pending.drain(..n);
+                                requeue(&mut st.queues.lock().unwrap().out, pending);
                             }
                         }
                         Ok(_) => {
@@ -2112,8 +2114,7 @@ impl Driver {
                         }
                         Err(WriteError::Blocked) => {
                             if let Some(st) = slot.streams.get_mut(&id) {
-                                let mut q = st.queues.lock().unwrap();
-                                q.out.splice(0..0, pending);
+                                requeue(&mut st.queues.lock().unwrap().out, pending);
                             }
                         }
                         Err(_) => {}
@@ -2143,6 +2144,26 @@ impl Driver {
 
             // Opportunistic read.
             self.read_stream(ch, id);
+        }
+    }
+
+    /// Close a connection at the application's request. The transport raises
+    /// no event for a close of its own, so its streams are told here.
+    fn close_connection(&mut self, ch: ConnectionHandle, error_code: u64) {
+        let Some(slot) = self.connections.get_mut(&ch) else {
+            return;
+        };
+        let Ok(code) = VarInt::from_u64(error_code) else {
+            return;
+        };
+        slot.conn.close(Instant::now(), code, Bytes::new());
+        let err = io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("connection closed with application error {error_code:#x}"),
+        );
+        for (_, mut stream) in slot.streams.drain() {
+            stream.endpoint.mark_closed();
+            stream.handler.error(&mut stream.endpoint, &err);
         }
     }
 
@@ -2848,6 +2869,81 @@ mod tests {
         }
         assert_eq!(got.lock().unwrap().as_slice(), b"ping");
         server.shutdown();
+    }
+
+    /// Sends a request, then does one thing to the stream from another
+    /// thread, and records how the stream ended.
+    struct Ending {
+        then: Option<fn(&mut dyn Endpoint)>,
+        ended: Arc<StdMutex<Option<String>>>,
+    }
+
+    impl Ending {
+        fn later(endpoint: &mut dyn Endpoint, what: fn(&mut dyn Endpoint)) {
+            let handle = endpoint.handle();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                handle.with_endpoint(what);
+            });
+        }
+    }
+
+    impl ProtocolHandler for Ending {
+        fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+            endpoint.send(b"request");
+            if let Some(what) = self.then.take() {
+                Self::later(endpoint, what);
+            }
+        }
+        fn receive(&mut self, _: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+            hopf_core::with_slice(buf, |data| *data = &[]);
+        }
+        fn disconnected(&mut self, _: &mut dyn Endpoint) {
+            self.ended.lock().unwrap().get_or_insert_with(|| "disconnected".into());
+        }
+        fn error(&mut self, _: &mut dyn Endpoint, err: &io::Error) {
+            self.ended.lock().unwrap().get_or_insert_with(|| format!("error: {err}"));
+        }
+    }
+
+    /// How a client stream ends against an echo server, after doing `then`.
+    fn how_a_stream_ends(then: Option<fn(&mut dyn Endpoint)>) -> Option<String> {
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        let ended = Arc::new(StdMutex::new(None));
+        let ended2 = Arc::clone(&ended);
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            Arc::new(move || {
+                Box::new(Ending { then, ended: Arc::clone(&ended2) }) as Box<dyn ProtocolHandler>
+            }),
+        ))
+        .unwrap();
+        for _ in 0..250 {
+            if ended.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        client.shutdown();
+        server.shutdown();
+        let result = ended.lock().unwrap().clone();
+        result
+    }
+
+    #[test]
+    fn closing_the_connection_tells_its_streams() {
+        let ended = how_a_stream_ends(Some(|ep| ep.close_connection(0x101)));
+        let ended = ended.expect("the handler was never told the connection closed");
+        assert!(ended.starts_with("error: "), "{ended}");
     }
 
     #[test]

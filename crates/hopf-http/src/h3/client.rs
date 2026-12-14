@@ -488,6 +488,8 @@ struct H3ClientStream {
     /// in `receive()`'s tail, where an `Endpoint` is available to abort
     /// the stream.
     malformed: bool,
+    /// The handler has been told how the request ended: it is told once.
+    settled: bool,
     /// Set when a HEADERS payload failed to QPACK-decode — checked in
     /// `receive()`'s tail, where an `Endpoint` is available to close the
     /// connection (RFC 9204 §4.5.1: `QPACK_DECOMPRESSION_FAILED`).
@@ -540,6 +542,7 @@ impl H3ClientStream {
             response_body_started: false,
             started: false,
             malformed: false,
+            settled: false,
             qpack_error: false,
             excessive_load: false,
             connection_error: None,
@@ -588,15 +591,10 @@ impl H3ClientStream {
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect();
         if crate::pseudo_headers::validate_request_pseudo_headers(&req_pairs).is_err() {
-            if let Some(handler) = &mut self.handler {
-                handler.request_failed(
-                    &mut NullClientWriter,
-                    &io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed H3 request pseudo-headers",
-                    ),
-                );
-            }
+            self.fail(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed H3 request pseudo-headers",
+            ));
             endpoint.abort(frame::H3_MESSAGE_ERROR);
             return;
         }
@@ -606,15 +604,10 @@ impl H3ClientStream {
                 .map(|h| (h.name.clone(), h.value.clone()))
                 .collect();
             if crate::utils::field_section_contains_pseudo_headers(&trailer_pairs) {
-                if let Some(handler) = &mut self.handler {
-                    handler.request_failed(
-                        &mut NullClientWriter,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "malformed H3 request trailers: pseudo-headers forbidden",
-                        ),
-                    );
-                }
+                self.fail(&io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed H3 request trailers: pseudo-headers forbidden",
+                ));
                 endpoint.abort(frame::H3_MESSAGE_ERROR);
                 return;
             }
@@ -626,17 +619,13 @@ impl H3ClientStream {
                 .iter()
                 .map(|h| (h.name.as_str(), h.value.as_str())),
         );
-        if let Some(max) = self.peer_state.lock().unwrap().peer_max_field_section_size {
+        let peer_max = self.peer_state.lock().unwrap().peer_max_field_section_size;
+        if let Some(max) = peer_max {
             if req_size as u64 > max {
-                if let Some(handler) = &mut self.handler {
-                    handler.request_failed(
-                        &mut NullClientWriter,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "request field section exceeds peer SETTINGS_MAX_FIELD_SECTION_SIZE",
-                        ),
-                    );
-                }
+                self.fail(&io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request field section exceeds peer SETTINGS_MAX_FIELD_SECTION_SIZE",
+                ));
                 endpoint.abort(frame::H3_EXCESSIVE_LOAD);
                 return;
             }
@@ -675,12 +664,7 @@ impl H3ClientStream {
     }
 
     fn fail_extended_connect_disabled(&mut self) {
-        if let Some(handler) = &mut self.handler {
-            handler.request_failed(
-                &mut NullClientWriter,
-                &io::Error::new(io::ErrorKind::Unsupported, EXTENDED_CONNECT_NOT_ENABLED),
-            );
-        }
+        self.fail(&io::Error::new(io::ErrorKind::Unsupported, EXTENDED_CONNECT_NOT_ENABLED));
     }
 
     fn start_request(&mut self, endpoint: &mut dyn Endpoint) {
@@ -758,9 +742,25 @@ impl H3ClientStream {
         self.started = true;
     }
 
+    /// Tell the handler the request failed, unless it already knows how the
+    /// request ended.
+    fn fail(&mut self, err: &io::Error) {
+        if self.settled {
+            return;
+        }
+        if let Some(handler) = &mut self.handler {
+            self.settled = true;
+            handler.request_failed(&mut NullClientWriter, err);
+        }
+    }
+
     fn finish_response(&mut self) {
+        if self.settled {
+            return;
+        }
         let mut w = NullClientWriter;
         if let Some(handler) = &mut self.handler {
+            self.settled = true;
             if self.response_body_started {
                 handler.end_response_body(&mut w);
             }
@@ -850,15 +850,10 @@ impl H3FrameHandler for H3ClientStream {
             // RFC 9114 §4.3.2: malformed response → stream error. Tell the
             // app the request failed, then abort the stream in
             // `receive()`'s tail rather than silently hang it.
-            if let Some(handler) = &mut self.handler {
-                handler.request_failed(
-                    &mut w,
-                    &io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed H3 response: missing or invalid :status",
-                    ),
-                );
-            }
+            self.fail(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed H3 response: missing or invalid :status",
+            ));
             self.malformed = true;
             return;
         }
@@ -868,15 +863,10 @@ impl H3FrameHandler for H3ClientStream {
         if !crate::utils::http_binary_field_names_are_lowercase(&pairs)
             || !crate::utils::http_connection_specific_fields_are_valid(&pairs)
         {
-            if let Some(handler) = &mut self.handler {
-                handler.request_failed(
-                    &mut w,
-                    &io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "malformed H3 response: invalid field name or value",
-                    ),
-                );
-            }
+            self.fail(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed H3 response: invalid field name or value",
+            ));
             self.malformed = true;
             return;
         }
@@ -893,13 +883,10 @@ impl H3FrameHandler for H3ClientStream {
                 if message_body::MessageBodyTracker::check_interim_no_content(&pairs).is_err()
                     || self.body_tracker.finish_message().is_err()
                 {
-                    handler.request_failed(
-                        &mut w,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "malformed H3 response: interim response must not have content",
-                        ),
-                    );
+                    self.fail(&io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed H3 response: interim response must not have content",
+                    ));
                     self.malformed = true;
                     return;
                 }
@@ -913,24 +900,18 @@ impl H3FrameHandler for H3ClientStream {
                     return;
                 }
                 if self.body_tracker.finish_message().is_err() {
-                    handler.request_failed(
-                        &mut w,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "malformed H3 response: Content-Length does not match DATA",
-                        ),
-                    );
+                    self.fail(&io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed H3 response: Content-Length does not match DATA",
+                    ));
                     self.malformed = true;
                     return;
                 }
                 if crate::utils::field_section_contains_pseudo_headers(&pairs) {
-                    handler.request_failed(
-                        &mut w,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "malformed H3 response trailers: pseudo-headers forbidden",
-                        ),
-                    );
+                    self.fail(&io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed H3 response trailers: pseudo-headers forbidden",
+                    ));
                     self.malformed = true;
                     return;
                 }
@@ -949,13 +930,10 @@ impl H3FrameHandler for H3ClientStream {
                 let forbid =
                     crate::utils::http_response_status_must_not_have_content(headers.status_code());
                 if self.body_tracker.begin_message(&pairs, forbid).is_err() {
-                    handler.request_failed(
-                        &mut w,
-                        &io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "malformed H3 response: invalid Content-Length",
-                        ),
-                    );
+                    self.fail(&io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed H3 response: invalid Content-Length",
+                    ));
                     self.malformed = true;
                     return;
                 }
@@ -1050,16 +1028,10 @@ impl ProtocolHandler for H3ClientStream {
             return;
         }
         if self.excessive_load {
-            let mut w = NullClientWriter;
-            if let Some(handler) = &mut self.handler {
-                handler.request_failed(
-                    &mut w,
-                    &io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "response field section exceeds SETTINGS_MAX_FIELD_SECTION_SIZE",
-                    ),
-                );
-            }
+            self.fail(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "response field section exceeds SETTINGS_MAX_FIELD_SECTION_SIZE",
+            ));
             endpoint.abort(frame::H3_EXCESSIVE_LOAD);
             return;
         }
@@ -1075,27 +1047,36 @@ impl ProtocolHandler for H3ClientStream {
             up.closed();
             return;
         }
+        if self.parser.mid_frame() {
+            self.fail(&io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stream ended inside a frame",
+            ));
+            endpoint.close_connection(frame::H3_FRAME_ERROR);
+            return;
+        }
         if self.body_tracker.finish_message().is_err() {
             self.malformed = true;
-            if let Some(handler) = &mut self.handler {
-                handler.request_failed(
-                    &mut NullClientWriter,
-                    &io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "connection closed before the response completed",
-                    ),
-                );
-            }
+            self.fail(&io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "connection closed before the response completed",
+            ));
             endpoint.abort(frame::H3_MESSAGE_ERROR);
+            return;
+        }
+        if !self.response_headers_received {
+            self.fail(&io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stream ended with no response",
+            ));
             return;
         }
         self.finish_response();
     }
 
-    fn error(&mut self, _: &mut dyn Endpoint, _: &io::Error) {
-        // Abnormal QUIC teardown replaces disconnected() — still cancel
-        // QPACK refs and finish the response so the client handler sees
-        // completion.
+    fn error(&mut self, _: &mut dyn Endpoint, err: &io::Error) {
+        // Abnormal QUIC teardown replaces disconnected(): the response was
+        // cut off, so the request failed.
         // RFC 9204 §4.4.2: this stream won't be acknowledged now — let the
         // peer's encoder release any dynamic-table references it held open
         // for it.
@@ -1104,7 +1085,7 @@ impl ProtocolHandler for H3ClientStream {
             up.closed();
             return;
         }
-        self.finish_response();
+        self.fail(err);
     }
 
     fn datagram_received(&mut self, endpoint: &mut dyn Endpoint, data: &[u8]) {
@@ -1195,6 +1176,7 @@ mod status_validation_tests {
     #[derive(Default)]
     struct Recorded {
         status: Option<u16>,
+        completed: usize,
         failed: usize,
         trailers: Vec<(String, String)>,
         informational_statuses: Vec<u16>,
@@ -1228,7 +1210,9 @@ mod status_validation_tests {
                 r.trailers.push((h.name.clone(), h.value.clone()));
             }
         }
-        fn response_complete(&mut self, _request: &mut dyn ClientWriter) {}
+        fn response_complete(&mut self, _request: &mut dyn ClientWriter) {
+            self.rec.lock().unwrap().completed += 1;
+        }
         fn request_failed(&mut self, _request: &mut dyn ClientWriter, _err: &io::Error) {
             self.rec.lock().unwrap().failed += 1;
         }
@@ -1342,6 +1326,62 @@ mod status_validation_tests {
             1,
             "app handler must be told the request failed once the promised body never arrived"
         );
+    }
+
+    /// How many times the handler was told the response completed, and failed.
+    fn outcome(rec: &Mutex<Recorded>) -> (usize, usize) {
+        let r = rec.lock().unwrap();
+        (r.completed, r.failed)
+    }
+
+    fn partial_response() -> (H3ClientStream, Arc<Mutex<Recorded>>) {
+        let (mut stream, rec) = stream_with_recorder();
+        stream.headers_frame(&encode(&[(":status", "200")]));
+        stream.data_frame(b"part");
+        (stream, rec)
+    }
+
+    #[test]
+    fn a_stream_error_fails_the_request_instead_of_completing_it() {
+        let (mut stream, rec) = partial_response();
+        let mut ep = RecordingEndpoint::default();
+        stream.error(&mut ep, &io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(outcome(&rec), (0, 1));
+    }
+
+    #[test]
+    fn a_fin_with_no_response_fails_the_request() {
+        let (mut stream, rec) = stream_with_recorder();
+        let mut ep = RecordingEndpoint::default();
+        stream.disconnected(&mut ep);
+        assert_eq!(outcome(&rec), (0, 1));
+    }
+
+    /// RFC 9114 section 7.1: a stream that ends inside a frame is a connection
+    /// error, and what did arrive is not the whole response.
+    #[test]
+    fn a_response_ending_inside_a_frame_fails_the_request() {
+        let (mut stream, rec) = stream_with_recorder();
+        let mut bytes = Vec::new();
+        frame::write_headers(&mut bytes, &encode(&[(":status", "200")]));
+        let whole = bytes.len();
+        frame::write_data(&mut bytes, b"0123456789");
+        bytes.truncate(whole + 6);
+
+        let mut ep = RecordingEndpoint::default();
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &bytes[..]);
+        stream.disconnected(&mut ep);
+        assert_eq!(outcome(&rec), (0, 1));
+        assert_eq!(ep.close_connection_code, Some(frame::H3_FRAME_ERROR));
+    }
+
+    #[test]
+    fn a_completed_response_is_not_reported_again() {
+        let (mut stream, rec) = partial_response();
+        let mut ep = RecordingEndpoint::default();
+        stream.disconnected(&mut ep);
+        stream.error(&mut ep, &io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(outcome(&rec), (1, 0));
     }
 
     #[test]

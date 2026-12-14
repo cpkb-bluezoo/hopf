@@ -888,6 +888,10 @@ impl ProtocolHandler for H3RequestStream {
 
     fn disconnected(&mut self, endpoint: &mut dyn Endpoint) {
         self.bind_stream(endpoint);
+        if self.parser.mid_frame() {
+            endpoint.close_connection(frame::H3_FRAME_ERROR);
+            return;
+        }
         if self.capsule_mode && self.capsule_parser.finish().is_err() {
             endpoint.abort(frame::H3_MESSAGE_ERROR);
             return;
@@ -2765,11 +2769,32 @@ mod request_validation_tests {
         assert_eq!(ep.close_connection_code, Some(frame::H3_FRAME_UNEXPECTED));
     }
 
+    /// RFC 9114 section 7.1: a stream that ends inside a frame is a connection
+    /// error, and what did arrive is not the whole request.
+    #[test]
+    fn a_request_ending_inside_a_frame_is_a_frame_error() {
+        let (mut stream, rec) = stream_with_recorder();
+        let mut bytes = Vec::new();
+        frame::write_headers(
+            &mut bytes,
+            &encode(&[(":method", "POST"), (":scheme", "https"), (":path", "/"), (":authority", "x")]),
+        );
+        let whole = bytes.len();
+        frame::write_data(&mut bytes, b"0123456789");
+        bytes.truncate(whole + 6);
+
+        let mut ep = RecordingEndpoint::default();
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &bytes[..]);
+        stream.disconnected(&mut ep);
+        assert_eq!(ep.close_connection_code, Some(frame::H3_FRAME_ERROR));
+        assert_eq!(rec.lock().unwrap().completed, 0);
+    }
+
     #[test]
     fn malformed_frame_on_request_stream_is_frame_error() {
         let (mut stream, _rec) = stream_with_recorder();
-        // DATA frame type with a length varint that overflows usize when added.
-        let bytes = vec![0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        // A HEADERS frame declaring more than can ever be held.
+        let bytes = vec![0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
         let mut ep = RecordingEndpoint::default();
         let mut data: &[u8] = &bytes;

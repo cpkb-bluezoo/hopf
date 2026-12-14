@@ -1000,6 +1000,76 @@ fn h3_response_completed_from_another_thread_is_sent() {
     server.shutdown();
 }
 
+/// A body over 16 MiB, which goes out as a single DATA frame, arrives whole.
+#[test]
+fn h3_response_over_sixteen_megabytes_arrives_whole() {
+    use crate::client::h3_session::connect_h3_session;
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+
+    const SIZE: usize = 17 << 20;
+
+    struct Big;
+    impl ServerHandler for Big {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+            let mut h = Headers::new();
+            h.status(200);
+            response.headers(h);
+            response.start_response_body();
+            response.response_body_content(&vec![7u8; SIZE]);
+            response.end_response_body();
+            response.complete();
+        }
+        fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
+    }
+    struct BigFactory;
+    impl ServerHandlerFactory for BigFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Big)
+        }
+    }
+
+    struct Get {
+        out: Arc<Mutex<GumdropOutcome>>,
+    }
+    impl HttpConnectionHandler for Get {
+        fn on_connected(&mut self, session: &mut HttpClientSessionHandle) {
+            session
+                .get("/")
+                .send(Box::new(RecordingResponseHandler { out: Arc::clone(&self.out) }))
+                .unwrap();
+        }
+    }
+
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let server = crate::h3::listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(BigFactory),
+        HttpLimits::default(),
+    )
+    .unwrap();
+
+    let out = Arc::new(Mutex::new(GumdropOutcome::default()));
+    connect_h3_session(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        "localhost",
+        server.local_addr.port(),
+        HttpLimits::default(),
+        Box::new(Get { out: Arc::clone(&out) }),
+    )
+    .unwrap();
+
+    assert!(wait_gumdrop_done(&out, Duration::from_secs(60)), "the response never arrived");
+    let got = out.lock().unwrap();
+    assert!(got.failed.is_none(), "{:?}", got.failed);
+    assert_eq!(got.body.len(), SIZE);
+    assert!(got.body.iter().all(|&b| b == 7));
+    server.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // connect_auto: DNS HTTPS-record tier and Alt-Svc tier
 // ---------------------------------------------------------------------------

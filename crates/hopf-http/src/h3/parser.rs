@@ -51,9 +51,12 @@ pub trait H3FrameHandler {
 
 /// Incremental HTTP/3 frame parser.
 pub struct H3Parser {
+    /// The most a frame held whole may declare; DATA is not held.
     max_frame_size: usize,
     /// Payload bytes of the DATA frame in progress still to pass on.
     data_remaining: u64,
+    /// The bytes received so far stop inside a frame.
+    mid_frame: bool,
     /// A frame that wraps the ring's end, copied to be seen as one slice.
     scratch: Vec<u8>,
 }
@@ -65,12 +68,13 @@ impl Default for H3Parser {
 }
 
 impl H3Parser {
-    /// Create with a 16 MiB payload limit (a frame other than DATA must
-    /// also fit the ring it is read from).
+    /// Create with a 16 MiB payload limit for frames other than DATA (which
+    /// must also fit the ring they are read from).
     pub fn new() -> Self {
         Self {
             max_frame_size: 16 * 1024 * 1024,
             data_remaining: 0,
+            mid_frame: false,
             scratch: Vec::new(),
         }
     }
@@ -80,6 +84,21 @@ impl H3Parser {
     /// goes through as it arrives). A frame that could never fit `buf` is a
     /// frame error.
     pub fn receive(&mut self, buf: &mut LoopBuf, handler: &mut dyn H3FrameHandler) {
+        // A call with nothing to read says nothing about where the stream is.
+        if buf.is_empty() {
+            return;
+        }
+        self.consume(buf, handler);
+        self.mid_frame = self.data_remaining > 0 || !buf.is_empty();
+    }
+
+    /// Whether the bytes received so far stop inside a frame, which a stream
+    /// must not end on (RFC 9114 section 7.1).
+    pub(super) fn mid_frame(&self) -> bool {
+        self.mid_frame
+    }
+
+    fn consume(&mut self, buf: &mut LoopBuf, handler: &mut dyn H3FrameHandler) {
         loop {
             if self.data_remaining > 0 {
                 if buf.is_empty() {
@@ -108,6 +127,16 @@ impl H3Parser {
                 return;
             };
             let header_len = ty_len + len_len;
+
+            if ty == frame::DATA {
+                buf.advance(header_len);
+                if len == 0 {
+                    handler.data_frame(&[]);
+                }
+                self.data_remaining = len;
+                continue;
+            }
+
             let Ok(payload_len) = usize::try_from(len) else {
                 handler.frame_error("frame length overflows usize");
                 buf.advance(buf.len());
@@ -118,15 +147,6 @@ impl H3Parser {
                 handler.frame_error("frame exceeds maximum size");
                 buf.advance(buf.len());
                 return;
-            }
-
-            if ty == frame::DATA {
-                buf.advance(header_len);
-                if payload_len == 0 {
-                    handler.data_frame(&[]);
-                }
-                self.data_remaining = len;
-                continue;
             }
 
             // Held whole, so it must fit the ring.
@@ -319,6 +339,31 @@ mod tests {
         p.receive(&mut buf, &mut c);
         assert_eq!(c.headers, vec![b"0123456789abcdef".to_vec()]);
         assert!(buf.is_empty());
+    }
+
+    /// A DATA frame is never held, so its length is no reason to refuse it.
+    #[test]
+    fn a_data_frame_has_no_size_limit() {
+        let mut bytes = Vec::new();
+        varint::encode(&mut bytes, frame::DATA);
+        varint::encode(&mut bytes, 100 << 20);
+        bytes.extend_from_slice(&[1u8; 200]);
+        let mut p = H3Parser::new();
+        let mut c = Collect::default();
+        feed(&mut p, &mut c, &bytes, 30, 64);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        assert_eq!(c.data, [1u8; 200]);
+    }
+
+    #[test]
+    fn a_held_frame_keeps_the_size_limit() {
+        let mut bytes = Vec::new();
+        varint::encode(&mut bytes, frame::HEADERS);
+        varint::encode(&mut bytes, 100 << 20);
+        let mut p = H3Parser::new();
+        let mut c = Collect::default();
+        feed(&mut p, &mut c, &bytes, 30, 64);
+        assert_eq!(c.errors, vec!["frame exceeds maximum size".to_string()]);
     }
 
     #[test]
