@@ -1188,6 +1188,125 @@ mod tests {
         SocketAddr::new(remote().ip(), 50_000)
     }
 
+    /// A new connection's first flight, with `data` written to a stream at
+    /// once, delivered to `server`. Returns whether the client had 0-RTT and
+    /// what the server has read before the client hears anything back.
+    fn first_flight(server: &mut Endpoint, client_config: ClientConfig, data: &[u8], now: Instant) -> (bool, Vec<u8>) {
+        let mut client = endpoint(false);
+        let (_, mut conn) = client.connect(now, client_config, remote(), "localhost").unwrap();
+        let early = conn.has_0rtt();
+        if early {
+            let id = conn.open_bi().expect("a remembered stream limit to open against");
+            assert_eq!(conn.write_stream(id, data).unwrap(), data.len());
+        }
+        let mut accepted: Option<Connection> = None;
+        let mut buf = Vec::new();
+        for datagram in datagrams(&mut conn, now) {
+            match server.handle(now, remote(), None, None, datagram.clone(), &mut buf) {
+                Some(DatagramEvent::NewConnection(incoming)) => {
+                    accepted = Some(server.accept(incoming, now, &mut buf, None).unwrap().1);
+                }
+                Some(DatagramEvent::ConnectionEvent(..)) => {
+                    accepted.as_mut().unwrap().handle_datagram_from(now, remote(), &datagram);
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        let mut server_conn = accepted.expect("a connection");
+        let mut read = Vec::new();
+        if let Some(id) = server_conn.streams().accept(crate::transport::types::Dir::Bi) {
+            while let Ok(Some(chunk)) = server_conn.recv_stream(id).read(true).unwrap().next(1024) {
+                read.extend_from_slice(&chunk.bytes);
+            }
+        }
+        (early, read)
+    }
+
+    fn early_data_pair() -> (std::sync::Arc<crate::QuicServerConfig>, ClientConfig) {
+        let tls = crate::config::QuicTlsOptions::new().with_early_data();
+        let (server, pem) = crate::config::server_config_self_signed_with(&["localhost"], &[b"test"], tls.clone()).unwrap();
+        let client = crate::config::client_config_for_pem_bytes_with(&pem, &[b"test"], tls).unwrap();
+        (server, client.transport())
+    }
+
+    /// RFC 9001 section 4.6: the second connection to a server sends what the
+    /// application writes at once, and the server has it from the first flight.
+    #[test]
+    fn a_resumed_connection_delivers_stream_data_in_0rtt() {
+        let now = Instant::now();
+        let (server_config, client) = early_data_pair();
+        let mut server = listening(server_config.transport());
+        handshake(&mut server, client.clone(), now);
+
+        let (early, read) = first_flight(&mut server, client, b"early", now);
+        assert!(early, "no 0-RTT keys on a resumed connection");
+        assert_eq!(read, b"early");
+    }
+
+    /// RFC 9000 section 7.4.1: a server that now offers less than the client
+    /// remembers must not accept what was sent on the old terms.
+    #[test]
+    fn a_server_that_lowered_its_limits_refuses_0rtt() {
+        let now = Instant::now();
+        let (server_config, client) = early_data_pair();
+        let mut server = listening(server_config.transport());
+        handshake(&mut server, client.clone(), now);
+
+        let mut lowered = server_config.clone();
+        crate::config::apply_server_transport_options(
+            &mut lowered,
+            &crate::config::QuicTransportOptions::new().max_concurrent_bidi_streams(1),
+        )
+        .unwrap();
+        let mut server = listening(lowered.transport());
+        let (early, read) = first_flight(&mut server, client, b"early", now);
+        assert!(early, "the client still has its ticket");
+        assert_eq!(read, b"", "data sent against the old limits was accepted");
+    }
+
+    /// RFC 9000 section 7.4.1: a server may offer more than it did before.
+    /// A stream opened on the remembered limit gets the new one, since the
+    /// server, seeing room to spare, will send no MAX_STREAM_DATA for it.
+    #[test]
+    fn a_0rtt_stream_takes_the_larger_limit_the_server_now_offers() {
+        let now = Instant::now();
+        let (server_config, client_config) = early_data_pair();
+        let mut small = server_config.clone();
+        crate::config::apply_server_transport_options(
+            &mut small,
+            &crate::config::QuicTransportOptions::new().stream_receive_window(1000),
+        )
+        .unwrap();
+        handshake(&mut listening(small.transport()), client_config.clone(), now);
+
+        let mut server = listening(server_config.transport());
+        let mut client = endpoint(false);
+        let (_, mut conn) = client.connect(now, client_config, remote(), "localhost").unwrap();
+        let id = conn.open_bi().expect("a remembered stream limit");
+        let data = [7u8; 5000];
+        assert_eq!(conn.write_stream(id, &data).unwrap(), 1000, "the remembered limit");
+
+        let mut accepted: Option<Connection> = None;
+        let mut buf = Vec::new();
+        for _ in 0..10 {
+            for datagram in datagrams(&mut conn, now) {
+                match server.handle(now, remote(), None, None, datagram.clone(), &mut buf) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        accepted = Some(server.accept(incoming, now, &mut buf, None).unwrap().1);
+                    }
+                    Some(DatagramEvent::ConnectionEvent(..)) => {
+                        accepted.as_mut().unwrap().handle_datagram_from(now, remote(), &datagram);
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+            for datagram in datagrams(accepted.as_mut().expect("a connection"), now) {
+                conn.handle_datagram_from(now, remote(), &datagram);
+            }
+        }
+        assert_eq!(conn.write_stream(id, &data[1000..]).unwrap(), 4000);
+    }
+
     /// RFC 9000 section 8.1.3: a token from NEW_TOKEN spares a later
     /// connection from the same address the validation round trip, once.
     #[test]

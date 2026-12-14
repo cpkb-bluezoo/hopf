@@ -98,24 +98,23 @@ impl RememberedTransportLimits {
             }
             let value = &encoded[i..i + len];
             i += len;
+            // Only the limits are integers; the block also carries
+            // connection IDs, tokens and empty flags.
+            let limit = match param_id {
+                INITIAL_MAX_DATA => &mut limits.initial_max_data,
+                INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => &mut limits.initial_max_stream_data_bidi_local,
+                INITIAL_MAX_STREAM_DATA_BIDI_REMOTE => &mut limits.initial_max_stream_data_bidi_remote,
+                INITIAL_MAX_STREAM_DATA_UNI => &mut limits.initial_max_stream_data_uni,
+                INITIAL_MAX_STREAMS_BIDI => &mut limits.initial_max_streams_bidi,
+                INITIAL_MAX_STREAMS_UNI => &mut limits.initial_max_streams_uni,
+                ACTIVE_CONNECTION_ID_LIMIT => &mut limits.active_connection_id_limit,
+                _ => continue,
+            };
             let (n, consumed) = read_varint(value)?;
             if consumed != value.len() {
                 return None;
             }
-            match param_id {
-                INITIAL_MAX_DATA => limits.initial_max_data = n,
-                INITIAL_MAX_STREAM_DATA_BIDI_LOCAL => {
-                    limits.initial_max_stream_data_bidi_local = n;
-                }
-                INITIAL_MAX_STREAM_DATA_BIDI_REMOTE => {
-                    limits.initial_max_stream_data_bidi_remote = n;
-                }
-                INITIAL_MAX_STREAM_DATA_UNI => limits.initial_max_stream_data_uni = n,
-                INITIAL_MAX_STREAMS_BIDI => limits.initial_max_streams_bidi = n,
-                INITIAL_MAX_STREAMS_UNI => limits.initial_max_streams_uni = n,
-                ACTIVE_CONNECTION_ID_LIMIT => limits.active_connection_id_limit = n,
-                _ => {}
-            }
+            *limit = n;
         }
         Some(limits)
     }
@@ -246,6 +245,32 @@ mod tests {
             assert_eq!(parsed, v, "varint {v}");
             assert_eq!(n, buf.len());
         }
+    }
+
+    /// A real server's parameters are not all integers: connection IDs,
+    /// tokens and flags sit among the limits and must not spoil them.
+    #[test]
+    fn parameters_that_are_not_integers_do_not_hide_the_limits() {
+        let mut blob = Vec::new();
+        // original_destination_connection_id
+        blob.extend_from_slice(&[0x00, 8, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0]);
+        // initial_max_data = 100
+        blob.extend_from_slice(&[0x04, 2, 0x40, 100]);
+        // disable_active_migration (empty)
+        blob.extend_from_slice(&[0x0c, 0]);
+        // initial_max_streams_bidi = 3
+        blob.extend_from_slice(&[0x08, 1, 3]);
+        // initial_source_connection_id
+        blob.extend_from_slice(&[0x0f, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let limits = RememberedTransportLimits::decode_from_tp_blob(&blob).expect("decodes");
+        assert_eq!(limits.initial_max_data, 100);
+        assert_eq!(limits.initial_max_streams_bidi, 3);
+    }
+
+    #[test]
+    fn a_limit_that_is_not_one_integer_is_refused() {
+        // initial_max_data with a byte left over.
+        assert_eq!(RememberedTransportLimits::decode_from_tp_blob(&[0x04, 2, 1, 1]), None);
     }
 
     #[test]

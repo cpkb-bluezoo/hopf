@@ -1749,7 +1749,7 @@ impl Connection {
             return;
         };
         if self.qlog_enabled() {
-            let pt = space_packet_type(space, false);
+            let pt = space_packet_type(space, zero_rtt);
             let data = build_packet_received(pt, pn, payload.len(), &frames);
             self.qlog_emit(PACKET_RECEIVED, data);
         }
@@ -2112,6 +2112,14 @@ impl Connection {
                 self.idle_timeout =
                     negotiate_idle_timeout(self.local_idle_timeout_ms, tp.max_idle_timeout);
                 self.peer_max_datagram = tp.max_datagram_frame_size.unwrap_or(0);
+                // Streams opened for 0-RTT run on the remembered limit,
+                // and a server may now grant more (RFC 9000 section
+                // 7.4.1) without ever sending MAX_STREAM_DATA for them.
+                for (id, st) in self.streams.iter_mut() {
+                    if id.initiator() == self.side && id.dir() == Dir::Bi {
+                        st.send.max_data = st.send.max_data.max(tp.initial_max_stream_data_bidi_remote);
+                    }
+                }
                 self.peer_tp = Some(tp.clone());
                 if self.qlog_enabled() {
                     let data = build_parameters_set(INITIATOR_REMOTE, &tp);
@@ -4310,6 +4318,31 @@ mod tests {
             recorded.iter().any(|n| n == "quic:parameters_set"),
             "expected parameters_set, got {recorded:?}"
         );
+    }
+
+    #[test]
+    fn qlog_names_a_received_0rtt_packet_as_0rtt() {
+        struct Data(Arc<Mutex<Vec<String>>>);
+        impl QlogSink for Data {
+            fn is_qlog_enabled(&self) -> bool {
+                true
+            }
+
+            fn emit_qlog(&self, _schema: &str, event_name: &str, data_json: &str) {
+                if event_name == PACKET_RECEIVED {
+                    self.0.lock().unwrap().push(data_json.to_string());
+                }
+            }
+        }
+
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        server.attach_qlog(Arc::new(Data(Arc::clone(&received))));
+        let mut ping = Vec::new();
+        writer::ping(&mut ping);
+        server.on_decrypted(SpaceId::Data, true, 0, &ping, Instant::now());
+        let received = received.lock().unwrap();
+        assert!(received[0].contains("\"0RTT\""), "{received:?}");
     }
 
     #[test]

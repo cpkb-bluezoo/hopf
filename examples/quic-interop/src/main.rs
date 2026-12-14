@@ -280,25 +280,33 @@ fn run_hq_client(interop: &InteropEnv, case: TestCase) -> io::Result<bool> {
     if case == TestCase::Multiconnect {
         let mut ok = true;
         for url in urls {
-            if !download_hq_batch(interop, case, &[url])? {
+            // A configuration each, so that every handshake is a full one.
+            let client = build_client(interop, case)?;
+            if !download_hq_batch(interop, client, &[url])? {
                 ok = false;
             }
         }
         return Ok(ok);
     }
+    // Session tickets and address validation tokens live in the
+    // configuration: a later connection resumes only if it shares it.
+    let client = build_client(interop, case)?;
     if case == TestCase::Resumption || case == TestCase::Zerortt {
         let (first, rest) = urls.split_first().unwrap();
-        if !download_hq_batch(interop, case, std::slice::from_ref(first))? {
+        if !download_hq_batch(interop, Arc::clone(&client), std::slice::from_ref(first))? {
             return Ok(false);
         }
         thread::sleep(Duration::from_millis(200));
-        return download_hq_batch(interop, case, rest);
+        return download_hq_batch(interop, client, rest);
     }
-    download_hq_batch(interop, case, &urls)
+    download_hq_batch(interop, client, &urls)
 }
 
-fn download_hq_batch(interop: &InteropEnv, case: TestCase, urls: &[RequestUrl]) -> io::Result<bool> {
-    let client = build_client(interop, case)?;
+fn download_hq_batch(
+    interop: &InteropEnv,
+    client: Arc<hopf_quic::QuicClientConfig>,
+    urls: &[RequestUrl],
+) -> io::Result<bool> {
     let tracker = Arc::new(Mutex::new(DownloadTracker::new(urls.len())));
     let first = &urls[0];
     let addr = format!("{}:{}", first.host, first.port)

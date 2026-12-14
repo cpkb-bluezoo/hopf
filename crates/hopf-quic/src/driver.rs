@@ -556,7 +556,7 @@ struct ConnSlot {
     remote: SocketAddr,
     streams: HashMap<StreamId, StreamSlot>,
     /// Client: still waiting to open the first bi stream (and drain any
-    /// queued [`DriverCmd::OpenBi`]s). Cleared once those opens run —
+    /// queued [`DriverCmd::OpenBi`]s). Cleared once that stream is queued -
     /// either immediately after `connect()` when [`Connection::has_0rtt`]
     /// is true, or later in [`Driver::on_connected`].
     client_pending_open: bool,
@@ -1522,28 +1522,23 @@ impl Driver {
     }
 
     /// Open the dial's first bi stream and drain any queued `open_bi`
-    /// factories. No-op unless this is a plain client still marked
-    /// `client_pending_open`. Called from the 0-RTT path right after
-    /// `connect()`, from [`Self::on_connected`] for the 1-RTT path, and
+    /// factories. No-op unless this is a plain client. Called from the
+    /// 0-RTT path right after `connect()`, from [`Self::on_connected`], and
     /// from [`Self::open_bi_stream`] when a late `open_bi` races with an
     /// available 0-RTT window.
     fn open_pending_client_streams(&mut self, ch: ConnectionHandle) {
-        let open_client = matches!(
-            (
-                &self.mode,
-                self.connections.get(&ch).map(|s| s.client_pending_open)
-            ),
-            (DriverMode::Client { .. }, Some(true))
-        );
-        if !open_client {
+        let DriverMode::Client { factory, .. } = &self.mode else {
             return;
-        }
+        };
         if let Some(slot) = self.connections.get_mut(&ch) {
-            slot.client_pending_open = false;
-            if let Some(id) = slot.conn.streams().open(Dir::Bi) {
-                self.attach_stream_dir(ch, id, Dir::Bi);
+            // The dial's own stream joins the queue ahead of the rest, so it
+            // is kept when there is no stream credit for it yet.
+            if std::mem::take(&mut slot.client_pending_open) {
+                slot.pending_open_bi.push_front(Arc::clone(factory));
             }
         }
+        // Also with nothing newly pending: the handshake may have granted
+        // more streams than were remembered for 0-RTT.
         self.drain_pending_open_bi(ch);
     }
 
@@ -3788,6 +3783,78 @@ mod tests {
             "resumed dial with early data enabled must open the first stream before Connected"
         );
 
+        server.shutdown();
+    }
+
+    /// A dial made when there is no stream credit keeps its stream, and
+    /// opens it once the handshake brings some: here the ticket is from a
+    /// server that allowed no streams, and the one answering now does.
+    #[test]
+    fn a_stream_with_no_0rtt_credit_opens_after_the_handshake() {
+        use crate::config::{
+            apply_server_transport_options, client_config_for_pem_bytes_with,
+            server_config_self_signed_with, QuicTlsOptions, QuicTransportOptions,
+        };
+
+        // Its 0-RTT dial sets the probe other tests read.
+        let _serial = early_open_probe::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        let tls = QuicTlsOptions::new().with_early_data();
+        let (server_cfg, pem) =
+            server_config_self_signed_with(&["localhost"], &[b"hq-interop"], tls.clone()).unwrap();
+        let client_cfg =
+            client_config_for_pem_bytes_with(&pem, &[b"hq-interop"], tls).unwrap();
+        let mut closed_cfg = server_cfg.clone();
+        apply_server_transport_options(
+            &mut closed_cfg,
+            &QuicTransportOptions::new().max_concurrent_bidi_streams(0),
+        )
+        .unwrap();
+
+        let listen = |cfg| {
+            listen_quic(QuicListenConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                cfg,
+                Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+            ))
+            .unwrap()
+        };
+        let dial = |addr, got: &Arc<StdMutex<Vec<u8>>>| {
+            let got = Arc::clone(got);
+            connect_quic(QuicConnectConfig::new(
+                addr,
+                Arc::clone(&client_cfg),
+                "localhost",
+                Arc::new(move || {
+                    Box::new(ClientProbe {
+                        sent: false,
+                        got: Arc::clone(&got),
+                    }) as Box<dyn ProtocolHandler>
+                }),
+            ))
+            .unwrap()
+        };
+
+        // Fill the ticket store. There is no stream to wait on, so allow the
+        // ticket time to arrive.
+        let closed = listen(closed_cfg);
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let client = dial(closed.local_addr, &got);
+        thread::sleep(Duration::from_millis(500));
+        client.shutdown();
+        closed.shutdown();
+
+        let server = listen(server_cfg);
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let client = dial(server.local_addr, &got);
+        for _ in 0..200 {
+            if got.lock().unwrap().as_slice() == b"ping" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(got.lock().unwrap().as_slice(), b"ping");
+        client.shutdown();
         server.shutdown();
     }
 
