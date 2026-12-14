@@ -242,6 +242,7 @@ impl CompressorInner {
 /// accepted, so the caller's normal short-write handling applies the
 /// backpressure. A backlog left after the last push is drained by a
 /// writable callback, which also ends the body when the caller has.
+#[derive(Clone)]
 pub(crate) struct RequestCompressor {
     inner: Arc<Mutex<CompressorInner>>,
 }

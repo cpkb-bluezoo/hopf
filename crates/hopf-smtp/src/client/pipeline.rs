@@ -88,6 +88,20 @@ enum PendingDataOutcome {
     EndMessage,
     /// Next BDAT chunk (or the empty-message `BDAT 0 LAST` case).
     BdatChunk { content: Vec<u8>, last: bool },
+    /// The source could not be read in full. Ending the message, in either
+    /// form, would have the server accept what it has; closing the
+    /// connection makes it discard it.
+    Abandon(String),
+}
+
+/// One read, retried if interrupted; 0 is the end of the file.
+fn read_some(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match f.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
 }
 
 // ── SmtpSendState ─────────────────────────────────────────────────────────────
@@ -576,17 +590,18 @@ impl SmtpSendDriver {
             self.offload_bdat_read(ep, known_current);
             return;
         }
+        // Only an in-memory source is left, and reading one cannot fail.
         let current = st
             .bdat_lookahead
             .take()
-            .or_else(|| Self::read_one_chunk(&mut st.message));
+            .or_else(|| Self::read_one_chunk(&mut st.message).unwrap_or_default());
         let Some(cur) = current else {
             // Empty message → BDAT 0 LAST.
             drop(st);
             data.write_bdat_chunk(&[], true);
             return;
         };
-        let following = Self::read_one_chunk(&mut st.message);
+        let following = Self::read_one_chunk(&mut st.message).unwrap_or_default();
         match following {
             None => {
                 drop(st);
@@ -618,29 +633,33 @@ impl SmtpSendDriver {
                 let mut message = message;
                 let current = match known_current {
                     Some(c) => Some(c),
-                    None => Self::read_one_chunk(&mut message),
+                    None => Self::read_one_chunk(&mut message)?,
                 };
                 let Some(cur) = current else {
                     return Ok((message, None, None));
                 };
-                let following = Self::read_one_chunk(&mut message);
+                let following = Self::read_one_chunk(&mut message)?;
                 Ok((message, Some(cur), following))
             },
             move |result: Result<BdatReadResult, StorageError>| {
-                let (message, current, following) = result.unwrap_or((MessageSource::Empty, None, None));
                 let mut st = state.lock().unwrap();
-                st.message = message;
-                st.bdat_lookahead = following.clone();
-                st.pending_data = Some(match current {
-                    Some(content) => PendingDataOutcome::BdatChunk {
-                        content,
-                        last: following.is_none(),
-                    },
-                    // Empty message → BDAT 0 LAST.
-                    None => PendingDataOutcome::BdatChunk {
-                        content: Vec::new(),
-                        last: true,
-                    },
+                st.pending_data = Some(match result {
+                    Ok((message, current, following)) => {
+                        st.message = message;
+                        st.bdat_lookahead = following.clone();
+                        match current {
+                            Some(content) => PendingDataOutcome::BdatChunk {
+                                content,
+                                last: following.is_none(),
+                            },
+                            // Empty message → BDAT 0 LAST.
+                            None => PendingDataOutcome::BdatChunk {
+                                content: Vec::new(),
+                                last: true,
+                            },
+                        }
+                    }
+                    Err(e) => PendingDataOutcome::Abandon(format!("could not read the message: {e}")),
                 });
                 drop(st);
                 handle_for_cb.with_endpoint(|ep| ep.poke_handler());
@@ -648,37 +667,30 @@ impl SmtpSendDriver {
         );
     }
 
-    fn read_one_chunk(message: &mut MessageSource) -> Option<Vec<u8>> {
+    /// The next chunk of `message`, or `None` at its end. After an error
+    /// the source is spent.
+    fn read_one_chunk(message: &mut MessageSource) -> io::Result<Option<Vec<u8>>> {
         match message {
-            MessageSource::Empty => None,
-            MessageSource::Chunks(next) => next(),
+            MessageSource::Empty => Ok(None),
+            MessageSource::Chunks(next) => Ok(next()),
             MessageSource::File(_) => {
                 let path = match std::mem::replace(message, MessageSource::Empty) {
                     MessageSource::File(p) => p,
                     other => {
                         *message = other;
-                        return None;
+                        return Ok(None);
                     }
                 };
-                match File::open(&path) {
-                    Ok(f) => {
-                        *message = MessageSource::Reading(f);
-                        Self::read_one_chunk(message)
-                    }
-                    Err(_) => None,
-                }
+                *message = MessageSource::Reading(File::open(&path)?);
+                Self::read_one_chunk(message)
             }
             MessageSource::Reading(f) => {
                 let mut buf = [0u8; 8192];
-                match f.read(&mut buf) {
-                    Ok(0) => {
+                match read_some(f, &mut buf) {
+                    Ok(n) if n > 0 => Ok(Some(buf[..n].to_vec())),
+                    end => {
                         *message = MessageSource::Empty;
-                        None
-                    }
-                    Ok(n) => Some(buf[..n].to_vec()),
-                    Err(_) => {
-                        *message = MessageSource::Empty;
-                        None
+                        end.map(|_| None)
                     }
                 }
             }
@@ -1087,23 +1099,22 @@ impl SmtpClientDriver for SmtpSendDriver {
                 self.runtime.storage().submit_streamed(
                     handle,
                     move |h: &ConnHandle| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                        let mut file = File::open(&path)?;
                         let mut stuffer = DotStuffer::new();
                         if let Some(prefix) = prefix {
                             let mut out = Vec::with_capacity(prefix.len() + 16);
                             stuffer.feed(&prefix, &mut out);
                             h.send(out);
                         }
-                        if let Ok(mut f) = File::open(&path) {
-                            let mut buf = [0u8; 8192];
-                            loop {
-                                let n = f.read(&mut buf).unwrap_or(0);
-                                if n == 0 {
-                                    break;
-                                }
-                                let mut out = Vec::with_capacity(n + 16);
-                                stuffer.feed(&buf[..n], &mut out);
-                                h.send(out);
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            let n = read_some(&mut file, &mut buf)?;
+                            if n == 0 {
+                                break;
                             }
+                            let mut out = Vec::with_capacity(n + 16);
+                            stuffer.feed(&buf[..n], &mut out);
+                            h.send(out);
                         }
                         let mut out = Vec::new();
                         stuffer.finish(&mut out);
@@ -1112,8 +1123,13 @@ impl SmtpClientDriver for SmtpSendDriver {
                         }
                         Ok(())
                     },
-                    move |_result: Result<(), StorageError>| {
-                        state.lock().unwrap().pending_data = Some(PendingDataOutcome::EndMessage);
+                    move |result: Result<(), StorageError>| {
+                        state.lock().unwrap().pending_data = Some(match result {
+                            Ok(()) => PendingDataOutcome::EndMessage,
+                            Err(e) => PendingDataOutcome::Abandon(format!(
+                                "could not read the message: {e}"
+                            )),
+                        });
                         handle_for_cb.with_endpoint(|ep| ep.poke_handler());
                     },
                 );
@@ -1240,13 +1256,17 @@ impl SmtpClientDriver for SmtpSendDriver {
         self.fail("the server closed the connection before the message was accepted");
     }
 
-    fn resume_pending_data(&mut self, data: &mut dyn SmtpClientMessageData, _ep: &mut dyn Endpoint) {
+    fn resume_pending_data(&mut self, data: &mut dyn SmtpClientMessageData, ep: &mut dyn Endpoint) {
         let outcome = self.state.lock().unwrap().pending_data.take();
         match outcome {
             None => {}
             Some(PendingDataOutcome::EndMessage) => data.end_message(),
             Some(PendingDataOutcome::BdatChunk { content, last }) => {
                 data.write_bdat_chunk(&content, last)
+            }
+            Some(PendingDataOutcome::Abandon(why)) => {
+                self.fail(why);
+                ep.close();
             }
         }
     }
@@ -1640,5 +1660,87 @@ mod tests {
 
         feed(&mut client, &mut ep, b"250 2.0.0 Message accepted\r\n");
         assert_eq!(*done.lock().unwrap(), Some(true));
+    }
+
+    /// Sends a file source that cannot be read in full and returns what went
+    /// on the wire, with the outcome.
+    fn send_unreadable(path: &std::path::Path, chunking: bool) -> (Vec<u8>, bool, Option<SmtpSendOutcome>) {
+        let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+        let outcome: Arc<Mutex<Option<SmtpSendOutcome>>> = Arc::new(Mutex::new(None));
+        let outcome2 = Arc::clone(&outcome);
+        let send = SmtpSend::new("client.example")
+            .mail_from("a@example.com")
+            .rcpt_to("b@example.com")
+            .message_file(path)
+            .on_result(Box::new(move |o| *outcome2.lock().unwrap() = Some(o)));
+        let mut client = SmtpClientEndpoint::new(
+            &send,
+            &rt,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            None,
+            None,
+        );
+        let mut ep = MockEndpoint::new();
+        client.connected(&mut ep);
+        feed(&mut client, &mut ep, b"220 test.example ESMTP\r\n");
+        let ehlo: &[u8] = if chunking {
+            b"250-test.example\r\n250 CHUNKING\r\n"
+        } else {
+            b"250 test.example\r\n"
+        };
+        feed(&mut client, &mut ep, ehlo);
+        feed(&mut client, &mut ep, b"250 OK\r\n"); // MAIL FROM
+        if !chunking {
+            feed(&mut client, &mut ep, b"250 OK\r\n"); // RCPT TO
+        }
+        ep.shared.lock().unwrap().sent.clear();
+        feed(&mut client, &mut ep, if chunking { b"250 OK\r\n" } else { b"354 go\r\n" });
+        for _ in 0..400 {
+            let sent = ep.sent();
+            let ended = sent.ends_with(b".\r\n") || sent.starts_with(b"BDAT");
+            if ended || outcome.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let mut empty: &[u8] = &[];
+            hopf_core::forward_slice(&mut client, &mut ep, &mut empty);
+        }
+        let open = ep.is_open();
+        let got = outcome.lock().unwrap().take();
+        (ep.sent(), open, got)
+    }
+
+    fn assert_abandoned(path: &std::path::Path, chunking: bool) {
+        let (sent, open, outcome) = send_unreadable(path, chunking);
+        let sent = String::from_utf8_lossy(&sent).into_owned();
+        assert!(!sent.ends_with(".\r\n") && !sent.contains("LAST"), "message was ended: {sent:?}");
+        assert!(!open, "only closing the connection keeps the server from taking the message");
+        assert!(matches!(outcome, Some(SmtpSendOutcome::Failed(_))), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_missing_message_file_fails_the_send() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_abandoned(&dir.path().join("gone.eml"), false);
+    }
+
+    #[test]
+    fn a_message_file_read_error_fails_the_send() {
+        // A directory opens, and then every read of it fails.
+        let dir = tempfile::tempdir().unwrap();
+        assert_abandoned(dir.path(), false);
+    }
+
+    #[test]
+    fn a_missing_message_file_fails_a_chunked_send() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_abandoned(&dir.path().join("gone.eml"), true);
+    }
+
+    #[test]
+    fn a_message_file_read_error_fails_a_chunked_send() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_abandoned(dir.path(), true);
     }
 }

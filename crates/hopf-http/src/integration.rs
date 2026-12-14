@@ -2713,3 +2713,107 @@ fn http_client_reports_one_failure_when_every_address_refuses() {
     assert!(!g.on_connected_called);
     assert!(g.error.as_deref().is_some_and(|e| e.contains("tried 2 addresses")), "{:?}", g.error);
 }
+
+/// `fetch` sends the whole of its body, however little the connection takes
+/// at a time: it must not end the request part way and report success.
+fn fetch_uploads_whole(h2: bool, policy: Option<crate::RedirectPolicy>) {
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+    let (addr, captured) = start_capturing_server(&rt, true);
+    let mut client = HttpClient::new(addr.ip().to_string(), addr.port()).h2_prior_knowledge(h2);
+    if let Some(policy) = policy {
+        client = client.follow_redirects(policy);
+    }
+    let body: Vec<u8> = (0..1usize << 20).map(|i| (i % 251) as u8).collect();
+    let out = Arc::new(Mutex::new(GumdropOutcome::default()));
+    client
+        .fetch(
+            &rt,
+            "PUT",
+            "/big",
+            Headers::new(),
+            Some(body.clone()),
+            Box::new(RecordingResponseHandler { out: Arc::clone(&out) }),
+        )
+        .unwrap();
+
+    assert!(wait_gumdrop_done(&out, Duration::from_secs(20)), "request never completed");
+    assert_eq!(out.lock().unwrap().failed, None);
+    assert_eq!(out.lock().unwrap().status, 200);
+    assert!(wait_for(|| captured.lock().unwrap().complete, Duration::from_secs(5)));
+    let got: Vec<u8> = captured.lock().unwrap().chunks.concat();
+    assert_eq!(got.len(), body.len(), "the server saw a cut-off request body");
+    assert!(got == body);
+}
+
+#[test]
+fn h1_fetch_uploads_the_whole_body() {
+    fetch_uploads_whole(false, None);
+}
+
+#[test]
+fn h1_fetch_following_redirects_uploads_the_whole_body() {
+    fetch_uploads_whole(false, Some(crate::RedirectPolicy::default()));
+}
+
+#[test]
+fn h2_fetch_uploads_the_whole_body() {
+    fetch_uploads_whole(true, None);
+}
+
+/// A server may answer before it has read the request body. The answer must
+/// reach the caller, not be dropped because the upload is still going.
+fn fetch_sees_an_early_response(h2: bool) {
+    struct Refuse;
+    impl ServerHandler for Refuse {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+            let mut h = Headers::new();
+            h.status(413);
+            h.set("content-length", "0");
+            response.headers(h);
+            response.complete();
+        }
+        fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
+    }
+    struct RefuseFactory;
+    impl ServerHandlerFactory for RefuseFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Refuse)
+        }
+    }
+
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+    let factory: Arc<dyn ServerHandlerFactory> = Arc::new(RefuseFactory);
+    let (addr, _) = rt
+        .add_tcp_listener(TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+            Box::new(CleartextHttpEndpoint::new(Arc::clone(&factory), HttpLimits::default()))
+                as Box<dyn ProtocolHandler>
+        }))
+        .unwrap();
+
+    let out = Arc::new(Mutex::new(GumdropOutcome::default()));
+    HttpClient::new(addr.ip().to_string(), addr.port())
+        .h2_prior_knowledge(h2)
+        .fetch(
+            &rt,
+            "PUT",
+            "/big",
+            Headers::new(),
+            Some(vec![0u8; 16 << 20]),
+            Box::new(RecordingResponseHandler { out: Arc::clone(&out) }),
+        )
+        .unwrap();
+
+    assert!(wait_gumdrop_done(&out, Duration::from_secs(10)), "the response was lost");
+    let g = out.lock().unwrap();
+    assert_eq!((g.status, g.failed), (413, None));
+}
+
+#[test]
+fn h1_fetch_sees_a_response_sent_during_the_upload() {
+    fetch_sees_an_early_response(false);
+}
+
+#[test]
+fn h2_fetch_sees_a_response_sent_during_the_upload() {
+    fetch_sees_an_early_response(true);
+}

@@ -620,10 +620,13 @@ impl H2HttpClientSession {
             }
             return;
         }
-        let queued: Vec<Box<dyn HttpResponseHandler>> = {
+        let (queued, resume): (Vec<Box<dyn HttpResponseHandler>>, _) = {
             let mut g = self.shared.lock().unwrap();
-            g.queue.drain(..).filter_map(|j| j.handler).collect()
+            let queued = g.queue.drain(..).filter_map(|j| j.handler).collect();
+            (queued, g.writable_callback.take())
         };
+        // It will never run, and usually owns the request and so this session.
+        drop(resume);
         for mut h in queued {
             h.failed(io::Error::new(err.kind(), err.to_string()));
         }

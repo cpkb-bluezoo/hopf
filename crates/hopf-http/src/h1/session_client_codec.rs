@@ -196,6 +196,11 @@ enum Settled {
         handler: Box<dyn HttpResponseHandler>,
         err: io::Error,
     },
+    /// A resume callback that will never run: held so that what it owns is
+    /// dropped with the lock released.
+    Abandoned {
+        _callback: Box<dyn FnOnce() + Send>,
+    },
 }
 
 impl Settled {
@@ -209,6 +214,7 @@ impl Settled {
                     handler.close();
                 }
                 Settled::Failed { mut handler, err } => handler.failed(err),
+                Settled::Abandoned { .. } => {}
             }
         }
     }
@@ -291,7 +297,16 @@ impl H1SessionInner {
         std::mem::take(&mut self.settled)
     }
 
+    /// Drop the resume callback of a request that is over. It usually owns the
+    /// request, and through it this session.
+    fn abandon_writable(&mut self) {
+        if let Some(callback) = self.writable_callback.take() {
+            self.settled.push(Settled::Abandoned { _callback: callback });
+        }
+    }
+
     fn settle_failed(&mut self, err: io::Error) {
+        self.abandon_writable();
         if let Some(handler) = self.response_handler.take() {
             self.settled.push(Settled::Failed { handler, err });
         }
@@ -421,9 +436,9 @@ impl H1SessionInner {
             self.version,
         );
 
-        if !has_body {
-            self.state = ParseState::StatusLine;
-        }
+        // A server may answer before it has read the body, so the response is
+        // listened for from the start.
+        self.state = ParseState::StatusLine;
         Ok(())
     }
 
@@ -456,7 +471,6 @@ impl H1SessionInner {
             self.req_chunked = false;
         }
         self.body_complete = true;
-        self.state = ParseState::StatusLine;
     }
 
     fn deliver_status(&mut self) {
@@ -487,6 +501,7 @@ impl H1SessionInner {
 
     fn finish_response(&mut self) {
         self.cancel_stage_timer();
+        self.abandon_writable();
         let handler = self.response_handler.take();
         let body_started = self.body_started;
         // Settle the session before calling out: a request chained from
@@ -499,6 +514,11 @@ impl H1SessionInner {
         self.content_length = None;
         self.body_received = 0;
         self.chunked = false;
+        // Sending stops with the response, so a request whose body was not
+        // finished leaves the connection unusable (RFC 9112 section 9.5).
+        if !self.body_complete {
+            self.close_connection = true;
+        }
         if self.close_connection {
             self.state = ParseState::Done;
             self.open = false;
@@ -593,21 +613,19 @@ impl H1SessionInner {
     fn close(&mut self) -> HttpResult<()> {
         if self.state == ParseState::BodyUntilClose {
             self.finish_response();
+        } else if self.in_flight && !self.body_complete && self.state == ParseState::StatusLine {
+            // No response has begun; the request is lost all the same.
+            self.settle_failed(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before the request body was sent",
+            ));
+            self.fail(HttpError::new(0, "connection closed before the request body was sent"));
         } else if !matches!(self.state, ParseState::Idle | ParseState::Done) {
             self.settle_failed(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "incomplete HTTP response",
             ));
             self.fail(HttpError::new(0, "incomplete HTTP response"));
-        } else if self.in_flight {
-            // The parser is idle while the request body is still being
-            // written, so no response has begun; the request is lost all the
-            // same.
-            self.settle_failed(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed before the request body was sent",
-            ));
-            self.fail(HttpError::new(0, "connection closed before the request body was sent"));
         }
         self.open = false;
         self.take_error()
@@ -995,6 +1013,49 @@ mod tests {
         let remainder = &big[accepted..];
         let accepted2 = req.request_body_content(remainder).unwrap();
         assert_eq!(accepted2, remainder.len());
+    }
+
+    /// A request part way through its body, with a resume callback that owns
+    /// `token`.
+    fn waiting_upload(token: Arc<()>) -> H1SessionClientCodec {
+        let req_slot = Arc::new(Mutex::new(None));
+        let config = Arc::new(H1SessionConfig {
+            host: "ex.com".into(),
+            port: 80,
+            limits: HttpLimits::default(),
+            secure: false,
+            handler: Mutex::new(Some(Box::new(BodyConn {
+                req_slot: Arc::clone(&req_slot),
+            }))),
+            stage: Duration::ZERO,
+        });
+        let mut codec = H1SessionClientCodec::new(config);
+        codec.on_connected(ConnHandle::from_execute(Arc::new(|task| task())));
+        codec.take_outbound();
+        let mut req = req_slot.lock().unwrap().take().unwrap();
+        req.request_body_content(b"part").unwrap();
+        req.on_body_writable(Box::new(move || drop(token))).unwrap();
+        codec
+    }
+
+    #[test]
+    fn a_request_that_fails_drops_its_resume_callback() {
+        let token = Arc::new(());
+        let mut codec = waiting_upload(Arc::clone(&token));
+        codec.fail_transport(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    /// Sending stops with the response, so the connection holds half a request
+    /// and cannot carry another (RFC 9112 section 9.5).
+    #[test]
+    fn a_response_ahead_of_the_body_ends_the_upload_and_the_connection() {
+        let token = Arc::new(());
+        let mut codec = waiting_upload(Arc::clone(&token));
+        let mut response: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
+        codec.receive_bytes(&mut response).unwrap();
+        assert_eq!(Arc::strong_count(&token), 1);
+        assert!(codec.wants_close());
     }
 
     /// Records one response's outcome.

@@ -284,14 +284,7 @@ impl DataBridge {
                         let mut total = 0u64;
                         loop {
                             if !conn.is_probably_open() {
-                                // Distinguishing ABOR from clean EOF: treat a
-                                // mid-stream close as failure so we don't claim
-                                // success after abort (completion still checks
-                                // `was_aborted` before any control reply).
-                                if bridge.was_aborted() {
-                                    return Err("transfer aborted".into());
-                                }
-                                break;
+                                return Err("data connection closed".into());
                             }
                             let n = reader.read(&mut buf)?;
                             if n == 0 {
@@ -333,27 +326,21 @@ impl DataBridge {
                     },
                     move |result| {
                         let aborted = bridge_done.was_aborted();
+                        // Every send has been processed by now: a connection
+                        // that is no longer open has dropped part of the file.
+                        let sent = data.is_probably_open();
+                        data.close();
                         let (ok, n) = match result {
-                            Ok(n) => {
-                                FtpServerMetrics::add(&metrics.bytes_out, n);
-                                if let Some(obs) = &complete_observer {
-                                    obs.transfer_completed(&complete_path, false, n, true);
-                                }
-                                data.close();
-                                Self::send_transfer_reply(&control, aborted, true);
-                                (!aborted, n)
-                            }
-                            Err(_) => {
-                                if let Some(obs) = &complete_observer {
-                                    obs.transfer_completed(&complete_path, false, 0, false);
-                                }
-                                data.close();
-                                Self::send_transfer_reply(&control, aborted, false);
-                                (false, 0)
-                            }
+                            Ok(n) if sent => (true, n),
+                            _ => (false, 0),
                         };
+                        FtpServerMetrics::add(&metrics.bytes_out, n);
+                        if let Some(obs) = &complete_observer {
+                            obs.transfer_completed(&complete_path, false, n, ok);
+                        }
+                        Self::send_transfer_reply(&control, aborted, ok);
                         if let Some(t) = telemetry {
-                            t.finish(ok, n);
+                            t.finish(ok && !aborted, n);
                         }
                     },
                 );
@@ -367,14 +354,21 @@ impl DataBridge {
                     return;
                 }
                 let n = body.len() as u64;
-                FtpServerMetrics::add(&metrics.bytes_out, n);
                 data.send(body);
-                data.close();
-                let ok = !bridge.was_aborted();
-                if let Some(t) = telemetry {
-                    t.finish(ok, n);
-                }
-                Self::send_transfer_reply(&control, bridge.was_aborted(), true);
+                let sent_on = data.clone();
+                // Runs after the send, which drops the connection if it
+                // cannot hold the listing.
+                data.execute(Box::new(move || {
+                    let aborted = bridge.was_aborted();
+                    let ok = sent_on.is_probably_open();
+                    sent_on.close();
+                    let n = if ok { n } else { 0 };
+                    FtpServerMetrics::add(&metrics.bytes_out, n);
+                    if let Some(t) = telemetry {
+                        t.finish(ok && !aborted, n);
+                    }
+                    Self::send_transfer_reply(&control, aborted, ok);
+                }));
             }
         }
     }

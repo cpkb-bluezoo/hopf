@@ -1402,3 +1402,72 @@ fn allo_is_dispatched_to_the_file_system_hook() {
     let r = raw_cmd(&mut ctrl, "ALLO 500\r\n");
     assert!(r.starts_with("552"), "ALLO over cap should be rejected: {r}");
 }
+
+/// Reads control replies until the one that ends the transfer.
+fn transfer_reply(ctrl: &mut std::net::TcpStream) -> String {
+    let mut got = String::new();
+    loop {
+        got.push_str(&read_reply(ctrl));
+        let done = got
+            .lines()
+            .find(|l| l.len() > 3 && (l.starts_with('2') || l.starts_with('4')) && &l[3..4] == " ");
+        if let Some(line) = done {
+            return line.to_string();
+        }
+    }
+}
+
+/// Runs `command` in passive mode against a data connection that is not read
+/// until the reply is in, and returns the reply with what then arrives.
+fn passive_transfer_unread(bound: SocketAddr, command: &str) -> (String, usize) {
+    use std::io::Read;
+    let mut ctrl = raw_login(bound);
+    let r = raw_cmd(&mut ctrl, "TYPE I\r\n");
+    assert!(r.starts_with("200"), "TYPE I: {r}");
+    let r = raw_cmd(&mut ctrl, "PASV\r\n");
+    let numbers: Vec<u16> = r[r.find('(').unwrap() + 1..r.find(')').unwrap()]
+        .split(',')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let mut data = std::net::TcpStream::connect(("127.0.0.1", numbers[4] * 256 + numbers[5])).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    use std::io::Write;
+    ctrl.write_all(command.as_bytes()).unwrap();
+    let reply = transfer_reply(&mut ctrl);
+    let mut received = Vec::new();
+    let _ = data.read_to_end(&mut received);
+    (reply, received.len())
+}
+
+/// A file cut off because the connection could not take it must not be
+/// reported as transferred.
+#[test]
+fn retr_cut_off_by_the_connection_is_not_reported_complete() {
+    const SIZE: usize = 32 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![b'x'; SIZE]).unwrap();
+    let (_rt, bound) = start_server(dir.path());
+
+    let (reply, received) = passive_transfer_unread(bound, "RETR big.bin\r\n");
+    assert!(
+        received == SIZE || reply.starts_with("426"),
+        "{received} of {SIZE} bytes arrived, yet: {reply}"
+    );
+}
+
+#[test]
+fn list_cut_off_by_the_connection_is_not_reported_complete() {
+    const FILES: usize = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let padding = "n".repeat(230);
+    for i in 0..FILES {
+        std::fs::File::create(dir.path().join(format!("{i:05}-{padding}"))).unwrap();
+    }
+    let (_rt, bound) = start_server(dir.path());
+
+    let (reply, received) = passive_transfer_unread(bound, "LIST\r\n");
+    assert!(
+        received > FILES * 230 || reply.starts_with("426"),
+        "only {received} bytes of the listing arrived, yet: {reply}"
+    );
+}

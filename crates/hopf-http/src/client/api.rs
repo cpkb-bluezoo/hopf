@@ -401,6 +401,32 @@ impl HttpRequest {
         Ok(())
     }
 
+    /// Send `body` from `sent` on, taking up again each time there is room,
+    /// and then end the request. A request that fails is reported to its
+    /// response handler by the session, which drops the pending callback.
+    pub(crate) fn send_whole_body(mut self, body: Vec<u8>, mut sent: usize) {
+        while sent < body.len() {
+            match self.request_body_content(&body[sent..]) {
+                Ok(0) => break,
+                Ok(n) => sent += n,
+                Err(_) => return,
+            }
+        }
+        if sent == body.len() {
+            let _ = self.end_request_body();
+            return;
+        }
+        let session = Arc::clone(&self.session);
+        let compressor = self.compressor.clone();
+        let resume = Box::new(move || self.send_whole_body(body, sent));
+        match compressor {
+            Some(c) => {
+                let _ = c.on_writable(&session, resume);
+            }
+            None => session.lock().unwrap().on_body_writable(resume),
+        }
+    }
+
     /// Finish the request body.
     pub fn end_request_body(&mut self) -> Result<(), HttpClientError> {
         if self.phase != RequestPhase::BodyStreaming {

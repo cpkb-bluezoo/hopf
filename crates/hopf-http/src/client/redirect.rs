@@ -403,8 +403,7 @@ impl HttpConnectionHandler for HopConnectionHandler {
             }
             Some(body) => {
                 if req.start_request_body(intercept).is_ok() {
-                    let _ = req.request_body_content(&body);
-                    let _ = req.end_request_body();
+                    req.send_whole_body(body, 0);
                 }
             }
         }
@@ -579,8 +578,7 @@ impl HttpConnectionHandler for PlainFetchConnectionHandler {
             }
             Some(body) => {
                 if req.start_request_body(handler).is_ok() {
-                    let _ = req.request_body_content(&body);
-                    let _ = req.end_request_body();
+                    req.send_whole_body(body, 0);
                 }
             }
         }
