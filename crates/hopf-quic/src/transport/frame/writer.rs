@@ -16,6 +16,13 @@ pub fn crypto(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
 
 /// Encode STREAM frame (always with OFF + LEN bits set).
 pub fn stream(out: &mut Vec<u8>, id: StreamId, offset: u64, data: &[u8], fin: bool) {
+    stream_header(out, id, offset, data.len(), fin);
+    out.extend_from_slice(data);
+}
+
+/// What precedes the `len` bytes of data in a STREAM frame, for a caller that
+/// appends them in pieces.
+pub fn stream_header(out: &mut Vec<u8>, id: StreamId, offset: u64, len: usize, fin: bool) {
     let mut t = ty::STREAM_MIN | 0x04 | 0x02; // OFF + LEN
     if fin {
         t |= 0x01;
@@ -23,8 +30,7 @@ pub fn stream(out: &mut Vec<u8>, id: StreamId, offset: u64, data: &[u8], fin: bo
     varint::encode(t, out);
     varint::encode(id.as_u64(), out);
     varint::encode(offset, out);
-    varint::encode(data.len() as u64, out);
-    out.extend_from_slice(data);
+    varint::encode(len as u64, out);
 }
 
 /// Encode a single-range ACK for `pn`.

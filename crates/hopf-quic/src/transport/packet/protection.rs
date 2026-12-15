@@ -75,6 +75,17 @@ impl PacketKeys {
         payload.extend_from_slice(tag.as_ref());
     }
 
+    /// Encrypt what follows the first `header_len` bytes of `packet`, which
+    /// are the AAD, in place; appends the tag.
+    pub fn encrypt_after(&self, packet_number: u64, packet: &mut Vec<u8>, header_len: usize) {
+        let (header, payload) = packet.split_at_mut(header_len);
+        let tag = self
+            .aead
+            .seal_in_place_separate_tag(self.nonce(packet_number), Aad::from(&*header), payload)
+            .expect("seal");
+        packet.extend_from_slice(tag.as_ref());
+    }
+
     /// Decrypt ciphertext+tag in place; truncates tag on success.
     pub fn decrypt(
         &self,

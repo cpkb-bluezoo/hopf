@@ -257,6 +257,7 @@
 <thead><tr><th>Method</th><th>Default</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>max_idle_timeout</code> / <code>keep_alive_interval</code></td><td>30 s / off</td><td>Idle close and keep-alive PINGs</td></tr>
+<tr><td><code>write_stall_timeout</code></td><td>60 s</td><td>How long a stream waits on a peer that takes nothing before it is reset; <code>None</code> for no limit. See <a href="runtime-options.html#write-stall-timeout">write stall timeout</a></td></tr>
 <tr><td><code>stream_receive_window</code> / <code>stream_receive_window_ceiling</code></td><td>1 MiB / 16 MiB</td><td>Per-stream receive window; raised as the application reads and doubled for a stream that fills it quickly, up to the ceiling</td></tr>
 <tr><td><code>receive_window</code> / <code>receive_window_ceiling</code></td><td>10 MiB / 24 MiB</td><td>Connection receive window and its ceiling</td></tr>
 <tr><td><code>send_window</code></td><td>unbounded</td><td>Cap on stream bytes queued but not yet sent; writes past it are cut short and retried as data leaves</td></tr>
@@ -266,6 +267,13 @@
 </tbody>
 </table>
 <p>Each QUIC stream's inbound bytes are presented to its <code>ProtocolHandler</code> from a fixed 64 KiB ring (<code>hopf_core::LoopBuf</code>), as on TCP: the driver reads from the transport only as far as the ring has room, so QUIC flow control pushes back on a slow handler, and a stream whose ring fills with a token the handler cannot use is failed.</p>
+<h3 id="write-backpressure">Write backpressure</h3>
+<p>A stream has the same three methods as a TCP connection (see <a href="architecture.html">architecture</a>). <code>write_room()</code> is what may still be queued before 64 KiB is waiting to be sent, or less where the peer's stream or connection flow control, or <code>send_window</code>, allows less; it is 0 once the stream is closing. <code>on_write_ready</code> runs its callback once, on the driver thread, when there is room. <code>send_bytes</code> queues a buffer by reference: its bytes are copied once, into the packet, and encrypted there (where segmentation offload sends several packets at once, the finished packets are also joined into one buffer). <code>StorageExecutor::send_from</code> works on a stream as it does on a connection.</p>
+<pre><code>storage.send_from(endpoint, File::open(path)?, |endpoint, result| match result {
+    Ok(_) => endpoint.close(),
+    Err(_) => endpoint.abort(1),
+});</code></pre>
+<p>A handler that ignores <code>write_room</code> is not stopped: unlike a TCP connection, a stream has no ceiling on what <code>send</code> may queue.</p>
 <h3 id="hooks-traits">Hooks traits</h3>
 <table>
 <colgroup>

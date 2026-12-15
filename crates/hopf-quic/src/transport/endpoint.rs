@@ -74,6 +74,9 @@ pub struct ServerConfig {
     pub flow: FlowControlLimits,
     /// Congestion control algorithm (CUBIC by default).
     pub congestion: CongestionAlgorithm,
+    /// How long a stream waits on a peer that takes nothing before it is
+    /// reset; `None` for no limit.
+    pub write_stall_timeout: Option<Duration>,
     /// Where server-issued connection IDs come from. `None` = 8 random
     /// octets; set it to issue QUIC-LB IDs (see [`crate::transport::quic_lb`]).
     pub cid_generator: Option<Arc<dyn ConnectionIdGenerator>>,
@@ -105,6 +108,7 @@ impl ServerConfig {
             keep_alive_interval: None,
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
+            write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
             cid_generator: None,
             versions: QuicVersion::ALL.to_vec(),
             allow_migration: true,
@@ -137,6 +141,9 @@ pub struct ClientConfig {
     pub flow: FlowControlLimits,
     /// Congestion control algorithm (CUBIC by default).
     pub congestion: CongestionAlgorithm,
+    /// How long a stream waits on a peer that takes nothing before it is
+    /// reset; `None` for no limit.
+    pub write_stall_timeout: Option<Duration>,
     /// Where address validation tokens are kept between connections
     /// (`None` = none are kept or sent).
     pub token_store: Option<Arc<dyn TokenStore>>,
@@ -156,6 +163,7 @@ impl ClientConfig {
             keep_alive_interval: None,
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
+            write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
             token_store: Some(Arc::new(MemoryTokenStore::new())),
         }
     }

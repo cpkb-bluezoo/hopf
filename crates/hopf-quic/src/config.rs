@@ -826,6 +826,7 @@ pub struct QuicTransportOptions {
     receive_window_ceiling: Option<u32>,
     send_window: Option<u64>,
     congestion_control: Option<CongestionAlgorithm>,
+    write_stall_timeout: Option<Option<Duration>>,
     max_concurrent_bidi_streams: Option<u32>,
     max_concurrent_uni_streams: Option<u32>,
     datagram_receive_buffer_size: Option<Option<usize>>,
@@ -841,6 +842,16 @@ impl QuicTransportOptions {
     /// Max idle timeout.
     pub fn max_idle_timeout(mut self, value: Duration) -> Self {
         self.max_idle_timeout = Some(value);
+        self
+    }
+
+    /// How long a stream waits on a peer that takes nothing before it is
+    /// reset and its handler given an error of kind `TimedOut`. It applies
+    /// while the application waits for write room, or has finished the
+    /// stream with data still to send; progress starts it afresh. Default
+    /// [`hopf_core::DEFAULT_WRITE_STALL_TIMEOUT`]; `None` removes the limit.
+    pub fn write_stall_timeout(mut self, value: Option<Duration>) -> Self {
+        self.write_stall_timeout = Some(value);
         self
     }
 
@@ -976,6 +987,9 @@ pub fn apply_server_transport_options(
     if let Some(a) = options.congestion_control {
         cfg.inner.congestion = a;
     }
+    if let Some(t) = options.write_stall_timeout {
+        cfg.inner.write_stall_timeout = t;
+    }
     apply_flow_control_options(&mut cfg.inner.flow, options)
 }
 
@@ -1002,6 +1016,9 @@ pub fn apply_client_transport_options(
     }
     if let Some(a) = options.congestion_control {
         cfg.inner.congestion = a;
+    }
+    if let Some(t) = options.write_stall_timeout {
+        cfg.inner.write_stall_timeout = t;
     }
     apply_flow_control_options(&mut cfg.inner.flow, options)
 }

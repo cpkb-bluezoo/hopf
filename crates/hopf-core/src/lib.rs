@@ -19,6 +19,8 @@ pub mod asn1;
 pub mod binding;
 pub mod bufpool;
 mod byte_queue;
+#[doc(hidden)]
+pub use byte_queue::ByteQueue;
 pub mod lines;
 pub mod composition;
 pub mod connector;

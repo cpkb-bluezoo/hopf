@@ -17,7 +17,7 @@ use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use hopf_core::{
     subsystem_log, Endpoint, EndpointTask, ExecuteFn, HandlerFactory, LogLevel, ProtocolHandler,
-    SecurityInfo, Task,
+    SecurityInfo, Task, WRITE_HIGH_WATER,
 };
 
 use crate::config::{
@@ -296,6 +296,8 @@ pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
         None,
     );
 
+    let write_stall_timeout = server.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::Server {
             factory: config.factory,
@@ -306,6 +308,7 @@ pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
         None,
         require_address_validation,
         config.qlog_sink_factory.clone(),
+        write_stall_timeout,
     )
 }
 
@@ -327,6 +330,8 @@ pub fn listen_quic_with_path(
         None,
     );
 
+    let write_stall_timeout = server.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::Server {
             factory: config.factory,
@@ -337,6 +342,7 @@ pub fn listen_quic_with_path(
         None,
         require_address_validation,
         config.qlog_sink_factory.clone(),
+        write_stall_timeout,
     )
 }
 
@@ -355,6 +361,8 @@ pub fn listen_quic_hooks(config: QuicListenHooksConfig) -> io::Result<QuicDriver
         None,
     );
 
+    let write_stall_timeout = server.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::ServerHooks {
             connection_factory: config.connection_factory,
@@ -365,6 +373,7 @@ pub fn listen_quic_hooks(config: QuicListenHooksConfig) -> io::Result<QuicDriver
         None,
         require_address_validation,
         config.qlog_sink_factory.clone(),
+        write_stall_timeout,
     )
 }
 
@@ -386,6 +395,8 @@ pub fn listen_quic_hooks_with_path(
         None,
     );
 
+    let write_stall_timeout = server.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::ServerHooks {
             connection_factory: config.connection_factory,
@@ -396,6 +407,7 @@ pub fn listen_quic_hooks_with_path(
         None,
         require_address_validation,
         config.qlog_sink_factory.clone(),
+        write_stall_timeout,
     )
 }
 
@@ -405,6 +417,8 @@ pub fn connect_quic(config: QuicConnectConfig) -> io::Result<QuicDriverHandle> {
         crate::udp::bind_udp(crate::udp::unspecified_bind_addr(config.addr))?;
 
     let endpoint = QuicEndpoint::new(EndpointConfig::default(), None, true, None);
+
+    let write_stall_timeout = config.client.inner.write_stall_timeout;
 
     spawn_driver(
         DriverMode::Client {
@@ -419,6 +433,7 @@ pub fn connect_quic(config: QuicConnectConfig) -> io::Result<QuicDriverHandle> {
         Some(config.addr),
         false,
         config.qlog_sink_factory.clone(),
+        write_stall_timeout,
     )
 }
 
@@ -434,6 +449,8 @@ pub fn connect_quic_with_path(
 ) -> io::Result<QuicDriverHandle> {
     let endpoint = QuicEndpoint::new(EndpointConfig::default(), None, true, None);
 
+    let write_stall_timeout = config.client.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::Client {
             factory: config.factory,
@@ -447,6 +464,7 @@ pub fn connect_quic_with_path(
         Some(config.addr),
         false,
         config.qlog_sink_factory.clone(),
+        write_stall_timeout,
     )
 }
 
@@ -462,6 +480,8 @@ pub fn connect_quic_hooks(
 
     let endpoint = QuicEndpoint::new(EndpointConfig::default(), None, true, None);
 
+    let write_stall_timeout = client.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::ClientHooks {
             connection_factory,
@@ -475,6 +495,7 @@ pub fn connect_quic_hooks(
         Some(addr),
         false,
         None,
+        write_stall_timeout,
     )
 }
 
@@ -494,6 +515,8 @@ pub fn connect_quic_hooks_with_path(
 ) -> io::Result<QuicDriverHandle> {
     let endpoint = QuicEndpoint::new(EndpointConfig::default(), None, true, None);
 
+    let write_stall_timeout = client.inner.write_stall_timeout;
+
     spawn_driver(
         DriverMode::ClientHooks {
             connection_factory,
@@ -507,6 +530,7 @@ pub fn connect_quic_hooks_with_path(
         Some(addr),
         false,
         None,
+        write_stall_timeout,
     )
 }
 
@@ -549,6 +573,9 @@ struct StreamSlot {
     /// halves), and nothing is read from the transport beyond what it has
     /// room for.
     ring: Option<LoopBuf>,
+    /// While the stream waits on the peer: since when it has taken nothing,
+    /// and how far things had got then.
+    stall: Option<(Instant, (u64, u64))>,
 }
 
 struct ConnSlot {
@@ -581,6 +608,7 @@ fn spawn_driver(
     _peer_hint: Option<SocketAddr>,
     require_address_validation: bool,
     qlog_sink_factory: Option<QlogSinkFactory>,
+    write_stall_timeout: Option<Duration>,
 ) -> io::Result<QuicDriverHandle> {
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
@@ -628,6 +656,7 @@ fn spawn_driver(
                 udp_interest: Interest::READABLE,
                 require_address_validation,
                 qlog_sink_factory,
+                write_stall_timeout,
                 shutting_down: false,
             };
             if let Err(e) = driver.run(&mut poll) {
@@ -721,11 +750,11 @@ fn pump_stream(
     }
 }
 
-/// Put what was not written back ahead of anything queued meanwhile, keeping
-/// its buffer rather than copying it.
-fn requeue(queue: &mut Vec<u8>, mut unsent: Vec<u8>) {
-    unsent.append(queue);
-    *queue = unsent;
+/// The queues of a new stream, with the room it starts with.
+fn stream_queues(conn: &Connection, id: StreamId) -> Arc<Mutex<StreamQueues>> {
+    let mut queues = StreamQueues::new();
+    queues.room = conn.send_room(id, WRITE_HIGH_WATER);
+    Arc::new(Mutex::new(queues))
 }
 
 /// Translate the soonest absolute deadline into a mio poll wait.
@@ -929,6 +958,8 @@ struct Driver {
     require_address_validation: bool,
     /// Per-connection qlog sink factory from listen/connect config.
     qlog_sink_factory: Option<QlogSinkFactory>,
+    /// How long a stream waits on a peer that takes nothing.
+    write_stall_timeout: Option<Duration>,
     /// Set when a `Shutdown` command has been processed.  The run loop
     /// performs a final flush + CONNECTION_CLOSE pass before exiting.
     shutting_down: bool,
@@ -1135,6 +1166,18 @@ impl Driver {
         for slot in self.connections.values_mut() {
             if let Some(t) = slot.conn.poll_timeout() {
                 soon = Some(soon.map_or(t, |s| s.min(t)));
+            }
+            for (id, stream) in &mut slot.streams {
+                // What has just been sent makes room, which no event
+                // announces.
+                stream.queues.lock().unwrap().room = slot.conn.send_room(*id, WRITE_HIGH_WATER);
+                if stream.endpoint.has_write_ready() && stream.endpoint.write_room() > 0 {
+                    soon = Some(now);
+                }
+                if let (Some((since, _)), Some(timeout)) = (stream.stall, self.write_stall_timeout) {
+                    let due = since + timeout;
+                    soon = Some(soon.map_or(due, |s| s.min(due)));
+                }
             }
         }
         poll_wait(now, soon)
@@ -1587,7 +1630,7 @@ impl Driver {
                     let remote = slot.remote;
                     let local = self.local_addr;
                     let security = security_info_from_conn(&slot.conn);
-                    let queues = Arc::new(Mutex::new(StreamQueues::new()));
+                    let queues = stream_queues(&slot.conn, id);
                     let mut endpoint = QuicStreamEndpoint::new(
                         id,
                         ch,
@@ -1617,6 +1660,7 @@ impl Driver {
                             send_finished: false,
                             app_notified: false,
                             ring: None,
+                    stall: None,
                         },
                     );
                     slot.local_keys.insert(key, id);
@@ -1625,7 +1669,7 @@ impl Driver {
                     if let Some(slot) = self.connections.get_mut(&ch) {
                         if let Some(&id) = slot.local_keys.get(&key) {
                             if let Some(stream) = slot.streams.get_mut(&id) {
-                                stream.queues.lock().unwrap().out.extend_from_slice(&data);
+                                stream.queues.lock().unwrap().out.push_slice(&data);
                             }
                         }
                     }
@@ -1836,7 +1880,9 @@ impl Driver {
             Some(s) => (s.remote, self.local_addr, security_info_from_conn(&s.conn)),
             None => return,
         };
-        let queues = Arc::new(Mutex::new(StreamQueues::new()));
+        let Some(queues) = self.connections.get(&ch).map(|s| stream_queues(&s.conn, id)) else {
+            return;
+        };
         let mut endpoint = QuicStreamEndpoint::new(
             id,
             ch,
@@ -1898,6 +1944,7 @@ impl Driver {
                     send_finished: false,
                     app_notified: false,
                     ring: None,
+                    stall: None,
                 },
             );
         }
@@ -1915,7 +1962,9 @@ impl Driver {
             Some(s) => (s.remote, self.local_addr, security_info_from_conn(&s.conn)),
             None => return,
         };
-        let queues = Arc::new(Mutex::new(StreamQueues::new()));
+        let Some(queues) = self.connections.get(&ch).map(|s| stream_queues(&s.conn, id)) else {
+            return;
+        };
         let mut endpoint = QuicStreamEndpoint::new(
             id,
             ch,
@@ -1943,6 +1992,7 @@ impl Driver {
                     send_finished: false,
                     app_notified: false,
                     ring: None,
+                    stall: None,
                 },
             );
         }
@@ -2050,7 +2100,7 @@ impl Driver {
         }
     }
 
-    fn drive_streams(&mut self, ch: ConnectionHandle, _now: Instant) {
+    fn drive_streams(&mut self, ch: ConnectionHandle, now: Instant) {
         let ids: Vec<StreamId> = self
             .connections
             .get(&ch)
@@ -2084,67 +2134,121 @@ impl Driver {
                 continue;
             }
 
-            // Write pending bytes.
-            let mut pending = self
-                .connections
-                .get(&ch)
-                .and_then(|s| s.streams.get(&id))
-                .map(|st| {
-                    let mut q = st.queues.lock().unwrap();
-                    std::mem::take(&mut q.out)
-                })
-                .unwrap_or_default();
-
-            if !pending.is_empty() {
-                if let Some(slot) = self.connections.get_mut(&ch) {
-                    let mut send = slot.conn.send_stream(id);
-                    match send.write(&pending) {
-                        Ok(n) if n < pending.len() => {
-                            if let Some(st) = slot.streams.get_mut(&id) {
-                                pending.drain(..n);
-                                requeue(&mut st.queues.lock().unwrap().out, pending);
-                            }
-                        }
-                        Ok(_) => {
-                            if let Some(st) = slot.streams.get_mut(&id) {
-                                if let Some(cb) = st.endpoint.take_write_ready() {
-                                    cb(&mut st.endpoint);
-                                }
-                            }
-                        }
-                        Err(WriteError::Blocked) => {
-                            if let Some(st) = slot.streams.get_mut(&id) {
-                                requeue(&mut st.queues.lock().unwrap().out, pending);
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-
-            // Finish if requested and out empty.
-            let should_finish = self
-                .connections
-                .get(&ch)
-                .and_then(|s| s.streams.get(&id))
-                .map(|st| {
-                    let q = st.queues.lock().unwrap();
-                    q.finish_write && q.out.is_empty()
-                })
-                .unwrap_or(false);
-            if should_finish {
-                if let Some(slot) = self.connections.get_mut(&ch) {
-                    let _ = slot.conn.send_stream(id).finish();
-                    if let Some(st) = slot.streams.get_mut(&id) {
-                        let mut q = st.queues.lock().unwrap();
-                        q.finish_write = false;
-                    }
-                }
-            }
+            self.fill_stream(ch, id);
+            self.run_write_ready(ch, id);
 
             // Opportunistic read.
             self.read_stream(ch, id);
+            self.check_stall(ch, id, now);
         }
+    }
+
+    /// Move what the endpoint has queued into the transport, as far as the
+    /// peer's limits allow, finish the stream if that was asked for, and tell
+    /// the endpoint how much room is left.
+    fn fill_stream(&mut self, ch: ConnectionHandle, id: StreamId) {
+        let Some(slot) = self.connections.get_mut(&ch) else {
+            return;
+        };
+        let Some(stream) = slot.streams.get_mut(&id) else {
+            return;
+        };
+        let mut q = stream.queues.lock().unwrap();
+        while let Some(chunk) = q.out.front_chunk() {
+            let len = chunk.len();
+            match slot.conn.write_stream_bytes(id, chunk) {
+                Ok(n) => {
+                    q.out.advance(n);
+                    if n < len {
+                        break;
+                    }
+                }
+                Err(WriteError::Blocked) => break,
+                Err(_) => q.out.clear(),
+            }
+        }
+        if q.finish_write && q.out.is_empty() {
+            let _ = slot.conn.send_stream(id).finish();
+            q.finish_write = false;
+        }
+        q.room = slot.conn.send_room(id, WRITE_HIGH_WATER);
+    }
+
+    /// Call the write-ready callback of a stream that has room. One
+    /// registered from inside it waits for the next turn of the loop.
+    fn run_write_ready(&mut self, ch: ConnectionHandle, id: StreamId) {
+        let Some(slot) = self.connections.get_mut(&ch) else {
+            return;
+        };
+        let Some(stream) = slot.streams.get_mut(&id) else {
+            return;
+        };
+        if !stream.endpoint.has_write_ready() {
+            return;
+        }
+        if stream.endpoint.write_room() == 0 {
+            slot.conn.note_blocked(id);
+            return;
+        }
+        let Some(callback) = stream.endpoint.take_write_ready() else {
+            return;
+        };
+        callback(&mut stream.endpoint);
+        if stream.endpoint.take_wants_poke() {
+            let mut empty = hopf_core::LoopBuf::with_capacity(1);
+            stream.handler.receive(&mut stream.endpoint, &mut empty);
+        }
+        self.fill_stream(ch, id);
+    }
+
+    /// Reset a stream that has waited too long on a peer that takes nothing:
+    /// for room to write more, or to deliver what a finished stream still
+    /// holds.
+    fn check_stall(&mut self, ch: ConnectionHandle, id: StreamId, now: Instant) {
+        let Some(timeout) = self.write_stall_timeout else {
+            return;
+        };
+        let Some(slot) = self.connections.get_mut(&ch) else {
+            return;
+        };
+        let Some(stream) = slot.streams.get_mut(&id) else {
+            return;
+        };
+        let Some(progress) = slot.conn.send_progress(id) else {
+            stream.stall = None;
+            return;
+        };
+        let (unsent, finishing) = {
+            let q = stream.queues.lock().unwrap();
+            let finishing = stream.endpoint.is_closing() || q.finish_write || progress.fin;
+            (q.out.len() as u64 + progress.queued, finishing)
+        };
+        let wants_room = !stream.endpoint.is_closing()
+            && stream.endpoint.has_write_ready()
+            && stream.endpoint.write_room() == 0;
+        if !(wants_room || finishing && unsent > 0) {
+            stream.stall = None;
+            return;
+        }
+        match stream.stall {
+            Some((since, marker)) if marker == progress.marker => {
+                if now.duration_since(since) < timeout {
+                    return;
+                }
+            }
+            _ => {
+                stream.stall = Some((now, progress.marker));
+                return;
+            }
+        }
+        let code = VarInt::from_u32(0);
+        let _ = slot.conn.send_stream(id).reset(code);
+        let _ = slot.conn.recv_stream(id).stop(code);
+        let err = io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("write stalled: the peer took nothing for {} ms", timeout.as_millis()),
+        );
+        self.finish_stream(ch, id, Some(err));
     }
 
     /// Close a connection at the application's request. The transport raises

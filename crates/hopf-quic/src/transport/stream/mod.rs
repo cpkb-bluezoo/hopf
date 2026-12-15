@@ -50,19 +50,38 @@ impl SendStream {
     /// (a short write when the limit falls inside it), or `Err` when the
     /// stream is finished or nothing fits.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, ()> {
+        let n = self.admit(data.len())?;
+        if n > 0 {
+            self.pending.push_back(Bytes::copy_from_slice(&data[..n]));
+        }
+        Ok(n)
+    }
+
+    /// [`Self::write`] without the copy: what is taken of `data` is queued
+    /// by reference.
+    pub fn write_bytes(&mut self, data: Bytes) -> Result<usize, ()> {
+        let n = self.admit(data.len())?;
+        if n > 0 {
+            self.pending.push_back(data.slice(..n));
+        }
+        Ok(n)
+    }
+
+    /// Count in as much of a write of `len` bytes as the peer's limit
+    /// allows, which the caller then queues.
+    fn admit(&mut self, len: usize) -> Result<usize, ()> {
         if self.fin || self.reset.is_some() {
             return Err(());
         }
-        if data.is_empty() {
+        if len == 0 {
             return Ok(0);
         }
         let credit = self.max_data.saturating_sub(self.offset + self.queued);
-        let n = (data.len() as u64).min(credit) as usize;
-        self.wants_more = n < data.len();
+        let n = (len as u64).min(credit) as usize;
+        self.wants_more = n < len;
         if n == 0 {
             return Err(());
         }
-        self.pending.push_back(Bytes::copy_from_slice(&data[..n]));
         self.queued += n as u64;
         Ok(n)
     }
@@ -287,6 +306,17 @@ impl RecvStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_given_by_reference_is_not_copied() {
+        let payload = Bytes::from(vec![5u8; 4000]);
+        let mut send = SendStream { max_data: 3000, ..Default::default() };
+        assert_eq!(send.write_bytes(payload.clone()), Ok(3000), "cut short at the peer's limit");
+        let (_, first, _) = send.take_chunk(1000).unwrap();
+        assert_eq!(first.as_ptr(), payload.as_ptr());
+        let (offset, second, _) = send.take_chunk(1000).unwrap();
+        assert_eq!((offset, second.as_ptr()), (1000, payload[1000..].as_ptr()));
+    }
 
     #[test]
     fn a_retransmitted_fin_is_sent_once() {

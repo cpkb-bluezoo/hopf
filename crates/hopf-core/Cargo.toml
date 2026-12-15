@@ -80,3 +80,8 @@ required-features = ["integration"]
 name = "write_readiness"
 path = "tests/write_readiness.rs"
 required-features = ["integration"]
+
+[[test]]
+name = "write_memory"
+path = "tests/write_memory.rs"
+required-features = ["integration"]

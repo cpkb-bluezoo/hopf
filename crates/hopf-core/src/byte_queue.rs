@@ -20,8 +20,10 @@ const COPY_LIMIT: usize = 512;
 /// idle connection does not hold what its busiest moment needed.
 const KEPT_CAPACITY: usize = 16 * 1024;
 
-#[derive(Default)]
-pub(crate) struct ByteQueue {
+/// Bytes waiting to be written, shared with the other transports of this
+/// workspace; not part of the supported API.
+#[derive(Debug, Default)]
+pub struct ByteQueue {
     segments: VecDeque<Bytes>,
     /// Copied bytes, which follow every segment.
     tail: BytesMut,
@@ -29,28 +31,31 @@ pub(crate) struct ByteQueue {
 }
 
 impl ByteQueue {
-    pub(crate) fn len(&self) -> usize {
+    /// How many bytes are queued.
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether nothing is queued.
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Drops everything queued.
+    pub fn clear(&mut self) {
         self.segments.clear();
         self.tail = BytesMut::new();
         self.len = 0;
     }
 
     /// Queues a copy of `data`.
-    pub(crate) fn push_slice(&mut self, data: &[u8]) {
+    pub fn push_slice(&mut self, data: &[u8]) {
         self.tail.extend_from_slice(data);
         self.len += data.len();
     }
 
     /// Queues `data` by reference, unless it is short.
-    pub(crate) fn push_bytes(&mut self, data: Bytes) {
+    pub fn push_bytes(&mut self, data: Bytes) {
         if data.len() <= COPY_LIMIT {
             self.push_slice(&data);
             return;
@@ -61,7 +66,7 @@ impl ByteQueue {
     }
 
     /// Queues `data`, taking the buffer rather than copying from it.
-    pub(crate) fn push_vec(&mut self, data: Vec<u8>) {
+    pub fn push_vec(&mut self, data: Vec<u8>) {
         self.push_bytes(Bytes::from(data));
     }
 
@@ -75,7 +80,7 @@ impl ByteQueue {
 
     /// Points `slices` at the front of the queue, for a vectored write, and
     /// returns how many were filled.
-    pub(crate) fn io_slices<'a>(&'a self, slices: &mut [IoSlice<'a>]) -> usize {
+    pub fn io_slices<'a>(&'a self, slices: &mut [IoSlice<'a>]) -> usize {
         let tail = (!self.tail.is_empty()).then_some(&self.tail[..]);
         let mut n = 0;
         for (slot, part) in slices.iter_mut().zip(self.segments.iter().map(|s| &s[..]).chain(tail)) {
@@ -86,7 +91,7 @@ impl ByteQueue {
     }
 
     /// Drops `n` bytes from the front: what a write took.
-    pub(crate) fn advance(&mut self, mut n: usize) {
+    pub fn advance(&mut self, mut n: usize) {
         debug_assert!(n <= self.len);
         self.len -= n;
         while n > 0 {
@@ -106,9 +111,18 @@ impl ByteQueue {
         }
     }
 
+    /// The first segment, by reference, left queued: for a writer that
+    /// takes what it can and then calls [`advance`](Self::advance).
+    pub fn front_chunk(&mut self) -> Option<Bytes> {
+        if self.segments.is_empty() {
+            self.end_tail();
+        }
+        self.segments.front().cloned()
+    }
+
     /// Takes up to `max` bytes off the front, from one segment, without
     /// copying them.
-    pub(crate) fn pop_chunk(&mut self, max: usize) -> Option<Bytes> {
+    pub fn pop_chunk(&mut self, max: usize) -> Option<Bytes> {
         if self.segments.is_empty() {
             self.end_tail();
         }

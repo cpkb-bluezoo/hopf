@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopf_core::{
-    ConnHandle, ConnHandleBackend, Endpoint, EndpointTask, ExecuteFn, SecurityInfo, StartTlsError,
-    Task, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER,
+    ByteQueue, Bytes, ConnHandle, ConnHandleBackend, Endpoint, EndpointTask, ExecuteFn, SecurityInfo,
+    StartTlsError, Task, TimerHandle, WriteReadyCallback,
 };
 
 use crate::driver::DriverCmd;
@@ -73,7 +73,10 @@ impl ConnHandleBackend for QuicStreamBackend {
 
 /// Shared outbound/inbound queues between the stream endpoint and the driver.
 pub(crate) struct StreamQueues {
-    pub out: Vec<u8>,
+    pub out: ByteQueue,
+    /// How much more the transport could usefully be given, as the driver
+    /// last found it; what is in `out` counts against it.
+    pub room: usize,
     pub closed: bool,
     pub finish_write: bool,
     /// Set by [`QuicStreamEndpoint::abort`] to request an abrupt
@@ -85,7 +88,8 @@ pub(crate) struct StreamQueues {
 impl StreamQueues {
     pub fn new() -> Self {
         Self {
-            out: Vec::new(),
+            out: ByteQueue::default(),
+            room: 0,
             closed: false,
             finish_write: false,
             reset_error_code: None,
@@ -164,6 +168,10 @@ impl QuicStreamEndpoint {
         self.write_ready.take()
     }
 
+    pub(crate) fn has_write_ready(&self) -> bool {
+        self.write_ready.is_some()
+    }
+
     pub(crate) fn mark_closed(&mut self) {
         self.open = false;
         self.closing = false;
@@ -179,28 +187,35 @@ impl QuicStreamEndpoint {
     fn wake(&self) {
         let _ = self.waker.wake();
     }
-}
 
-impl Endpoint for QuicStreamEndpoint {
-    fn send(&mut self, data: &[u8]) {
+    /// Queue something for the driver to write.
+    fn queue(&mut self, push: impl FnOnce(&mut ByteQueue)) {
         if !self.open || self.closing {
             return;
         }
-        {
-            let mut q = self.queues.lock().unwrap();
-            q.out.extend_from_slice(data);
-        }
+        push(&mut self.queues.lock().unwrap().out);
         let _ = self.cmd_tx.send(DriverCmd::StreamWritable {
             stream_id: self.stream_id,
         });
         self.wake();
+    }
+}
+
+impl Endpoint for QuicStreamEndpoint {
+    fn send(&mut self, data: &[u8]) {
+        self.queue(|out| out.push_slice(data));
+    }
+
+    fn send_bytes(&mut self, data: Bytes) {
+        self.queue(|out| out.push_bytes(data));
     }
 
     fn write_room(&self) -> usize {
         if !self.open || self.closing {
             return 0;
         }
-        WRITE_HIGH_WATER.saturating_sub(self.queues.lock().unwrap().out.len())
+        let q = self.queues.lock().unwrap();
+        q.room.saturating_sub(q.out.len())
     }
 
     fn is_open(&self) -> bool {

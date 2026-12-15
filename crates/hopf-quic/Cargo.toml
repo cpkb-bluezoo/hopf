@@ -29,3 +29,13 @@ socket2 = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+
+[[test]]
+name = "write_readiness"
+path = "tests/write_readiness.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "write_memory"
+path = "tests/write_memory.rs"
+required-features = ["integration"]

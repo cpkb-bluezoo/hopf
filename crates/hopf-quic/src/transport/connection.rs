@@ -268,6 +268,8 @@ pub struct Connection {
     conn_data_sent: u64,
     /// The `conn_max_data` a DATA_BLOCKED was last sent for.
     data_blocked_sent_at: Option<u64>,
+    /// The application waits for connection credit.
+    conn_wants_more: bool,
     /// Receive windows and send buffer cap this connection was built with.
     flow: FlowControlLimits,
     /// Connection receive limit advertised to the peer: the current
@@ -472,6 +474,16 @@ struct Sent0Rtt {
     fin: bool,
 }
 
+/// How far the send side of a stream has got.
+pub struct SendProgress {
+    /// Bytes not yet sent for the first time.
+    pub queued: u64,
+    /// The stream has been finished.
+    pub fin: bool,
+    /// Changes whenever the peer is still taking data.
+    pub marker: (u64, u64),
+}
+
 struct StreamState {
     send: SendStream,
     recv: RecvStream,
@@ -616,6 +628,7 @@ impl Connection {
             conn_max_data: 10 * 1024 * 1024,
             conn_data_sent: 0,
             data_blocked_sent_at: None,
+            conn_wants_more: false,
             local_max_data,
             conn_recv_window: flow.receive_window,
             conn_window_opened_at: now,
@@ -781,6 +794,7 @@ impl Connection {
             conn_max_data: 10 * 1024 * 1024,
             conn_data_sent: 0,
             data_blocked_sent_at: None,
+            conn_wants_more: false,
             local_max_data,
             conn_recv_window: flow.receive_window,
             conn_window_opened_at: now,
@@ -975,12 +989,11 @@ impl Connection {
     pub fn poll_transmit(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
         self.flush_pending_packets(now);
         let (tx, data) = self.transmits.pop_front()?;
-        buf.clear();
-        buf.extend_from_slice(&data);
+        *buf = data;
         Some(Transmit {
             destination: tx.destination,
             ecn: tx.ecn,
-            size: data.len(),
+            size: buf.len(),
             segment_size: None,
             src_ip: None,
         })
@@ -2509,27 +2522,60 @@ impl Connection {
                 else {
                     break;
                 };
-                if new_data {
-                    self.conn_data_sent += data.len() as u64;
-                    self.send_queued = self.send_queued.saturating_sub(data.len() as u64);
+                // A frame header and its payload, say, are queued apart:
+                // fill the frame from as many pieces as follow on, rather
+                // than sending a packet for each.
+                let mut len = data.len();
+                let mut fin = fin;
+                let mut parts = vec![(offset, data)];
+                while !fin && len < max_chunk {
+                    let Some(st) = self.streams.get_mut(&id) else {
+                        break;
+                    };
+                    if st.send.next_chunk_is_new_data() != new_data
+                        || st.send.next_offset() != offset + len as u64
+                    {
+                        break;
+                    }
+                    let Some((at, more, last)) = st.send.take_chunk(max_chunk - len) else {
+                        break;
+                    };
+                    len += more.len();
+                    fin = last;
+                    parts.push((at, more));
                 }
-                let mut payload = Vec::new();
-                writer::stream(&mut payload, id, offset, &data, fin);
-                let frames = vec![RecoverableFrame::Stream {
-                    id,
-                    offset,
-                    data: data.clone(),
-                    fin,
-                }];
+                if new_data {
+                    self.conn_data_sent += len as u64;
+                    self.send_queued = self.send_queued.saturating_sub(len as u64);
+                }
+                // The data is copied once, into the packet, behind room for
+                // the header, and encrypted where it lies.
+                let headroom = self.short_header_len();
+                let mut payload = Vec::with_capacity(self.max_datagram_size().max(headroom + len + TAG_LEN + 32));
+                payload.resize(headroom, 0);
+                writer::stream_header(&mut payload, id, offset, len, fin);
+                let last = parts.len() - 1;
+                let mut frames = Vec::with_capacity(parts.len());
+                for (i, (at, part)) in parts.iter().enumerate() {
+                    payload.extend_from_slice(part);
+                    frames.push(RecoverableFrame::Stream {
+                        id,
+                        offset: *at,
+                        data: part.clone(),
+                        fin: fin && i == last,
+                    });
+                }
                 self.pacing_charge = true;
-                let queued = self.queue_packet(SpaceId::Data, payload, frames, true, true, now);
+                let queued = self.queue_packet_behind(SpaceId::Data, payload, headroom, frames, true, true, now);
                 self.pacing_charge = false;
                 if !queued {
                     // Congestion blocked after size estimate — put data back
                     // on the retransmit queue: its offsets are allocated,
                     // so the bytes stay counted in `conn_data_sent`.
                     if let Some(st) = self.streams.get_mut(&id) {
-                        st.send.requeue(offset, data, fin);
+                        for (i, (at, part)) in parts.into_iter().enumerate() {
+                            st.send.requeue(at, part, fin && i == last);
+                        }
                     }
                     window_limited = true;
                     break;
@@ -2542,13 +2588,15 @@ impl Connection {
                 {
                     // `queue_packet` has just consumed this packet number.
                     let packet_number = self.space(SpaceId::Data).next_pn - 1;
-                    self.pending_0rtt_retransmit.push(Sent0Rtt {
-                        packet_number,
-                        id,
-                        offset,
-                        data: data.clone(),
-                        fin,
-                    });
+                    for (i, (at, part)) in parts.into_iter().enumerate() {
+                        self.pending_0rtt_retransmit.push(Sent0Rtt {
+                            packet_number,
+                            id,
+                            offset: at,
+                            data: part,
+                            fin: fin && i == last,
+                        });
+                    }
                 }
                 if fin {
                     self.events
@@ -2557,6 +2605,7 @@ impl Connection {
             }
         }
         self.loss.set_app_limited(!window_limited);
+        conn_blocked |= std::mem::take(&mut self.conn_wants_more);
         self.queue_blocked_hints(conn_blocked, now);
         self.release_retiring();
 
@@ -3058,11 +3107,38 @@ self.version,
         self.max_datagram_size().saturating_sub(header + TAG_LEN + frame).max(FLOOR)
     }
 
+    /// The length of a 1-RTT header for the next packet; 0 when data goes as
+    /// 0-RTT, whose header depends on what it carries.
+    fn short_header_len(&self) -> usize {
+        let space = self.space(SpaceId::Data);
+        if space.secrets.is_none() {
+            return 0;
+        }
+        1 + self.rem_cid.len() + pn::encoded_length(space.next_pn, space.largest_acked)
+    }
+
     /// Build and enqueue a protected packet. Returns false if congestion-blocked (Data only).
     fn queue_packet(
         &mut self,
         space: SpaceId,
-        mut payload_frames: Vec<u8>,
+        payload_frames: Vec<u8>,
+        recoverable: Vec<RecoverableFrame>,
+        ack_eliciting: bool,
+        in_flight: bool,
+        now: Instant,
+    ) -> bool {
+        self.queue_packet_behind(space, payload_frames, 0, recoverable, ack_eliciting, in_flight, now)
+    }
+
+    /// [`Self::queue_packet`] for frames that follow `headroom` bytes of
+    /// room in `payload`: when the header is that long it is written there
+    /// and the frames are encrypted in place, without being copied again.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_packet_behind(
+        &mut self,
+        space: SpaceId,
+        mut payload: Vec<u8>,
+        headroom: usize,
         recoverable: Vec<RecoverableFrame>,
         ack_eliciting: bool,
         in_flight: bool,
@@ -3097,10 +3173,11 @@ self.version,
         };
         // Pad with PADDING frames before AEAD, for that or for a GSO batch.
         if let Some(target) = pad_to {
-            self.pad_payload_for_gso(space, pn_len, tag_len, target, &mut payload_frames);
+            // The padding is measured from the start of the frames.
+            self.pad_payload_for_gso(space, pn_len, tag_len, target.saturating_add(headroom), &mut payload);
         }
 
-        let protected_len = payload_frames.len() + tag_len;
+        let protected_len = payload.len() - headroom + tag_len;
         // Rough final size estimate for congestion gating.
         let header_est = match space {
             SpaceId::Data if use_0rtt => 50,
@@ -3166,10 +3243,17 @@ self.version,
             SpaceId::Data => short_header::build(&self.rem_cid, false, false, pn, pn_len),
         };
         let pn_offset = header.len() - pn_len;
-        let mut payload = payload_frames;
-        local_keys.encrypt(pn, &header, &mut payload);
-        let mut packet = header;
-        packet.append(&mut payload);
+        let mut packet = if header.len() == headroom {
+            payload[..headroom].copy_from_slice(&header);
+            local_keys.encrypt_after(pn, &mut payload, headroom);
+            payload
+        } else {
+            payload.drain(..headroom);
+            local_keys.encrypt(pn, &header, &mut payload);
+            let mut packet = header;
+            packet.append(&mut payload);
+            packet
+        };
         local_keys.protect_header(pn_offset, &mut packet, true);
 
         // What goes elsewhere says nothing about the current path (RFC 9000
@@ -3639,23 +3723,87 @@ self.version,
 
     /// Write to a send stream.
     pub fn write_stream(&mut self, id: StreamId, data: &[u8]) -> Result<usize, WriteError> {
+        let n = self.within_send_window(data.len())?;
         let st = self.streams.get_mut(&id).ok_or(WriteError::UnknownStream)?;
-        // The send window caps what is queued but not yet sent, across
-        // all streams: a write past it is cut short like one at the
-        // peer's stream limit.
-        let data = match self.flow.send_window {
-            Some(window) => {
-                let room = usize::try_from(window.saturating_sub(self.send_queued)).unwrap_or(usize::MAX);
-                if room == 0 && !data.is_empty() {
-                    return Err(WriteError::Blocked);
-                }
-                &data[..data.len().min(room)]
-            }
-            None => data,
-        };
-        let n = st.send.write(data).map_err(|_| WriteError::Blocked)?;
+        let n = st.send.write(&data[..n]).map_err(|_| WriteError::Blocked)?;
         self.send_queued += n as u64;
         Ok(n)
+    }
+
+    /// [`Self::write_stream`] without the copy: what is taken of `data` is
+    /// queued by reference.
+    pub fn write_stream_bytes(&mut self, id: StreamId, data: Bytes) -> Result<usize, WriteError> {
+        let n = self.within_send_window(data.len())?;
+        let st = self.streams.get_mut(&id).ok_or(WriteError::UnknownStream)?;
+        let n = st.send.write_bytes(data.slice(..n)).map_err(|_| WriteError::Blocked)?;
+        self.send_queued += n as u64;
+        Ok(n)
+    }
+
+    /// The send window caps what is queued but not yet sent, across all
+    /// streams: a write past it is cut short like one at the peer's stream
+    /// limit.
+    fn within_send_window(&self, len: usize) -> Result<usize, WriteError> {
+        let Some(window) = self.flow.send_window else {
+            return Ok(len);
+        };
+        let room = usize::try_from(window.saturating_sub(self.send_queued)).unwrap_or(usize::MAX);
+        if room == 0 && len > 0 {
+            return Err(WriteError::Blocked);
+        }
+        Ok(len.min(room))
+    }
+
+    /// How much more stream `id` can usefully be given: what every limit in
+    /// force leaves, being the peer's stream and connection credit and the
+    /// send window, and no more than `high_water` waiting to be sent.
+    pub fn send_room(&self, id: StreamId, high_water: usize) -> usize {
+        let Some(send) = self.streams.get(&id).map(|st| &st.send) else {
+            return 0;
+        };
+        if send.fin || send.reset.is_some() {
+            return 0;
+        }
+        let mut room = (high_water as u64)
+            .saturating_sub(send.queued)
+            .min(send.max_data.saturating_sub(send.offset + send.queued))
+            .min(self.conn_max_data.saturating_sub(self.conn_data_sent + self.send_queued));
+        if let Some(window) = self.flow.send_window {
+            room = room.min(window.saturating_sub(self.send_queued));
+        }
+        room as usize
+    }
+
+    /// The application is waiting to send on `id` and has no room: if the
+    /// peer's limits are why, say so to it (STREAM_DATA_BLOCKED or
+    /// DATA_BLOCKED) at the next flush.
+    pub fn note_blocked(&mut self, id: StreamId) {
+        if self.conn_max_data <= self.conn_data_sent + self.send_queued {
+            self.conn_wants_more = true;
+        }
+        if let Some(st) = self.streams.get_mut(&id) {
+            if st.send.max_data <= st.send.offset + st.send.queued {
+                st.send.wants_more = true;
+            }
+        }
+    }
+
+    /// Where stream `id` has got to, for telling a peer that takes nothing
+    /// from one that is slow.
+    pub fn send_progress(&self, id: StreamId) -> Option<SendProgress> {
+        let send = &self.streams.get(&id)?.send;
+        // A stream the peer still allows data on may only be waiting its
+        // turn behind others, so their progress counts for it too.
+        let others = if send.max_data > send.offset {
+            self.conn_data_sent
+        } else {
+            0
+        };
+        Some(SendProgress {
+            queued: send.queued,
+            fin: send.fin,
+            marker: (send.offset, others),
+        })
     }
 
     /// Finish a send stream.
@@ -3839,8 +3987,17 @@ self.version,
 
         let (first_tx, first_data) = self.transmits.pop_front()?;
         let seg = first_data.len();
-        buf.clear();
-        buf.extend_from_slice(&first_data);
+        // A packet that goes by itself is handed over; only a batch is
+        // joined up.
+        let alone = self.transmits.front().is_none_or(|(next_tx, next)| {
+            next_tx.destination != first_tx.destination || next.len() > seg
+        });
+        if alone {
+            *buf = first_data;
+        } else {
+            buf.clear();
+            buf.extend_from_slice(&first_data);
+        }
 
         let mut count = 1usize;
         while count < max_gso {
@@ -5684,6 +5841,39 @@ mod tests {
         assert!(matches!(conn.write_stream(b, &[2; 1]), Err(WriteError::Blocked)));
         assert_eq!(stream_bytes(&drain_frames(&mut conn, now)), 3000);
         assert_eq!(conn.write_stream(b, &[2; 2000]).unwrap(), 2000, "room again once sent");
+    }
+
+    /// A frame header and its payload are queued apart, so as not to be
+    /// joined first, and still go out together.
+    #[test]
+    fn a_header_and_its_payload_queued_apart_leave_as_one_stream_frame() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let id = conn.open_bi().expect("stream");
+        drain_frames(&mut conn, now);
+        conn.write_stream_bytes(id, Bytes::from_static(b"head:")).unwrap();
+        conn.write_stream_bytes(id, Bytes::from_static(b"payload")).unwrap();
+        let packets = drain_frames(&mut conn, now);
+        assert_eq!(count(&packets, |f| matches!(f, Frame::Stream { .. })), 1, "{packets:?}");
+        assert!(
+            carries(&packets, |f| matches!(f, Frame::Stream { data, .. } if data.as_ref() == b"head:payload")),
+            "{packets:?}"
+        );
+    }
+
+    /// Pieces larger than a packet fill each packet across their joins.
+    #[test]
+    fn packets_are_filled_across_the_pieces_queued() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let id = conn.open_bi().expect("stream");
+        drain_frames(&mut conn, now);
+        for _ in 0..6 {
+            conn.write_stream_bytes(id, Bytes::from(vec![7u8; 500])).unwrap();
+        }
+        let packets = drain_frames(&mut conn, now);
+        assert_eq!(stream_bytes(&packets), 3000);
+        assert_eq!(packets.len(), 3, "{packets:?}");
     }
 
     /// A raw NEW_CONNECTION_ID frame (RFC 9000 section 19.15) as a peer
