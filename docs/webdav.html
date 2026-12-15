@@ -210,11 +210,11 @@ WebDavFactory → WebDavHandler (ServerHandler)
 </tr>
 <tr>
 <td>GET / HEAD</td>
-<td>Welcome files, weak ETag and <code>Last-Modified</code>, conditional requests (<code>If-None-Match</code>, <code>If-Modified-Since</code>, <code>If-Match</code>, <code>If-Unmodified-Since</code> answered with 304 or 412), optional <code>Cache-Control</code> via <code>WebDavConfig::cache_control</code></td>
+<td>Welcome files, weak ETag and <code>Last-Modified</code>, conditional requests (<code>If-None-Match</code>, <code>If-Modified-Since</code>, <code>If-Match</code>, <code>If-Unmodified-Since</code> answered with 304 or 412), optional <code>Cache-Control</code> via <code>WebDavConfig::cache_control</code>. A file and a directory index are read a block at a time as the peer takes them, so a download of any size holds one block, and a slow peer does not occupy a storage thread (the index has no <code>Content-Length</code>, so it is chunked on HTTP/1.1)</td>
 </tr>
 <tr>
 <td>PUT</td>
-<td>Create / overwrite (write); honours <code>If-None-Match: *</code> (create-only) and <code>If-Unmodified-Since</code> before truncating the file. <code>If-Match</code> needs a strong ETag, and file ETags are weak, so it always answers 412</td>
+<td>Create / overwrite (write); honours <code>If-None-Match: *</code> (create-only) and <code>If-Unmodified-Since</code> before truncating the file. <code>If-Match</code> needs a strong ETag, and file ETags are weak, so it always answers 412. The body is written to the file on a storage thread, and the client is held back while more than 256 KiB of it waits to be written, so an upload to a slow disk is not queued whole</td>
 </tr>
 <tr>
 <td>DELETE</td>
@@ -222,7 +222,7 @@ WebDavFactory → WebDavHandler (ServerHandler)
 </tr>
 <tr>
 <td>PROPFIND</td>
-<td><code>allprop</code> / <code>propname</code> / <code>prop</code>; Depth 0/1/infinity</td>
+<td><code>allprop</code> / <code>propname</code> / <code>prop</code>; Depth 0/1/infinity. The multistatus is written a block of <code>&lt;response&gt;</code> elements at a time as the peer takes it; only the list of resources, capped by <code>max_tree_entries</code>, is built first</td>
 </tr>
 <tr>
 <td>PROPPATCH</td>

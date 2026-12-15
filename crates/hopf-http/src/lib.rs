@@ -99,8 +99,8 @@ pub use stream::{
     write_request_body, ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWritableCallback,
     ClientWriter, ClientWriterTask,
     ConnectionInfo, DiscardingClientWriter, DiscardingWriter, HttpRole, HttpStream,
-    write_body, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
-    ServerResponseHandle, ServerWriter, WritableCallback,
+    write_body, write_from, BodySource, ProtocolUpgradeHandler, ReadSource, ServerHandler, ServerHandlerFactory,
+    ServerResponseHandle, ServerWriter, SourceEnd, WritableCallback,
 };
 pub use utils::{
     format_http_date, http_date_now, is_chunked_te, is_default_method, is_invalid_te, is_token,

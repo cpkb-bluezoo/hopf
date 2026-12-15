@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,7 +14,7 @@ use hopf_auth::RolePolicy;
 use hopf_core::storage::{StorageError, StorageExecutor};
 use hopf_core::Bytes;
 use hopf_http::auth::AUTHENTICATED_USER;
-use hopf_http::{write_body, Headers};
+use hopf_http::{write_body, write_from, Headers, ReadSource};
 use hopf_http::{
     evaluate_preconditions, EntityTag, Precondition, ServerHandler,
     ServerResponseHandle, ServerWriter, Validators,
@@ -209,25 +209,6 @@ impl WebDavHandler {
     }
 }
 
-/// Hands `chunk` to the response and waits until it has taken all of it, so a
-/// reader faster than the peer holds one chunk and not the whole body.
-/// Returns `false` once the response has gone away.
-fn send_chunk(response: &ServerResponseHandle, chunk: Bytes) -> bool {
-    let (taken, wait) = std::sync::mpsc::channel::<()>();
-    response.execute(move |w| push_chunk(w, chunk, taken));
-    // If the connection closes the task, and with it the sender, is dropped.
-    wait.recv().is_ok()
-}
-
-fn push_chunk(w: &mut dyn ServerWriter, mut chunk: Bytes, taken: std::sync::mpsc::Sender<()>) {
-    w.body_content(&mut chunk);
-    if chunk.is_empty() {
-        let _ = taken.send(());
-    } else {
-        w.on_writable(Box::new(move |w| push_chunk(w, chunk, taken)));
-    }
-}
-
 impl ServerHandler for WebDavHandler {
     fn headers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
         self.method = headers.method().unwrap_or("GET").to_string();
@@ -349,11 +330,21 @@ impl ServerHandler for WebDavHandler {
             return;
         }
         g.queue.push_back(data.to_vec());
+        g.queued += data.len();
+        // The disk is slower than the peer: hold the peer back while a
+        // backlog waits, rather than queueing the whole upload.
+        let hold = g.queued >= PUT_HIGH_WATER && !g.held;
+        if hold {
+            g.held = true;
+        }
         let should_start = g.open_done && !g.draining;
         if should_start {
             g.draining = true;
         }
         drop(g);
+        if hold {
+            response.pause_body();
+        }
         if should_start {
             drain_put_writes(state, Arc::clone(&self.storage), response.response_handle());
         }
@@ -468,6 +459,7 @@ impl WebDavHandler {
         let rh = w.response_handle();
         let conn = rh.conn_handle().clone();
         let rh_fallback = rh.clone();
+        let storage = Arc::clone(&self.storage);
         self.storage.submit_on(
             conn,
             move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -488,15 +480,20 @@ impl WebDavHandler {
                     if let Some(index) = find_welcome(&resolved, &welcome) {
                         target = index;
                     } else {
-                        let html = build_listing(&request_path, &resolved, sidecar_active)?;
+                        let listing = ListingSource::open(&request_path, &resolved, sidecar_active)?;
+                        let end_rh = rh.clone();
+                        let storage = Arc::clone(&storage);
                         rh.execute(move |w| {
                             let mut h = Headers::new();
                             h.status(200);
                             h.set("Content-Type", "text/html; charset=utf-8");
-                            h.set("Content-Length", html.len().to_string());
                             w.headers(h);
                             if is_get {
-                                write_body(w, Bytes::from(html));
+                                w.start_response_body();
+                                write_from(&storage, w, listing, move |w, result| match result {
+                                    Ok(()) => w.end_message(),
+                                    Err(_) => end_rh.conn_handle().close(),
+                                });
                             } else {
                                 w.end_message();
                             }
@@ -556,6 +553,7 @@ impl WebDavHandler {
                     None
                 };
 
+                let end_rh = rh.clone();
                 rh.execute(move |w| {
                     let mut h = Headers::new();
                     h.status(200);
@@ -567,43 +565,29 @@ impl WebDavHandler {
                     h.set("Content-Type", &content_type);
                     h.set("Content-Length", size.to_string());
                     w.headers(h);
-                    if stream_body {
-                        w.start_response_body();
-                    } else {
-                        w.end_message();
+                    match file {
+                        Some(f) => {
+                            w.start_response_body();
+                            // The file is read a block at a time, and a block
+                            // only once the one before it has been taken.
+                            write_from(
+                                &storage,
+                                w,
+                                ReadSource::new(f, FILE_BLOCK),
+                                move |w, result| match result {
+                                    Ok(()) => w.end_message(),
+                                    // Headers (with a Content-Length) already
+                                    // went out - finishing normally would send
+                                    // a truncated body that still claims the
+                                    // original length. Drop the connection
+                                    // instead of corrupting the framing.
+                                    Err(_) => end_rh.conn_handle().close(),
+                                },
+                            );
+                        }
+                        None => w.end_message(),
                     }
                 });
-
-                if let Some(mut f) = file {
-                    let mut buf = vec![0u8; 32 * 1024];
-                    let mut clean = true;
-                    loop {
-                        match f.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                // Wait for the response to take the chunk
-                                // before reading the next.
-                                if !send_chunk(&rh, Bytes::copy_from_slice(&buf[..n])) {
-                                    // The response has gone away.
-                                    return Ok(());
-                                }
-                            }
-                            Err(_) => {
-                                clean = false;
-                                break;
-                            }
-                        }
-                    }
-                    if clean {
-                        rh.execute(|w| w.end_message());
-                    } else {
-                        // Headers (with a Content-Length) already went out —
-                        // finishing normally would send a truncated body
-                        // that still claims the original length. Drop the
-                        // connection instead of corrupting the framing.
-                        rh.conn_handle().close();
-                    }
-                }
                 Ok(())
             },
             move |result| {
@@ -1138,7 +1122,7 @@ impl WebDavHandler {
         let canonical = self.canonical_root.clone();
         let depth = self.depth;
         let request_path = self.request_path.clone();
-        let mut store = self.dead_store.clone();
+        let store = self.dead_store.clone();
         let sidecar_active = store.has_sidecar_root();
         let lock_mgr = Arc::clone(&self.lock_manager);
         let types = self.content_types.clone();
@@ -1149,6 +1133,7 @@ impl WebDavHandler {
         let rh = w.response_handle();
         let rh_for_reject = rh.clone();
         let conn = rh.conn_handle().clone();
+        let storage = Arc::clone(&self.storage);
         self.storage.submit_on(
             conn,
             move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1178,46 +1163,33 @@ impl WebDavHandler {
                         }
                     };
 
-                rh.execute(|writer| {
+                let source = PropfindSource {
+                    resources: resources.into_iter(),
+                    ms: Some(MultistatusWriter::new()),
+                    pf,
+                    types,
+                    lock_mgr,
+                    store,
+                    content_language,
+                    acl_ctx,
+                };
+                let end_rh = rh.clone();
+                let storage = Arc::clone(&storage);
+                rh.execute(move |writer| {
                     let mut h = Headers::new();
                     h.status(207);
                     h.set("Content-Type", CONTENT_TYPE_XML);
                     writer.headers(h);
                     writer.start_response_body();
+                    // Each `<response>` is written as the peer takes the last
+                    // one, on a storage thread that is free while it waits.
+                    write_from(&storage, writer, source, move |w, result| match result {
+                        Ok(()) => w.end_message(),
+                        // The status is out and the document is cut short:
+                        // ending the message would pass it off as whole.
+                        Err(_) => end_rh.conn_handle().close(),
+                    });
                 });
-
-                let mut ms = MultistatusWriter::new();
-                for (rpath, rhref) in resources {
-                    ms.response(&rhref, |r| {
-                        r.propstat("HTTP/1.1 200 OK", |w| {
-                            append_propfind_props(
-                                w,
-                                &pf,
-                                &rpath,
-                                &rhref,
-                                &types,
-                                &lock_mgr,
-                                &mut store,
-                                content_language.as_deref(),
-                                &acl_ctx,
-                            )
-                                .map_err(|c| {
-                                    io::Error::other(format!("propfind {c}"))
-                                })
-                        })
-                    })
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-                    let chunk = ms.take_written();
-                    if !chunk.is_empty() && !send_chunk(&rh, Bytes::from(chunk)) {
-                        // The response has gone away.
-                        return Ok(());
-                    }
-                }
-                let tail = ms.finish();
-                if !tail.is_empty() && !send_chunk(&rh, Bytes::from(tail)) {
-                    return Ok(());
-                }
-                rh.execute(|writer| writer.end_message());
                 Ok(())
             },
             move |result: Result<(), StorageError>| {
@@ -1291,6 +1263,10 @@ struct PutState {
     /// create-dir + `File::create`) has succeeded.
     open_done: bool,
     queue: VecDeque<Vec<u8>>,
+    /// Bytes in `queue`.
+    queued: usize,
+    /// The request body is paused until `queue` has drained.
+    held: bool,
     /// One write in flight at a time — set while a chunk is submitted to
     /// the storage pool, cleared once its callback lands and the queue is
     /// empty.
@@ -1318,10 +1294,17 @@ fn drain_put_writes(
     storage: Arc<StorageExecutor>,
     rh: ServerResponseHandle,
 ) {
-    let chunk = {
+    let (chunk, resume) = {
         let mut g = state.lock().unwrap();
         match g.queue.pop_front() {
-            Some(c) => c,
+            Some(c) => {
+                g.queued -= c.len();
+                let resume = g.held && g.queued <= PUT_LOW_WATER;
+                if resume {
+                    g.held = false;
+                }
+                (c, resume)
+            }
             None => {
                 g.draining = false;
                 if g.finished && !g.done {
@@ -1333,6 +1316,9 @@ fn drain_put_writes(
             }
         }
     };
+    if resume {
+        rh.resume_body();
+    }
     let op_state = Arc::clone(&state);
     let cb_state = Arc::clone(&state);
     let cb_storage = Arc::clone(&storage);
@@ -1364,6 +1350,55 @@ fn drain_put_writes(
     );
 }
 
+/// A 207 body, produced a few `<response>` elements at a time as it is asked
+/// for.
+struct PropfindSource {
+    resources: std::vec::IntoIter<(PathBuf, String)>,
+    /// `None` once the closing tag has been given.
+    ms: Option<MultistatusWriter>,
+    pf: crate::parser::PropfindRequest,
+    types: HashMap<String, String>,
+    lock_mgr: Arc<WebDavLockManager>,
+    store: DeadPropertyStore,
+    content_language: Option<String>,
+    acl_ctx: AclContext,
+}
+
+impl hopf_http::BodySource for PropfindSource {
+    fn next_block(&mut self) -> io::Result<Option<Bytes>> {
+        let Some(ms) = self.ms.as_mut() else {
+            return Ok(None);
+        };
+        let mut block = Vec::new();
+        while block.len() < FILE_BLOCK {
+            let Some((rpath, rhref)) = self.resources.next() else {
+                let tail = self.ms.take().expect("checked above").finish();
+                block.extend_from_slice(&tail);
+                return Ok(Some(Bytes::from(block)));
+            };
+            let (pf, types, lock_mgr, store) =
+                (&self.pf, &self.types, &self.lock_mgr, &mut self.store);
+            let (language, acl) = (self.content_language.as_deref(), &self.acl_ctx);
+            ms.response(&rhref, |r| {
+                r.propstat("HTTP/1.1 200 OK", |w| {
+                    append_propfind_props(w, pf, &rpath, &rhref, types, lock_mgr, store, language, acl)
+                        .map_err(|c| io::Error::other(format!("propfind {c}")))
+                })
+            })?;
+            block.extend_from_slice(&ms.take_written());
+        }
+        Ok(Some(Bytes::from(block)))
+    }
+}
+
+/// An upload is held back once this much of it waits to be written, and let
+/// go again once the backlog is down to `PUT_LOW_WATER`.
+const PUT_HIGH_WATER: usize = 256 * 1024;
+const PUT_LOW_WATER: usize = 64 * 1024;
+
+/// How much of a file is read at a time to serve it.
+const FILE_BLOCK: usize = 64 * 1024;
+
 fn find_welcome(dir: &Path, names: &[String]) -> Option<PathBuf> {
     for name in names {
         let p = dir.join(name);
@@ -1374,35 +1409,62 @@ fn find_welcome(dir: &Path, names: &[String]) -> Option<PathBuf> {
     None
 }
 
-fn build_listing(
-    request_path: &str,
-    dir: &Path,
+/// An HTML index of a directory, produced a block of entries at a time as it
+/// is asked for, so a directory of any size is listed in constant memory.
+struct ListingSource {
+    request_path: String,
+    entries: Option<fs::ReadDir>,
     sidecar_active: bool,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut html = format!(
-        "<!DOCTYPE html><html><head><title>Index of {}</title></head><body><h1>Index of {}</h1><ul>",
-        html_escape(request_path),
-        html_escape(request_path)
-    );
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !sidecar_active && is_sidecar_name(&name) {
-            continue;
-        }
-        let href = if request_path.ends_with('/') {
-            format!("{}{}", request_path, name)
-        } else {
-            format!("{}/{}", request_path, name)
-        };
-        html.push_str("<li><a href=\"");
-        html.push_str(&html_escape(&href));
-        html.push_str("\">");
-        html.push_str(&html_escape(&name));
-        html.push_str("</a></li>");
+    started: bool,
+}
+
+impl ListingSource {
+    fn open(request_path: &str, dir: &Path, sidecar_active: bool) -> io::Result<Self> {
+        Ok(Self {
+            request_path: request_path.to_string(),
+            entries: Some(fs::read_dir(dir)?),
+            sidecar_active,
+            started: false,
+        })
     }
-    html.push_str("</ul></body></html>");
-    Ok(html.into_bytes())
+}
+
+impl hopf_http::BodySource for ListingSource {
+    fn next_block(&mut self) -> io::Result<Option<Bytes>> {
+        let Some(entries) = self.entries.as_mut() else {
+            return Ok(None);
+        };
+        let mut html = String::new();
+        if !self.started {
+            self.started = true;
+            let escaped = html_escape(&self.request_path);
+            html.push_str(&format!(
+                "<!DOCTYPE html><html><head><title>Index of {escaped}</title></head><body><h1>Index of {escaped}</h1><ul>"
+            ));
+        }
+        while html.len() < FILE_BLOCK {
+            let Some(entry) = entries.next() else {
+                html.push_str("</ul></body></html>");
+                self.entries = None;
+                break;
+            };
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !self.sidecar_active && is_sidecar_name(&name) {
+                continue;
+            }
+            let href = if self.request_path.ends_with('/') {
+                format!("{}{}", self.request_path, name)
+            } else {
+                format!("{}/{}", self.request_path, name)
+            };
+            html.push_str("<li><a href=\"");
+            html.push_str(&html_escape(&href));
+            html.push_str("\">");
+            html.push_str(&html_escape(&name));
+            html.push_str("</a></li>");
+        }
+        Ok(Some(Bytes::from(html.into_bytes())))
+    }
 }
 
 fn html_escape(s: &str) -> String {
@@ -1929,9 +1991,14 @@ mod tests {
             html_escape(r#"a&b<c>d"e'f"#),
             "a&amp;b&lt;c&gt;d&quot;e&#39;f"
         );
-        let listing = build_listing("/dir", Path::new("."), false).unwrap();
+        let mut source = ListingSource::open("/dir<script>", Path::new("."), false).unwrap();
+        let mut listing = Vec::new();
+        while let Some(block) = hopf_http::BodySource::next_block(&mut source).unwrap() {
+            listing.extend_from_slice(&block);
+        }
         let s = String::from_utf8(listing).unwrap();
-        assert!(s.contains("Index of /dir"));
+        assert!(s.contains("Index of /dir&lt;script&gt;"));
         assert!(!s.contains("Index of /dir<script"));
+        assert!(s.ends_with("</ul></body></html>"));
     }
 }

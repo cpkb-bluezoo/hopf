@@ -2872,3 +2872,110 @@ fn h1_fetch_sees_a_response_sent_during_the_upload() {
 fn h2_fetch_sees_a_response_sent_during_the_upload() {
     fetch_sees_an_early_response(true);
 }
+
+// ---------------------------------------------------------------------------
+// A body written from a source that blocks
+// ---------------------------------------------------------------------------
+
+/// A source of `blocks` blocks of 16 KiB that counts how many were asked for.
+struct CountedSource {
+    left: usize,
+    produced: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::BodySource for CountedSource {
+    fn next_block(&mut self) -> io::Result<Option<Bytes>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.left -= 1;
+        self.produced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(Bytes::from(vec![9u8; 16 * 1024])))
+    }
+}
+
+struct SourceHandler {
+    storage: Arc<hopf_core::StorageExecutor>,
+    blocks: usize,
+    produced: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ServerHandler for SourceHandler {
+    fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+        let mut h = Headers::new();
+        h.status(200);
+        h.set("content-length", (self.blocks * 16 * 1024).to_string());
+        response.headers(h);
+        response.start_response_body();
+        crate::write_from(
+            &self.storage,
+            response,
+            CountedSource { left: self.blocks, produced: Arc::clone(&self.produced) },
+            |w, result| {
+                assert!(result.is_ok());
+                w.end_message();
+            },
+        );
+    }
+    fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
+}
+
+struct SourceFactory {
+    storage: Arc<hopf_core::StorageExecutor>,
+    blocks: usize,
+    produced: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ServerHandlerFactory for SourceFactory {
+    fn create_handler(&self) -> Box<dyn ServerHandler> {
+        Box::new(SourceHandler {
+            storage: Arc::clone(&self.storage),
+            blocks: self.blocks,
+            produced: Arc::clone(&self.produced),
+        })
+    }
+}
+
+/// A source is read as the peer takes the body, not ahead of it: while the
+/// client does not read at all, only what the sockets hold has been read
+/// from the source, and the body still arrives whole once it does.
+#[test]
+fn a_body_source_is_read_only_as_fast_as_the_peer_takes_it() {
+    use std::sync::atomic::Ordering;
+
+    const BLOCKS: usize = 4096; // 64 MiB
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+    let produced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let factory: Arc<dyn ServerHandlerFactory> = Arc::new(SourceFactory {
+        storage: Arc::new(hopf_core::StorageExecutor::new(hopf_core::StorageConfig::default())),
+        blocks: BLOCKS,
+        produced: Arc::clone(&produced),
+    });
+    let (addr, _) = rt
+        .add_tcp_listener(TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+            Box::new(CleartextHttpEndpoint::new(Arc::clone(&factory), HttpLimits::default()))
+                as Box<dyn ProtocolHandler>
+        }))
+        .unwrap();
+
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    // Read nothing for a while.
+    std::thread::sleep(Duration::from_millis(500));
+    let ahead = produced.load(Ordering::SeqCst) * 16 * 1024;
+    assert!(
+        ahead < 16 * 1024 * 1024,
+        "{} KiB read from the source before the peer took any of it",
+        ahead / 1024
+    );
+    assert!(ahead > 0, "the source was not read at all");
+
+    let mut got = Vec::new();
+    client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    client.read_to_end(&mut got).unwrap();
+    let head_end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(got.len() - head_end, BLOCKS * 16 * 1024);
+    assert_eq!(produced.load(Ordering::SeqCst), BLOCKS);
+}

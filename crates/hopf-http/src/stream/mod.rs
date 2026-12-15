@@ -8,11 +8,13 @@
 
 mod client;
 mod server;
+mod source;
 
 pub use client::{write_request_body, ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWritableCallback, ClientWriter, ClientWriterTask, DiscardingClientWriter};
 pub use server::{
     ConnectionInfo, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
     ServerResponseHandle, ServerWriter, DiscardingWriter, WritableCallback, write_body};
+pub use source::{write_from, BodySource, ReadSource, SourceEnd};
 pub(crate) use server::ResponseControl;
 
 /// How this peer participates in an HTTP request/response exchange.
