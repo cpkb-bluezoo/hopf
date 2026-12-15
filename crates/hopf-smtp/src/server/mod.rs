@@ -27,7 +27,7 @@ pub use delivery::{
     parse_mail_from_arg, parse_rcpt_to_arg, BodyType, DeliverBy, DeliveryRequirements, DsnNotify,
     DsnRecipientParams, DsnReturn, MailFromParse, ParamParseError,
 };
-pub use dsn::{DeliveryStatusNotification, DsnAction, DsnRecipientReport};
+pub use dsn::{DeliveryStatusNotification, DsnAction, DsnOriginal, DsnRecipientReport};
 pub use handler::{
     AcceptAllSmtpHandler, AcceptAllSmtpHandlerFactory, AuthenticateState, ConnectedState,
     DeferredDelivery, HelloHandler, HelloState, MailFromHandler, MailFromState, MessageDataHandler,

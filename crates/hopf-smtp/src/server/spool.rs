@@ -37,6 +37,12 @@ use rmimeparser::EmailAddress;
 
 use crate::server::pipeline::SmtpPipeline;
 
+/// How much may wait to be written before the client is held back, and how
+/// little must wait before it is let go on. A client that sends faster than
+/// the disk writes is slowed by flow control, not by memory.
+const BACKLOG_HIGH: usize = 256 * 1024;
+const BACKLOG_LOW: usize = 64 * 1024;
+
 /// Shared, mutex-guarded spool state — separate from [`SpoolPipeline`]
 /// itself so the storage-pool write callback (which only ever gets a
 /// cloned `Arc`, never `&mut SpoolPipeline`) can safely reach it.
@@ -45,6 +51,11 @@ struct SpoolState {
     path: Option<PathBuf>,
     error: Option<String>,
     queue: VecDeque<Vec<u8>>,
+    /// Bytes waiting in `queue`.
+    queued: usize,
+    /// The connection is not being read, because more is waiting to be
+    /// written than the disk has kept up with.
+    paused: bool,
     /// One write in flight at a time — set while a chunk is submitted to
     /// the storage pool, cleared once its callback lands and the queue is
     /// empty.
@@ -67,6 +78,8 @@ impl SpoolPipeline {
                 path: None,
                 error: None,
                 queue: VecDeque::new(),
+                queued: 0,
+                paused: false,
                 draining: false,
             })),
             runtime,
@@ -95,7 +108,10 @@ fn drain_next(state: Arc<Mutex<SpoolState>>, runtime: Arc<Runtime>, handle: Conn
     let chunk = {
         let mut g = state.lock().unwrap();
         match g.queue.pop_front() {
-            Some(c) => c,
+            Some(c) => {
+                g.queued -= c.len();
+                c
+            }
             None => {
                 g.draining = false;
                 return;
@@ -126,7 +142,15 @@ fn drain_next(state: Arc<Mutex<SpoolState>>, runtime: Arc<Runtime>, handle: Conn
                 if let Err(e) = &result {
                     g.error = Some(e.to_string());
                     g.queue.clear();
+                    g.queued = 0;
                     g.draining = false;
+                }
+                // The disk has caught up: the client goes on. The task is
+                // queued with the lock held, so it cannot overtake the one
+                // that paused the connection.
+                if g.paused && g.queued <= BACKLOG_LOW {
+                    g.paused = false;
+                    cb_handle.with_endpoint(|ep| ep.resume_read());
                 }
             }
             cb_handle.with_endpoint(|ep| {
@@ -152,7 +176,12 @@ impl SmtpPipeline for SpoolPipeline {
         if g.error.is_some() {
             return false;
         }
+        g.queued += chunk.len();
         g.queue.push_back(chunk.to_vec());
+        if !g.paused && g.queued > BACKLOG_HIGH {
+            g.paused = true;
+            self.handle.with_endpoint(|ep| ep.pause_read());
+        }
         let should_start = !g.draining;
         if should_start {
             g.draining = true;
@@ -173,6 +202,11 @@ impl SmtpPipeline for SpoolPipeline {
     fn reset(&mut self) {
         let mut g = self.state.lock().unwrap();
         g.queue.clear();
+        g.queued = 0;
+        if g.paused {
+            g.paused = false;
+            self.handle.with_endpoint(|ep| ep.resume_read());
+        }
         g.draining = false;
         g.file = None;
         g.error = None;
@@ -189,7 +223,7 @@ impl SmtpPipeline for SpoolPipeline {
     }
 }
 
-fn unique_spool_path() -> PathBuf {
+pub(crate) fn unique_spool_path() -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -266,6 +300,54 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"one-two-three");
         pipeline.reset();
         assert!(!path.exists(), "reset must remove the spool file");
+    }
+
+    /// A client that sends faster than the disk writes is held back: the
+    /// connection stops being read once 256 KiB waits, and is read again when
+    /// the writes have caught up.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_backlog_of_writes_holds_the_client_back_until_the_disk_catches_up() {
+        use hopf_core::testing::Peer;
+        use hopf_core::storage::StorageConfig;
+        use hopf_core::{Endpoint, NopHandler};
+
+        let rt = Arc::new(
+            Runtime::start(RuntimeConfig {
+                storage: StorageConfig { threads: 1, queue_capacity: 64 },
+                ..RuntimeConfig::default()
+            })
+            .unwrap(),
+        );
+        let mut peer = Peer::connect(NopHandler, |_| false);
+        let handle = peer.endpoint().handle();
+        // The only storage thread is kept busy, so nothing is written.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        rt.storage().submit_on(
+            handle.clone(),
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                let _ = gate.recv();
+                Ok(())
+            },
+            |_| {},
+        );
+        let mut pipeline = SpoolPipeline::new(Arc::clone(&rt), handle);
+        for _ in 0..3 {
+            assert!(pipeline.message_content(&[b'x'; 64 * 1024]));
+        }
+        peer.pump();
+        assert!(!peer.is_read_paused(), "128 KiB waiting is not yet a backlog");
+        assert!(pipeline.message_content(&[b'x'; 192 * 1024]));
+        peer.pump();
+        assert!(peer.is_read_paused(), "320 KiB waiting must hold the client back");
+
+        release.send(()).unwrap();
+        wait_drained(&pipeline, 5000);
+        peer.pump();
+        assert!(!peer.is_read_paused(), "the client goes on when the writes have caught up");
+        let path = pipeline.path().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 384 * 1024);
+        pipeline.reset();
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub use server::{
     parse_mail_from_arg, parse_rcpt_to_arg, reply, reply_ehlo, reply_enhanced, reply_multiline,
     AcceptAllSmtpHandler, AcceptAllSmtpHandlerFactory, AuthenticateState, BdatAccumulator,
     BodyType, ConnectedState, DataDotState, DeferredDelivery, DeliverBy, DeliveryRequirements,
-    DeliveryStatusNotification, DiscardPipeline, DotUnstuffer, DsnAction, DsnNotify,
+    DeliveryStatusNotification, DiscardPipeline, DotUnstuffer, DsnAction, DsnNotify, DsnOriginal,
     DsnRecipientParams, DsnRecipientReport, DsnReturn, HelloHandler,
     HelloState, LocalDeliveryHandler, LocalDeliveryHandlerFactory, LocalDeliveryService,
     MailFromHandler, MailFromParse, MailFromState, MessageDataHandler,

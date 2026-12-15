@@ -35,7 +35,7 @@ use crate::client::{
     smtp_retry_policy, MailFromParams, SmtpClient, SmtpClientTimeouts, SmtpSend, SmtpSendOutcome,
 };
 use crate::server::delivery::{DeliveryRequirements, DsnRecipientParams};
-use crate::server::dsn::{orcpt_field, DeliveryStatusNotification, DsnAction, DsnRecipientReport};
+use crate::server::dsn::{orcpt_field, DeliveryStatusNotification, DsnAction, DsnOriginal, DsnRecipientReport};
 
 use super::dane;
 use super::queue::{QueuedMessage, QueuedRecipient, RecipientStatus, RelayQueue};
@@ -449,7 +449,7 @@ impl RelayEngine {
         self.runtime.storage().submit_on(
             handle,
             move || -> Result<Option<QueuedMessage>, Box<dyn std::error::Error + Send + Sync>> {
-                let original = spool.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+                let original = spool.clone().map(DsnOriginal::File).unwrap_or_default();
                 let notice = match &sender {
                     Some(sender) if !reports.is_empty() => job_engine.enqueue_dsn(sender, &delivery, reports, original),
                     _ => Ok(None),
@@ -474,17 +474,14 @@ impl RelayEngine {
         sender: &str,
         delivery: &DeliveryRequirements,
         reports: Vec<DsnRecipientReport>,
-        original: Vec<u8>,
+        original: DsnOriginal,
     ) -> io::Result<Option<QueuedMessage>> {
-        let Some(bytes) = (DeliveryStatusNotification {
+        let dsn = DeliveryStatusNotification {
             reporting_mta: self.hostname.clone(),
             reverse_path: Some(parse_address(sender)),
             delivery: delivery.clone(),
             recipients: reports,
             original_message: original,
-        })
-        .render() else {
-            return Ok(None);
         };
         let now = SystemTime::now();
         let notice = QueuedMessage {
@@ -497,7 +494,25 @@ impl RelayEngine {
             recipients: vec![QueuedRecipient::new(sender, DsnRecipientParams::default(), now)],
         };
         let temp = self.queue.dir().join(format!("{}.dsn.tmp", notice.id));
-        std::fs::write(&temp, bytes)?;
+        // Written as it is rendered, so that a message returned in full is
+        // read from its file and not held in memory.
+        let written = (|| -> io::Result<bool> {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&temp)?);
+            let rendered = dsn.render_to(&mut file)?;
+            std::io::Write::flush(&mut file)?;
+            Ok(rendered)
+        })();
+        match written {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = std::fs::remove_file(&temp);
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e);
+            }
+        }
         if let Err(e) = self.queue.enqueue(&notice, &temp) {
             let _ = std::fs::remove_file(&temp);
             return Err(e);
@@ -574,7 +589,7 @@ impl RelayEngine {
             move || -> Result<Option<QueuedMessage>, Box<dyn std::error::Error + Send + Sync>> {
                 let notice = match (&job_message.sender, reports.is_empty()) {
                     (Some(sender), false) => {
-                        let original = std::fs::read(job_engine.queue.content_path(&job_message.id)).unwrap_or_default();
+                        let original = DsnOriginal::File(job_engine.queue.content_path(&job_message.id));
                         match job_engine.enqueue_dsn(sender, &job_message.delivery, reports, original) {
                             Ok(notice) => notice,
                             Err(e) => {

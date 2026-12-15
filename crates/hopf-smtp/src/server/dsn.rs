@@ -3,6 +3,9 @@
 //! RFC 3461 Delivery Status Notifications for stock SMTP handlers.
 
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rmimeparser::EmailAddress;
@@ -51,6 +54,72 @@ pub struct DsnRecipientReport {
     pub diagnostic: Option<String>,
 }
 
+/// Where the original message of a notification is read from.
+#[derive(Debug, Clone)]
+pub enum DsnOriginal {
+    /// The message itself.
+    Bytes(Vec<u8>),
+    /// A file holding the message, read as the notification is written, so
+    /// that returning a large message in full does not hold it in memory. A
+    /// file that cannot be read is taken as an empty message.
+    File(PathBuf),
+}
+
+impl Default for DsnOriginal {
+    fn default() -> Self {
+        Self::Bytes(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for DsnOriginal {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+/// How much of an original is read to find where its headers end.
+const HEADER_READ_LIMIT: u64 = 64 * 1024;
+
+impl DsnOriginal {
+    fn open(&self) -> Option<Box<dyn Read + '_>> {
+        match self {
+            Self::Bytes(bytes) => Some(Box::new(bytes.as_slice())),
+            Self::File(path) => File::open(path).ok().map(|f| Box::new(f) as Box<dyn Read>),
+        }
+    }
+
+    /// The start of the message, as far as its headers go (up to a limit).
+    fn headers(&self) -> String {
+        let mut prefix = Vec::new();
+        if let Some(reader) = self.open() {
+            let _ = reader.take(HEADER_READ_LIMIT).read_to_end(&mut prefix);
+        }
+        headers_only(&prefix)
+    }
+
+    /// Write the whole message as it is, and say whether it ended with a
+    /// newline.
+    fn copy_to(&self, out: &mut dyn Write) -> io::Result<bool> {
+        let Some(mut reader) = self.open() else {
+            return Ok(false);
+        };
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut last = None;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // What could be read is what is returned.
+                Err(_) => break,
+            };
+            out.write_all(&buf[..n])?;
+            last = Some(buf[n - 1]);
+        }
+        Ok(last == Some(b'\n'))
+    }
+}
+
 /// Inputs for a complete RFC 3461 `multipart/report; report-type=delivery-status`.
 #[derive(Debug, Clone)]
 pub struct DeliveryStatusNotification {
@@ -62,9 +131,9 @@ pub struct DeliveryStatusNotification {
     pub delivery: DeliveryRequirements,
     /// Per-recipient outcomes.
     pub recipients: Vec<DsnRecipientReport>,
-    /// Original message bytes (used when `RET=FULL`); headers-only when
-    /// `RET=HDRS` or REQUIRETLS forces headers (RFC 8689 §4.5).
-    pub original_message: Vec<u8>,
+    /// The original message (all of it when `RET=FULL`; headers-only when
+    /// `RET=HDRS` or REQUIRETLS forces headers, RFC 8689 §4.5).
+    pub original_message: DsnOriginal,
 }
 
 impl DeliveryStatusNotification {
@@ -95,11 +164,25 @@ impl DeliveryStatusNotification {
     }
 
     /// Render a complete RFC 5322 message (headers + body) suitable for
-    /// delivery to the reverse-path.
+    /// delivery to the reverse-path. A notification that returns a large
+    /// original in full is better written with [`Self::render_to`].
     pub fn render(&self) -> Option<Vec<u8>> {
-        let to = self.reverse_path.as_ref()?;
+        let mut bytes = Vec::new();
+        match self.render_to(&mut bytes) {
+            Ok(true) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Write the message [`render`](Self::render) makes to `out`, reading the
+    /// original as it goes. `Ok(false)` if there is nothing to send: no
+    /// reverse-path (a null sender is never answered), or no recipients.
+    pub fn render_to(&self, sink: &mut dyn Write) -> io::Result<bool> {
+        let Some(to) = self.reverse_path.as_ref() else {
+            return Ok(false);
+        };
         if self.recipients.is_empty() {
-            return None;
+            return Ok(false);
         }
 
         let boundary = "----=_hopf-dsn";
@@ -147,20 +230,22 @@ impl DeliveryStatusNotification {
         if ret_full {
             let _ = writeln!(out, "Content-Type: message/rfc822");
             let _ = writeln!(out);
-            out.push_str(&String::from_utf8_lossy(&self.original_message));
-            if !self.original_message.ends_with(b"\n") {
-                let _ = writeln!(out);
+            sink.write_all(out.as_bytes())?;
+            if !self.original_message.copy_to(sink)? {
+                sink.write_all(b"\n")?;
             }
+            out = String::new();
         } else {
             let _ = writeln!(out, "Content-Type: text/rfc822-headers");
             let _ = writeln!(out);
-            out.push_str(&headers_only(&self.original_message));
+            out.push_str(&self.original_message.headers());
             if !out.ends_with('\n') {
                 let _ = writeln!(out);
             }
         }
         let _ = writeln!(out, "--{boundary}--");
-        Some(out.into_bytes())
+        sink.write_all(out.as_bytes())?;
+        Ok(true)
     }
 
     fn human_text(&self) -> String {
@@ -292,7 +377,7 @@ mod tests {
                 action: DsnAction::Failed,
                 diagnostic: Some("mailbox full".into()),
             }],
-            original_message: b"From: a\r\nSubject: hi\r\n\r\nbody\r\n".to_vec(),
+            original_message: b"From: a\r\nSubject: hi\r\n\r\nbody\r\n".to_vec().into(),
         };
         let bytes = dsn.render().unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -313,7 +398,7 @@ mod tests {
                 action,
                 diagnostic: diagnostic.map(Into::into),
             }],
-            original_message: b"Subject: s\r\n\r\nbody\r\n".to_vec(),
+            original_message: b"Subject: s\r\n\r\nbody\r\n".to_vec().into(),
         };
         String::from_utf8(dsn.render().unwrap()).unwrap()
     }
@@ -358,7 +443,7 @@ mod tests {
                 action: DsnAction::Failed,
                 diagnostic: None,
             }],
-            original_message: b"Subject: s\r\n\r\nsecret\r\n".to_vec(),
+            original_message: b"Subject: s\r\n\r\nsecret\r\n".to_vec().into(),
         };
         let rendered = dsn.render().unwrap();
         let text = String::from_utf8_lossy(&rendered);

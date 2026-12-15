@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hopf_core::{ConnHandle, Runtime, StorageError};
@@ -16,7 +16,7 @@ use rmimeparser::EmailAddress;
 
 use crate::client::{MailFromParams, SmtpClient, SmtpClientTimeouts, SmtpSend};
 use crate::server::delivery::{DeliveryRequirements, DsnRecipientParams};
-use crate::server::dsn::{orcpt_field, DeliveryStatusNotification, DsnAction, DsnRecipientReport};
+use crate::server::dsn::{orcpt_field, DeliveryStatusNotification, DsnAction, DsnOriginal, DsnRecipientReport};
 use crate::server::handler::{
     AuthenticateState, ConnectedState, HelloHandler, HelloState, MailFromHandler, MailFromState,
     MessageDataHandler, MessageEndState, MessageStartState, RecipientHandler, RecipientState,
@@ -405,27 +405,22 @@ fn deliver_spooled(
     };
     if !reports.is_empty() {
         if let Some(sender) = sender {
-            let original = spool_path
-                .and_then(|p| std::fs::read(p).ok())
-                .unwrap_or_default();
             let dsn = DeliveryStatusNotification {
                 reporting_mta: hostname.into(),
                 reverse_path: Some(sender.clone()),
                 delivery: delivery.clone(),
                 recipients: reports,
-                original_message: original,
+                original_message: spool_path.map(|p| DsnOriginal::File(p.to_path_buf())).unwrap_or_default(),
             };
-            if let Some(bytes) = dsn.render() {
-                deliver_dsn_to_reverse_path(
-                    factory,
-                    sender,
-                    &bytes,
-                    local_domain,
-                    hostname,
-                    runtime,
-                    delivery.is_require_tls(),
-                );
-            }
+            deliver_dsn_to_reverse_path(
+                factory,
+                sender,
+                &dsn,
+                local_domain,
+                hostname,
+                runtime,
+                delivery.is_require_tls(),
+            );
         }
     }
 
@@ -439,22 +434,50 @@ fn deliver_spooled(
     }
 }
 
-/// Deliver a rendered DSN: local reverse-path → APPEND; otherwise MX relay.
+/// A notification written to a file, which is removed when this is dropped.
+struct DsnFile(PathBuf);
+
+impl DsnFile {
+    /// Render `dsn` to a new file as it is read, so that a message returned
+    /// in full is never held in memory. `None` if there is nothing to send.
+    fn render(dsn: &DeliveryStatusNotification) -> Option<Self> {
+        let path = crate::server::spool::unique_spool_path();
+        let file = Self(path);
+        let written = (|| -> std::io::Result<bool> {
+            let mut out = std::io::BufWriter::new(File::create(&file.0)?);
+            let rendered = dsn.render_to(&mut out)?;
+            std::io::Write::flush(&mut out)?;
+            Ok(rendered)
+        })();
+        matches!(written, Ok(true)).then_some(file)
+    }
+}
+
+impl Drop for DsnFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Deliver a DSN: local reverse-path → APPEND; otherwise MX relay.
 fn deliver_dsn_to_reverse_path(
     factory: &dyn MailboxFactory,
     reverse_path: &EmailAddress,
-    message: &[u8],
+    dsn: &DeliveryStatusNotification,
     local_domain: &str,
     hostname: &str,
     runtime: &Arc<Runtime>,
     require_tls: bool,
 ) {
+    let Some(message) = DsnFile::render(dsn) else {
+        return;
+    };
     if let Some(username) = local_recipient_username(
         reverse_path.local_part(),
         reverse_path.domain(),
         local_domain,
     ) {
-        let _ = append_bytes_to_mailbox(factory, &username, message);
+        let _ = deliver_to_mailbox_streaming(factory, &username, Some(&message.0), &BTreeSet::new(), &[]);
         return;
     }
 
@@ -471,25 +494,8 @@ fn deliver_dsn_to_reverse_path(
     );
 }
 
-fn append_bytes_to_mailbox(
-    factory: &dyn MailboxFactory,
-    username: &str,
-    message: &[u8],
-) -> hopf_mailbox::MailboxResult<()> {
-    let flags = BTreeSet::<Flag>::new();
-    let mut store = factory.create_store();
-    store.open(username)?;
-    let mut mb = store.open_mailbox("INBOX", false)?;
-    let mut guard = hopf_mailbox::AppendGuard::start(mb.as_mut(), &flags, None)?;
-    guard.append_content(message)?;
-    guard.commit()?;
-    mb.close(false)?;
-    store.close()?;
-    Ok(())
-}
-
 fn send_local_dsn_via_mx(
-    message: &[u8],
+    message: DsnFile,
     reverse_path: &EmailAddress,
     hostname: &str,
     dns: &Arc<DnsResolver>,
@@ -499,7 +505,6 @@ fn send_local_dsn_via_mx(
     let domain = reverse_path.domain().to_ascii_lowercase();
     let to = reverse_path.address();
     let hostname = hostname.to_string();
-    let message = message.to_vec();
     let runtime = Arc::clone(runtime);
     let dns2 = Arc::clone(dns);
     let domain_for_cb = domain.clone();
@@ -528,11 +533,13 @@ fn send_local_dsn_via_mx(
                         return;
                     };
                     let timeouts = SmtpClientTimeouts::default();
-                    let mut body = Some(message);
+                    // The file goes when the send is over, or dropped.
+                    let path = message.0.clone();
                     let mut send = SmtpSend::new(hostname)
                         .mail_from("")
                         .rcpt_to(to)
-                        .message_with(move || body.take());
+                        .message_file(path)
+                        .on_complete(Box::new(move |_| drop(message)));
                     if require_tls {
                         send = send
                             .require_starttls(true)

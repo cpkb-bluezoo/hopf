@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use hopf_auth::{create_client, SaslClient, SaslClientStep, SaslMechanism};
-use hopf_core::{ConnHandle, Endpoint, Runtime, StorageError};
+use hopf_core::{Endpoint, Feed, FeedReader, Runtime, StorageError};
 
 use crate::{BodyType, DsnRecipientParams};
 
@@ -92,6 +92,86 @@ enum PendingDataOutcome {
     /// form, would have the server accept what it has; closing the
     /// connection makes it discard it.
     Abandon(String),
+}
+
+/// The prefix (issue #212) and then the file, opened on the first read, which
+/// is on a storage thread.
+struct PrefixedFile {
+    prefix: Vec<u8>,
+    at: usize,
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Read for PrefixedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.at < self.prefix.len() {
+            let n = buf.len().min(self.prefix.len() - self.at);
+            buf[..n].copy_from_slice(&self.prefix[self.at..self.at + n]);
+            self.at += n;
+            return Ok(n);
+        }
+        if self.file.is_none() {
+            self.file = Some(File::open(&self.path)?);
+        }
+        match self.file.as_mut() {
+            Some(file) => read_some(file, buf),
+            None => Ok(0),
+        }
+    }
+}
+
+/// [`DotStuffer`] as a [`Feed`].
+struct DotStuffFeed(DotStuffer);
+
+impl Feed for DotStuffFeed {
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.0.feed(input, out);
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        self.0.finish(out);
+    }
+}
+
+/// A caller's chunks on their way to the connection, dot-stuffed.
+struct ChunkSend {
+    next_chunk: Box<dyn FnMut() -> Option<Vec<u8>> + Send>,
+    stuffer: DotStuffer,
+}
+
+impl ChunkSend {
+    /// Send chunks while the connection has room. `true` if the message has
+    /// all been sent; otherwise it goes on from the write-ready callback and
+    /// ends the message through `pending_data` when it is done.
+    fn run(mut self, ep: &mut dyn Endpoint, state: Arc<Mutex<SmtpSendState>>) -> bool {
+        let mut out = Vec::with_capacity(8192);
+        loop {
+            if ep.write_room() == 0 {
+                ep.on_write_ready(Some(Box::new(move |ep| {
+                    if self.run(ep, Arc::clone(&state)) {
+                        state.lock().unwrap().pending_data = Some(PendingDataOutcome::EndMessage);
+                        ep.poke_handler();
+                    }
+                })));
+                return false;
+            }
+            out.clear();
+            match (self.next_chunk)() {
+                Some(chunk) => {
+                    self.stuffer.feed(&chunk, &mut out);
+                    ep.send(&out);
+                }
+                None => {
+                    self.stuffer.finish(&mut out);
+                    if !out.is_empty() {
+                        ep.send(&out);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
 }
 
 /// One read, retried if interrupted; 0 is the end of the file.
@@ -1059,80 +1139,43 @@ impl SmtpClientDriver for SmtpSendDriver {
         let source = std::mem::take(&mut self.state.lock().unwrap().message);
         match source {
             MessageSource::Empty | MessageSource::Reading(_) => {}
-            MessageSource::Chunks(mut next_chunk) => {
-                let mut stuffer = DotStuffer::new();
-                let mut out = Vec::with_capacity(8192);
-                while let Some(chunk) = next_chunk() {
-                    out.clear();
-                    stuffer.feed(&chunk, &mut out);
-                    ep.send(&out);
+            MessageSource::Chunks(next_chunk) => {
+                // A caller's chunks go out as the connection has room for
+                // them, not all at once: what is not sent yet waits for the
+                // write-ready callback, and the message is ended from there.
+                let send = ChunkSend { next_chunk, stuffer: DotStuffer::new() };
+                let state = Arc::clone(&self.state);
+                if send.run(ep, state) {
+                    data.end_message();
                 }
-                out.clear();
-                stuffer.finish(&mut out);
-                if !out.is_empty() {
-                    ep.send(&out);
-                }
+                return;
             }
             MessageSource::File(path) => {
-                // Read + dot-stuff the file off the reactor thread (issue
-                // #184) via `submit_streamed`, sending each stuffed chunk
-                // straight to the wire (`h.send()`, bypassing
-                // `write_content`'s own internal buffer — see `DotStuffer`'s
-                // doc comment) so a relay fanning one spooled message out
-                // to several MX hosts never holds the whole message in
-                // memory again per host. `end_message()` needs `data`
-                // (only reachable via `resume_pending_data`, since the
-                // storage callback only has a bare `ConnHandle`), so it
-                // runs there instead of inline below.
+                // The file is read and dot-stuffed off the reactor thread
+                // (issue #184), a block at a time and only once the one
+                // before it has been queued (`send_from`), so a slow server
+                // is read for slowly, no storage thread waits for it, and a
+                // relay fanning one spooled message out to several MX hosts
+                // never holds the whole message in memory again per host.
+                // `end_message()` needs `data`, which is only reachable via
+                // `resume_pending_data`, so it runs there.
                 //
                 // `message_prefix` (issue #212), if set, is fed through the
-                // same `stuffer` first — its own dot-stuffing state must be
-                // continuous across the prefix→file boundary, and since the
-                // whole read is already offloaded here, folding the (small,
-                // already-in-memory) prefix into this same closure costs
-                // nothing extra rather than dot-stuffing it separately on
-                // the reactor thread.
-                let prefix = self.state.lock().unwrap().message_prefix.take();
-                let handle = ep.handle();
-                let handle_for_cb = handle.clone();
-                let state = Arc::clone(&self.state);
-                self.runtime.storage().submit_streamed(
-                    handle,
-                    move |h: &ConnHandle| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-                        let mut file = File::open(&path)?;
-                        let mut stuffer = DotStuffer::new();
-                        if let Some(prefix) = prefix {
-                            let mut out = Vec::with_capacity(prefix.len() + 16);
-                            stuffer.feed(&prefix, &mut out);
-                            h.send(out);
-                        }
-                        let mut buf = [0u8; 8192];
-                        loop {
-                            let n = read_some(&mut file, &mut buf)?;
-                            if n == 0 {
-                                break;
-                            }
-                            let mut out = Vec::with_capacity(n + 16);
-                            stuffer.feed(&buf[..n], &mut out);
-                            h.send(out);
-                        }
-                        let mut out = Vec::new();
-                        stuffer.finish(&mut out);
-                        if !out.is_empty() {
-                            h.send(out);
-                        }
-                        Ok(())
-                    },
-                    move |result: Result<(), StorageError>| {
-                        state.lock().unwrap().pending_data = Some(match result {
-                            Ok(()) => PendingDataOutcome::EndMessage,
-                            Err(e) => PendingDataOutcome::Abandon(format!(
-                                "could not read the message: {e}"
-                            )),
-                        });
-                        handle_for_cb.with_endpoint(|ep| ep.poke_handler());
-                    },
+                // same stuffer first - its dot-stuffing state must be
+                // continuous across the prefix-to-file boundary.
+                let prefix = self.state.lock().unwrap().message_prefix.take().unwrap_or_default();
+                let source = FeedReader::new(
+                    PrefixedFile { prefix, at: 0, path, file: None },
+                    DotStuffFeed(DotStuffer::new()),
                 );
+                let state = Arc::clone(&self.state);
+                self.runtime.storage().send_from(ep, source, move |ep, result| {
+                    state.lock().unwrap().pending_data = Some(match result {
+                        Ok(_) => PendingDataOutcome::EndMessage,
+                        Err(e) => PendingDataOutcome::Abandon(format!("could not read the message: {e}")),
+                    });
+                    ep.poke_handler();
+                });
                 return;
             }
         }
@@ -1284,13 +1327,16 @@ impl SmtpClientDriver for SmtpSendDriver {
 mod tests {
     use super::*;
     use crate::client::endpoint::SmtpClientEndpoint;
-    use hopf_core::{ConnHandleBackend, ProtocolHandler, RuntimeConfig, SecurityInfo, StartTlsError, TimerHandle, WriteReadyCallback};
+    use hopf_core::{ConnHandle, ConnHandleBackend, ProtocolHandler, RuntimeConfig, SecurityInfo, StartTlsError, TimerHandle, WriteReadyCallback};
     use std::time::Duration;
 
     #[derive(Default)]
     struct SharedMockEp {
         sent: Vec<u8>,
         open: bool,
+        /// What the client is waiting to write, run by the test as the peer
+        /// takes what was sent.
+        write_ready: Option<WriteReadyCallback>,
     }
 
     struct MockEndpoint {
@@ -1350,7 +1396,9 @@ mod tests {
         }
         fn pause_read(&mut self) {}
         fn resume_read(&mut self) {}
-        fn on_write_ready(&mut self, _callback: Option<WriteReadyCallback>) {}
+        fn on_write_ready(&mut self, callback: Option<WriteReadyCallback>) {
+            self.shared.lock().unwrap().write_ready = callback;
+        }
         fn execute(&self, task: Box<dyn FnOnce() + Send>) {
             task();
         }
@@ -1374,6 +1422,7 @@ mod tests {
                 shared: Arc::new(Mutex::new(SharedMockEp {
                     sent: Vec::new(),
                     open: true,
+                    write_ready: None,
                 })),
             }
         }
@@ -1400,6 +1449,11 @@ mod tests {
         let mut data = line;
         hopf_core::forward_slice(&mut *client, ep, &mut data);
         for _ in 0..(max_ms / 5).max(1) {
+            // The peer takes what was sent, so what waited for room goes on.
+            let waiting = ep.shared.lock().unwrap().write_ready.take();
+            if let Some(callback) = waiting {
+                callback(&mut *ep);
+            }
             if ready(&ep.sent()) {
                 return;
             }
@@ -1706,6 +1760,10 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
+            let waiting = ep.shared.lock().unwrap().write_ready.take();
+            if let Some(callback) = waiting {
+                callback(&mut ep);
+            }
             let mut empty: &[u8] = &[];
             hopf_core::forward_slice(&mut client, &mut ep, &mut empty);
         }
