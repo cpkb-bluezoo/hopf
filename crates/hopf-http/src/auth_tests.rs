@@ -76,8 +76,8 @@ impl ServerWriter for Out {
     fn response_handle(&self) -> ServerResponseHandle {
         ServerResponseHandle::detached(self.conn_handle())
     }
-    fn pause_request_body(&mut self) {}
-    fn resume_request_body(&mut self) {}
+    fn pause_body(&mut self) {}
+    fn resume_body(&mut self) {}
 }
 
 impl Out {

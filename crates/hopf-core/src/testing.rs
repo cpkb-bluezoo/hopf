@@ -387,6 +387,12 @@ impl<H: ProtocolHandler> Peer<H> {
         self.wire.closed.load(Ordering::Relaxed)
     }
 
+    /// Whether the handler has stopped the connection being read: what the
+    /// peer writes while this is so waits, as it would in the kernel.
+    pub fn is_read_paused(&self) -> bool {
+        self.wire.paused.load(Ordering::Relaxed)
+    }
+
     /// The endpoint, for a test that calls the handler's own methods.
     pub fn endpoint(&mut self) -> &mut TestEndpoint {
         &mut self.endpoint

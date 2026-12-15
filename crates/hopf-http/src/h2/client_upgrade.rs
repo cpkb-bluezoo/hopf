@@ -67,6 +67,12 @@ impl ClientWriter for InjectingWriter<'_> {
     fn trailers(&mut self, headers: Headers) {
         self.inner.trailers(headers);
     }
+    fn pause_body(&mut self) {
+        self.inner.pause_body();
+    }
+    fn resume_body(&mut self) {
+        self.inner.resume_body();
+    }
     fn version(&self) -> crate::version::HttpVersion {
         // Still genuinely H1 wire framing at this point, whatever the
         // outcome of the upgrade attempt — matches `self.inner`'s own,

@@ -72,6 +72,14 @@ impl ClientWriter for PropagatingClientWriter<'_> {
         self.inner.trailers(headers);
     }
 
+    fn pause_body(&mut self) {
+        self.inner.pause_body();
+    }
+
+    fn resume_body(&mut self) {
+        self.inner.resume_body();
+    }
+
     fn version(&self) -> hopf_http::HttpVersion {
         self.inner.version()
     }
@@ -131,6 +139,14 @@ impl ClientWriter for OwnedPropagatingClientWriter<'_> {
         self.inner.trailers(headers);
     }
 
+    fn pause_body(&mut self) {
+        self.inner.pause_body();
+    }
+
+    fn resume_body(&mut self) {
+        self.inner.resume_body();
+    }
+
     fn version(&self) -> hopf_http::HttpVersion {
         self.inner.version()
     }
@@ -150,6 +166,8 @@ mod tests {
     }
 
     impl ClientWriter for Capture {
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
         fn headers(&mut self, headers: Headers) {
             self.headers = Some(headers);
         }
@@ -216,6 +234,8 @@ mod tests {
     }
 
     impl ClientWriter for Calls {
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
         fn headers(&mut self, headers: Headers) {
             self.log.push("headers".into());
             self.headers = Some(headers);

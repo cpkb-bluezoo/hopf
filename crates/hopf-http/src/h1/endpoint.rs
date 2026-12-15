@@ -623,4 +623,65 @@ mod tests {
         assert_eq!(fate.lock().unwrap().failed, [std::io::ErrorKind::UnexpectedEof]);
         assert_eq!(fate.lock().unwrap().completed, 0);
     }
+
+    /// Pauses the response body on each piece and records what it saw.
+    struct PausingResponse {
+        seen: Arc<Mutex<Vec<String>>>,
+        slot: Arc<Mutex<Option<crate::stream::ClientRequestHandle>>>,
+    }
+
+    impl ClientHandler for PausingResponse {
+        fn start(&mut self, request: &mut dyn ClientWriter) {
+            let mut h = Headers::new();
+            h.set(":method", "GET");
+            h.set(":path", "/");
+            h.set("host", "localhost");
+            request.headers(h);
+            request.end_message();
+            *self.slot.lock().unwrap() = Some(request.request_handle());
+        }
+        fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
+        fn response_body_content(&mut self, request: &mut dyn ClientWriter, data: &[u8]) {
+            self.seen.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
+            request.pause_body();
+        }
+        fn response_complete(&mut self, _: &mut dyn ClientWriter) {
+            self.seen.lock().unwrap().push("complete".into());
+        }
+    }
+
+    struct PausingResponseFactory {
+        seen: Arc<Mutex<Vec<String>>>,
+        slot: Arc<Mutex<Option<crate::stream::ClientRequestHandle>>>,
+    }
+
+    impl ClientHandlerFactory for PausingResponseFactory {
+        fn create_handler(&self) -> Box<dyn ClientHandler> {
+            Box::new(PausingResponse { seen: Arc::clone(&self.seen), slot: Arc::clone(&self.slot) })
+        }
+    }
+
+    /// A paused response body stops the connection being read, which is what
+    /// holds the server back through TCP's own window; what it sends meanwhile
+    /// waits, and is delivered once the body is resumed.
+    #[test]
+    fn a_paused_response_body_stops_the_connection_being_read() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot = Arc::new(Mutex::new(None));
+        let factory = Arc::new(PausingResponseFactory { seen: Arc::clone(&seen), slot: Arc::clone(&slot) });
+        let mut peer = Peer::connect(H1Endpoint::client(factory, HttpLimits::default(), false), |_| false);
+        let handle = slot.lock().unwrap().take().expect("start parked the request handle");
+
+        peer.run("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc");
+        assert_eq!(*seen.lock().unwrap(), ["abc"]);
+        assert!(peer.is_read_paused(), "the connection is not read while paused");
+
+        peer.run("def");
+        assert_eq!(*seen.lock().unwrap(), ["abc"], "what follows waits to be read");
+
+        handle.resume_body();
+        peer.pump();
+        assert_eq!(*seen.lock().unwrap(), ["abc", "def", "complete"]);
+        assert!(!peer.is_read_paused(), "reading starts again once the response is over");
+    }
 }

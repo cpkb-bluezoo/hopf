@@ -365,6 +365,8 @@ impl<H: ClientHandler> Driver<H> {
         }
         self.state = ParseState::Done;
         self.settled = true;
+        // The response is over: whatever was holding it back is too.
+        self.control.hold_body(false, false);
     }
 
     /// Validate the completed response header block and decide what follows.
@@ -605,6 +607,9 @@ struct H1RequestShared {
     headers_sent: bool,
     chunked: bool,
     ended: bool,
+    /// The handler has asked for the response body to be held back: the
+    /// connection is not read until it asks for it again.
+    body_paused: bool,
     method: String,
     version: HttpVersion,
 }
@@ -623,6 +628,7 @@ impl H1RequestControl {
                 headers_sent: false,
                 chunked: false,
                 ended: false,
+                body_paused: false,
                 method: String::new(),
                 version: HttpVersion::Http11,
             }),
@@ -781,7 +787,28 @@ impl H1RequestControl {
         for part in parts {
             ep.send_bytes(part);
         }
+        if self.shared.lock().unwrap().body_paused {
+            ep.pause_read();
+        } else {
+            ep.resume_read();
+        }
         self.arm_writable(ep);
+    }
+
+    /// Hold back the response body, or let it come again. The connection
+    /// applies it when it next flushes; `now` applies it at once, for a
+    /// caller that is not inside one of the connection's callbacks.
+    fn hold_body(&self, paused: bool, now: bool) {
+        self.shared.lock().unwrap().body_paused = paused;
+        if now {
+            self.conn_handle().with_endpoint(move |ep| {
+                if paused {
+                    ep.pause_read();
+                } else {
+                    ep.resume_read();
+                }
+            });
+        }
     }
 
     /// Publish the endpoint's room, and if a writer is waiting for more,
@@ -834,6 +861,10 @@ impl H1RequestControl {
                 }));
             }),
         )
+        .with_body_hold({
+            let control = Arc::clone(self);
+            Arc::new(move |paused| control.hold_body(paused, true))
+        })
     }
 }
 
@@ -858,6 +889,14 @@ impl ClientWriter for DeferredRequestWriter {
 
     fn end_message(&mut self) {
         self.control.end_message();
+    }
+
+    fn pause_body(&mut self) {
+        self.control.hold_body(true, false);
+    }
+
+    fn resume_body(&mut self) {
+        self.control.hold_body(false, false);
     }
 
     fn version(&self) -> HttpVersion {
@@ -906,6 +945,14 @@ impl ClientWriter for UaView<'_> {
         }
         *self.pending_upgrade = Some(handler);
         true
+    }
+
+    fn pause_body(&mut self) {
+        self.control.hold_body(true, false);
+    }
+
+    fn resume_body(&mut self) {
+        self.control.hold_body(false, false);
     }
 
     fn version(&self) -> HttpVersion {

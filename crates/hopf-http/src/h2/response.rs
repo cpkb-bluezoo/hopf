@@ -112,8 +112,12 @@ impl H2ResponseControl {
         self.conn.lock().unwrap().clone()
     }
 
-    pub(crate) fn body_paused(&self) -> bool {
-        self.shared.lock().unwrap().body_paused
+    /// The request body is being held back: the handler has paused it and
+    /// the response is not over. Once it is there is nothing left for the
+    /// body to be resumed for, so it flows again.
+    pub(crate) fn body_held(&self) -> bool {
+        let shared = self.shared.lock().unwrap();
+        shared.body_paused && !shared.end_sent
     }
 
     pub(crate) fn take_upgrade(&self) -> Option<Box<dyn ProtocolUpgradeHandler>> {
@@ -155,15 +159,18 @@ impl H2ResponseControl {
         self.conn_handle().poke();
     }
 
-    fn pause_request_body(&self) {
+    fn pause_body(&self) {
         self.shared.lock().unwrap().body_paused = true;
     }
 
-    fn resume_request_body(&self) {
+    fn resume_body(&self) {
         self.shared.lock().unwrap().body_paused = false;
         if let Some(cb) = self.flush.lock().unwrap().clone() {
             cb();
         }
+        // What was held is delivered, and the stream's window opened, on the
+        // connection's next pass: have it run one.
+        self.conn_handle().poke();
     }
 }
 
@@ -193,12 +200,12 @@ impl ResponseControl for ArcH2ResponseControl {
         }));
     }
 
-    fn pause_request_body(&self) {
-        self.inner.pause_request_body();
+    fn pause_body(&self) {
+        self.inner.pause_body();
     }
 
-    fn resume_request_body(&self) {
-        self.inner.resume_request_body();
+    fn resume_body(&self) {
+        self.inner.resume_body();
     }
 }
 
@@ -293,12 +300,12 @@ impl ServerWriter for H2SessionWriter {
         ServerResponseHandle::new(ArcH2ResponseControl::new(Arc::clone(&self.control)))
     }
 
-    fn pause_request_body(&mut self) {
-        self.control.pause_request_body();
+    fn pause_body(&mut self) {
+        self.control.pause_body();
     }
 
-    fn resume_request_body(&mut self) {
-        self.control.resume_request_body();
+    fn resume_body(&mut self) {
+        self.control.resume_body();
     }
 }
 

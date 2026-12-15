@@ -493,12 +493,12 @@ impl ServerWriter for H3Writer {
         ServerResponseHandle::new(ArcH3ResponseControl::new(Arc::clone(&self.control)))
     }
 
-    fn pause_request_body(&mut self) {
-        self.session_writer().pause_request_body();
+    fn pause_body(&mut self) {
+        self.session_writer().pause_body();
     }
 
-    fn resume_request_body(&mut self) {
-        self.session_writer().resume_request_body();
+    fn resume_body(&mut self) {
+        self.session_writer().resume_body();
     }
 }
 
@@ -513,6 +513,9 @@ struct H3RequestStream {
     writer: H3Writer,
     body_started: bool,
     paused_body: Vec<u8>,
+    /// The QUIC stream is not being read because the handler has paused the
+    /// request body: the peer is held back by the stream's flow control.
+    read_held: bool,
     /// The request ended while its body was still held: the handler is told
     /// once the body has been delivered.
     end_held: bool,
@@ -570,6 +573,7 @@ impl H3RequestStream {
             writer: H3Writer::new(stream_id, qpack, peer_state),
             body_started: false,
             paused_body: Vec::new(),
+            read_held: false,
             end_held: false,
             bound: false,
             upgraded: None,
@@ -629,6 +633,7 @@ impl H3RequestStream {
     fn maybe_flush_after_deferred(&mut self, endpoint: &mut dyn Endpoint) {
         self.install_deferred_upgrade();
         self.deliver_paused_body();
+        self.hold_reading(endpoint);
         if self.end_held && (self.paused_body.is_empty() || self.response_complete()) {
             self.end_held = false;
             self.finish_request(endpoint);
@@ -648,6 +653,23 @@ impl H3RequestStream {
             }
         }
         self.writer.flush_if_ready(endpoint);
+    }
+
+    /// While the handler has the request body paused, stop reading the
+    /// stream: QUIC then opens no more of its flow-control window, so the
+    /// peer sends no more than the window it already has. Reading starts
+    /// again once the body is resumed and what was held has been delivered.
+    fn hold_reading(&mut self, endpoint: &mut dyn Endpoint) {
+        // Once the response is complete nothing will resume the body.
+        let done = self.response_complete();
+        let hold = self.writer.control.body_paused() && !done;
+        if hold && !self.read_held {
+            self.read_held = true;
+            endpoint.pause_read();
+        } else if !hold && self.read_held && (done || self.paused_body.is_empty()) {
+            self.read_held = false;
+            endpoint.resume_read();
+        }
     }
 
     fn deliver_request_body(&mut self, payload: &[u8]) {
@@ -711,7 +733,9 @@ impl H3RequestStream {
             return;
         }
         if self.writer.control.body_paused() || !self.paused_body.is_empty() {
-            if !payload.is_empty() {
+            // A response that is complete leaves nothing to resume the body
+            // for: what arrives from then on is dropped, not held.
+            if !payload.is_empty() && !self.response_complete() {
                 self.paused_body.extend_from_slice(payload);
             }
             return;
@@ -2953,6 +2977,8 @@ mod non_incremental_slot_tests {
         sent: Vec<u8>,
         closed: bool,
         pokes: Arc<PokeRecorder>,
+        /// The stream is not being read.
+        read_paused: bool,
     }
     impl RecordingEndpoint {
         fn pokes(&self) -> usize {
@@ -2993,8 +3019,12 @@ mod non_incremental_slot_tests {
         fn start_tls(&mut self) -> Result<(), hopf_core::StartTlsError> {
             unimplemented!("not exercised by these unit tests")
         }
-        fn pause_read(&mut self) {}
-        fn resume_read(&mut self) {}
+        fn pause_read(&mut self) {
+            self.read_paused = true;
+        }
+        fn resume_read(&mut self) {
+            self.read_paused = false;
+        }
         fn on_write_ready(&mut self, _callback: Option<hopf_core::WriteReadyCallback>) {}
         fn execute(&self, _task: Box<dyn FnOnce() + Send>) {
             unimplemented!("not exercised by these unit tests")
@@ -3105,7 +3135,7 @@ mod non_incremental_slot_tests {
     }
 
     /// What a handler holds on to must reach the stream from outside a
-    /// callback: `execute`, `resume_request_body` and `poke` all wake it.
+    /// callback: `execute`, `resume_body` and `poke` all wake it.
     /// `send` stays dropped, as unframed bytes must not go onto the stream.
     #[test]
     fn response_handles_wake_the_stream() {
@@ -3127,8 +3157,8 @@ mod non_incremental_slot_tests {
         let handle = a.writer.response_handle();
         handle.execute(|_| {});
         assert_eq!(a_ep.pokes(), 1, "execute");
-        handle.resume_request_body();
-        assert_eq!(a_ep.pokes(), 2, "resume_request_body");
+        handle.resume_body();
+        assert_eq!(a_ep.pokes(), 2, "resume_body");
         a.writer.conn_handle().poke();
         assert_eq!(a_ep.pokes(), 3, "poke");
         a.writer.conn_handle().send(b"raw".to_vec());
@@ -3144,7 +3174,7 @@ mod non_incremental_slot_tests {
     struct PausingHandler(Arc<Mutex<Vec<String>>>);
     impl ServerHandler for PausingHandler {
         fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
-            response.pause_request_body();
+            response.pause_body();
         }
         fn request_body_content(&mut self, _: &mut dyn ServerWriter, data: &[u8]) {
             self.0.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
@@ -3187,7 +3217,7 @@ mod non_incremental_slot_tests {
         stream.disconnected(&mut endpoint);
         assert!(events.lock().unwrap().is_empty(), "{:?}", events.lock().unwrap());
 
-        stream.writer.response_handle().resume_request_body();
+        stream.writer.response_handle().resume_body();
         hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &[][..]);
         assert_eq!(*events.lock().unwrap(), ["abc", "end", "complete"]);
     }
@@ -3198,11 +3228,38 @@ mod non_incremental_slot_tests {
     fn a_held_body_is_delivered_before_later_data() {
         let events = Arc::default();
         let (mut stream, mut endpoint) = paused_stream(&events);
-        stream.writer.response_handle().resume_request_body();
+        stream.writer.response_handle().resume_body();
         let mut more = Vec::new();
         frame::write_data(&mut more, b"def");
         hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &more[..]);
         assert_eq!(events.lock().unwrap().concat(), "abcdef");
+    }
+
+    /// While the body is paused the QUIC stream is not read, which is what
+    /// keeps the peer to the window it already has; reading starts again,
+    /// after what was held has been delivered, on resume.
+    #[test]
+    fn a_paused_body_stops_the_stream_being_read_until_resumed() {
+        let events = Arc::default();
+        let (mut stream, mut endpoint) = paused_stream(&events);
+        assert!(endpoint.read_paused, "the stream is not read while paused");
+
+        stream.writer.response_handle().resume_body();
+        hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &[][..]);
+        assert_eq!(*events.lock().unwrap(), ["abc"]);
+        assert!(!endpoint.read_paused, "reading starts again");
+    }
+
+    /// A response that completes while the body is paused releases the
+    /// stream: nothing is left to resume it.
+    #[test]
+    fn a_completed_response_releases_a_paused_stream() {
+        let events = Arc::default();
+        let (mut stream, mut endpoint) = paused_stream(&events);
+        assert!(endpoint.read_paused);
+        stream.writer.response_handle().execute(|w| w.end_message());
+        hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &[][..]);
+        assert!(!endpoint.read_paused);
     }
 
     /// Once the response is complete nothing will resume the body, so the

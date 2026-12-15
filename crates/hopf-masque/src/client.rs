@@ -352,6 +352,8 @@ mod tests {
     }
 
     impl ClientWriter for RecordingWriter {
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
         fn headers(&mut self, headers: Headers) {
             self.headers = Some(headers);
         }

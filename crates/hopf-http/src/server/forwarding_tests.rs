@@ -69,8 +69,8 @@ impl ServerWriter for Sink {
     fn response_handle(&self) -> ServerResponseHandle {
         ServerResponseHandle::detached(self.conn_handle())
     }
-    fn pause_request_body(&mut self) {}
-    fn resume_request_body(&mut self) {}
+    fn pause_body(&mut self) {}
+    fn resume_body(&mut self) {}
 }
 
 fn request(authorization: Option<&str>) -> Headers {

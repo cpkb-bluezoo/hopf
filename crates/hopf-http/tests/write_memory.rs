@@ -58,6 +58,9 @@ fn total() -> u64 {
 }
 const BLOCK: u64 = 16 * 1024;
 const PAUSE_EVERY: usize = 64 * 1024;
+/// How long a handler that pauses the body keeps it paused: long enough for
+/// a peer that was not held back to send several MiB.
+const PAUSED_FOR: Duration = Duration::from_millis(5);
 
 /// A block that does not compress: what a pseudo-random generator makes of
 /// `seed`.
@@ -351,6 +354,10 @@ fn http2_response_heap_does_not_grow_with_its_size() {
 struct SlowReader {
     seen: Arc<std::sync::Mutex<(u64, bool)>>,
     since_pause: usize,
+    /// Hold the response body back with `pause_body` instead of sleeping:
+    /// the transport's flow control must then hold the server back.
+    pause: bool,
+    handle: Option<hopf_http::ClientRequestHandle>,
 }
 
 impl ClientHandler for SlowReader {
@@ -361,14 +368,25 @@ impl ClientHandler for SlowReader {
         h.set("host", "localhost");
         request.headers(h);
         request.end_message();
+        self.handle = Some(request.request_handle());
     }
     fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
-    fn response_body_content(&mut self, _: &mut dyn ClientWriter, data: &[u8]) {
+    fn response_body_content(&mut self, request: &mut dyn ClientWriter, data: &[u8]) {
         self.seen.lock().unwrap().0 += data.len() as u64;
         self.since_pause += data.len();
         if self.since_pause >= PAUSE_EVERY {
             self.since_pause = 0;
-            std::thread::sleep(Duration::from_millis(1));
+            if self.pause {
+                request.pause_body();
+                if let Some(handle) = self.handle.clone() {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(PAUSED_FOR);
+                        handle.resume_body();
+                    });
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
     fn response_complete(&mut self, _: &mut dyn ClientWriter) {
@@ -376,11 +394,11 @@ impl ClientHandler for SlowReader {
     }
 }
 
-struct SlowReaderFactory(Arc<std::sync::Mutex<(u64, bool)>>);
+struct SlowReaderFactory(Arc<std::sync::Mutex<(u64, bool)>>, bool);
 
 impl ClientHandlerFactory for SlowReaderFactory {
     fn create_handler(&self) -> Box<dyn ClientHandler> {
-        Box::new(SlowReader { seen: Arc::clone(&self.0), since_pause: 0 })
+        Box::new(SlowReader { seen: Arc::clone(&self.0), since_pause: 0, pause: self.1, handle: None })
     }
 }
 
@@ -407,7 +425,7 @@ fn http3_response_heap_does_not_grow_with_its_size() {
         server.local_addr,
         client_cfg,
         "localhost",
-        Arc::new(SlowReaderFactory(Arc::clone(&seen))),
+        Arc::new(SlowReaderFactory(Arc::clone(&seen), false)),
         HttpLimits::default(),
     )
     .unwrap();
@@ -453,16 +471,28 @@ struct Received {
 struct SlowSink {
     seen: Arc<std::sync::Mutex<Received>>,
     since_pause: usize,
+    /// Hold the request body back with `pause_body` instead of sleeping:
+    /// the transport's flow control must then hold the client back.
+    pause: bool,
 }
 
 impl ServerHandler for SlowSink {
     fn headers(&mut self, _response: &mut dyn ServerWriter, _headers: &Headers) {}
-    fn request_body_content(&mut self, _response: &mut dyn ServerWriter, data: &[u8]) {
+    fn request_body_content(&mut self, response: &mut dyn ServerWriter, data: &[u8]) {
         self.seen.lock().unwrap().bytes += data.len() as u64;
         self.since_pause += data.len();
         if self.since_pause >= PAUSE_EVERY {
             self.since_pause = 0;
-            std::thread::sleep(Duration::from_millis(1));
+            if self.pause {
+                response.pause_body();
+                let handle = response.response_handle();
+                std::thread::spawn(move || {
+                    std::thread::sleep(PAUSED_FOR);
+                    handle.resume_body();
+                });
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
     fn request_complete(&mut self, response: &mut dyn ServerWriter) {
@@ -475,11 +505,11 @@ impl ServerHandler for SlowSink {
     }
 }
 
-struct SlowSinkFactory(Arc<std::sync::Mutex<Received>>);
+struct SlowSinkFactory(Arc<std::sync::Mutex<Received>>, bool);
 
 impl ServerHandlerFactory for SlowSinkFactory {
     fn create_handler(&self) -> Box<dyn ServerHandler> {
-        Box::new(SlowSink { seen: Arc::clone(&self.0), since_pause: 0 })
+        Box::new(SlowSink { seen: Arc::clone(&self.0), since_pause: 0, pause: self.1 })
     }
 }
 
@@ -575,10 +605,10 @@ fn wait_for(out: &Arc<std::sync::Mutex<Outcome>>, seconds: u64) {
 
 /// One upload over cleartext HTTP/1.1 or HTTP/2 to a server that reads it
 /// slowly. Returns the bytes the server saw and the heap the transfer grew.
-fn upload_over_tcp(http2: bool, sized: bool) -> (u64, u64, Outcome) {
+fn upload_over_tcp(http2: bool, sized: bool, pause: bool) -> (u64, u64, Outcome) {
     let rt = Arc::new(Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap());
     let seen = Arc::new(std::sync::Mutex::new(Received::default()));
-    let server: Arc<dyn ServerHandlerFactory> = Arc::new(SlowSinkFactory(Arc::clone(&seen)));
+    let server: Arc<dyn ServerHandlerFactory> = Arc::new(SlowSinkFactory(Arc::clone(&seen), pause));
     let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
         Box::new(CleartextHttpEndpoint::new(Arc::clone(&server), upload_limits()))
             as Box<dyn ProtocolHandler>
@@ -615,7 +645,7 @@ fn upload_over_tcp(http2: bool, sized: bool) -> (u64, u64, Outcome) {
 fn http1_request_heap_does_not_grow_with_its_size() {
     let _alone = alone();
     for sized in [true, false] {
-        let (bytes, grown, outcome) = upload_over_tcp(false, sized);
+        let (bytes, grown, outcome) = upload_over_tcp(false, sized, false);
         println!("h1 request sized={sized}: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
         assert!(outcome.done && outcome.failed.is_none(), "sized={sized}: {:?}", outcome.failed);
         assert_eq!(outcome.status, 200, "sized={sized}");
@@ -632,7 +662,7 @@ fn http1_request_heap_does_not_grow_with_its_size() {
 #[test]
 fn http2_request_heap_does_not_grow_with_its_size() {
     let _alone = alone();
-    let (bytes, grown, outcome) = upload_over_tcp(true, false);
+    let (bytes, grown, outcome) = upload_over_tcp(true, false, false);
     println!("h2 request: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
     assert!(outcome.done && outcome.failed.is_none(), "{:?}", outcome.failed);
     assert_eq!(outcome.status, 200);
@@ -657,7 +687,7 @@ fn http3_request_heap_does_not_grow_with_its_size() {
     let server = listen_h3(
         "127.0.0.1:0".parse().unwrap(),
         server_cfg,
-        Arc::new(SlowSinkFactory(Arc::clone(&seen))),
+        Arc::new(SlowSinkFactory(Arc::clone(&seen), false)),
         upload_limits(),
     )
     .unwrap();
@@ -691,5 +721,176 @@ fn http3_request_heap_does_not_grow_with_its_size() {
         total() / 1024
     );
     drop(o);
+    server.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Holding the body back: pause_body must reach the peer through flow control
+// ---------------------------------------------------------------------------
+
+/// The same uploads, to a server that holds the request body back with
+/// `pause_body` and lets it go from another thread. Nothing then reads the
+/// body for a while, so what holds the client back is the transport's flow
+/// control: HTTP/2 must not open the stream's window again, and HTTP/3 must
+/// stop reading the QUIC stream.
+#[test]
+fn http1_paused_request_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
+    let (bytes, grown, outcome) = upload_over_tcp(false, false, true);
+    println!("h1 paused request: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
+    assert!(outcome.done && outcome.failed.is_none(), "{:?}", outcome.failed);
+    assert_eq!(bytes, total());
+    assert!(grown < 8 * 1024 * 1024, "{} KiB of heap for {} KiB sent", grown / 1024, total() / 1024);
+}
+
+#[test]
+fn http2_paused_request_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
+    let (bytes, grown, outcome) = upload_over_tcp(true, false, true);
+    println!("h2 paused request: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
+    assert!(outcome.done && outcome.failed.is_none(), "{:?}", outcome.failed);
+    assert_eq!(bytes, total());
+    assert!(grown < 8 * 1024 * 1024, "{} KiB of heap for {} KiB sent", grown / 1024, total() / 1024);
+}
+
+#[test]
+fn http3_paused_request_heap_does_not_grow_with_its_size() {
+    use hopf_http::{connect_h3, listen_h3};
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+    let _alone = alone();
+
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Received::default()));
+    let server = listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(SlowSinkFactory(Arc::clone(&seen), true)),
+        upload_limits(),
+    )
+    .unwrap();
+    let out = Arc::new(std::sync::Mutex::new(Outcome::default()));
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let _client = connect_h3(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        Arc::new(UploadFactory { out: Arc::clone(&out), sized: false }),
+        HttpLimits::default(),
+    )
+    .unwrap();
+    wait_for(&out, 60);
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    let bytes = seen.lock().unwrap().bytes;
+    println!("h3 paused request: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
+    let o = out.lock().unwrap();
+    assert!(o.done && o.failed.is_none(), "after {bytes} bytes: {:?}", o.failed);
+    assert_eq!(bytes, total());
+    assert!(grown < 24 * 1024 * 1024, "{} KiB of heap for {} KiB sent", grown / 1024, total() / 1024);
+    drop(o);
+    server.shutdown();
+}
+
+/// One download over cleartext HTTP/1.1 or HTTP/2 to a client that holds the
+/// response body back with `pause_body`. Returns the bytes it saw and the heap
+/// the transfer grew.
+fn paused_download_over_tcp(http2: bool) -> (u64, bool, u64) {
+    let rt = Arc::new(Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap());
+    let server: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized: false, random: false });
+    let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+        Box::new(CleartextHttpEndpoint::new(Arc::clone(&server), HttpLimits::default()))
+            as Box<dyn ProtocolHandler>
+    });
+    let (addr, _) = rt.add_tcp_listener(listener).unwrap();
+
+    let seen = Arc::new(std::sync::Mutex::new((0u64, false)));
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    connect_http(
+        &rt,
+        &addr.ip().to_string(),
+        addr.port(),
+        Arc::new(SlowReaderFactory(Arc::clone(&seen), true)),
+        http2,
+        DialSettings {
+            limits: HttpLimits::default(),
+            timeouts: HttpClientTimeouts::default(),
+            resolver: None,
+        },
+    )
+    .unwrap();
+    for _ in 0..1200 {
+        if seen.lock().unwrap().1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    let (count, done) = *seen.lock().unwrap();
+    if let Ok(rt) = Arc::try_unwrap(rt) {
+        rt.shutdown();
+    }
+    (count, done, grown as u64)
+}
+
+#[test]
+fn http1_paused_response_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
+    let (count, done, grown) = paused_download_over_tcp(false);
+    println!("h1 paused response: {count} bytes, peak heap growth {} KiB", grown / 1024);
+    assert!(done, "only {count} bytes arrived");
+    assert_eq!(count, total());
+    assert!(grown < 8 * 1024 * 1024, "{} KiB of heap for {} KiB sent", grown / 1024, total() / 1024);
+}
+
+#[test]
+fn http2_paused_response_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
+    let (count, done, grown) = paused_download_over_tcp(true);
+    println!("h2 paused response: {count} bytes, peak heap growth {} KiB", grown / 1024);
+    assert!(done, "only {count} bytes arrived");
+    assert_eq!(count, total());
+    assert!(grown < 8 * 1024 * 1024, "{} KiB of heap for {} KiB sent", grown / 1024, total() / 1024);
+}
+
+#[test]
+fn http3_paused_response_heap_does_not_grow_with_its_size() {
+    use hopf_http::{connect_h3, listen_h3};
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+    let _alone = alone();
+
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let server = listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(BigFactory { sized: false, random: false }),
+        HttpLimits::default(),
+    )
+    .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new((0u64, false)));
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let _client = connect_h3(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        Arc::new(SlowReaderFactory(Arc::clone(&seen), true)),
+        HttpLimits::default(),
+    )
+    .unwrap();
+    for _ in 0..1200 {
+        if seen.lock().unwrap().1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (count, done) = *seen.lock().unwrap();
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    println!("h3 paused response: {count} bytes, peak heap growth {} KiB", grown / 1024);
+    assert!(done, "only {count} bytes arrived");
+    assert_eq!(count, total());
+    assert!(grown < 24 * 1024 * 1024, "{} KiB of heap for {} KiB sent", grown / 1024, total() / 1024);
     server.shutdown();
 }

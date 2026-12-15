@@ -925,6 +925,8 @@ mod tests {
     }
 
     impl ClientWriter for MockRequest {
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
         fn headers(&mut self, headers: Headers) {
             self.sent.lock().unwrap().headers = Some(headers);
         }

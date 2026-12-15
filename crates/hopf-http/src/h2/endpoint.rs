@@ -352,12 +352,12 @@ impl ServerWriter for H2StreamWriter {
         ServerResponseHandle::new(ArcH2ResponseControl::new(Arc::clone(&self.control)))
     }
 
-    fn pause_request_body(&mut self) {
-        self.session_writer().pause_request_body();
+    fn pause_body(&mut self) {
+        self.session_writer().pause_body();
     }
 
-    fn resume_request_body(&mut self) {
-        self.session_writer().resume_request_body();
+    fn resume_body(&mut self) {
+        self.session_writer().resume_body();
     }
 }
 
@@ -479,6 +479,8 @@ struct H2ClientRequestShared {
     tunnel: bool,
     /// A tunnel's write-ready callback and the handle it runs through.
     tunnel_ready: Option<(hopf_core::WriteReadyCallback, hopf_core::ConnHandle)>,
+    /// The handler has asked for the response body to be held back.
+    body_paused: bool,
 }
 
 impl Default for H2ClientRequestShared {
@@ -492,6 +494,7 @@ impl Default for H2ClientRequestShared {
             cancel: false,
             tunnel: false,
             tunnel_ready: None,
+            body_paused: false,
         }
     }
 }
@@ -509,8 +512,22 @@ impl H2ClientRequestControl {
         self.conn.lock().unwrap().clone()
     }
 
+    /// Hold back the response body (`true`) or let it come again. A
+    /// resume has the connection look at the stream, to deliver what was
+    /// held and open its window.
+    fn hold_body(&self, paused: bool) {
+        self.shared.lock().unwrap().body_paused = paused;
+        if !paused {
+            if let Some(cb) = self.flush.lock().unwrap().clone() {
+                cb();
+            }
+            self.conn_handle().poke();
+        }
+    }
+
     fn handle(self: &Arc<Self>) -> ClientRequestHandle {
         let control = Arc::clone(self);
+        let held = Arc::clone(self);
         ClientRequestHandle::from_runner(
             self.conn_handle(),
             Arc::new(move |task: ClientWriterTask| {
@@ -526,6 +543,7 @@ impl H2ClientRequestControl {
                 }));
             }),
         )
+        .with_body_hold(Arc::new(move |paused| held.hold_body(paused)))
     }
 }
 
@@ -567,6 +585,12 @@ impl ClientWriter for H2ClientSessionWriter {
         let mut shared = self.control.shared.lock().unwrap();
         shared.cancel = true;
         shared.writable = None;
+    }
+    fn pause_body(&mut self) {
+        self.control.hold_body(true);
+    }
+    fn resume_body(&mut self) {
+        self.control.hold_body(false);
     }
     fn version(&self) -> HttpVersion {
         HttpVersion::Http2
@@ -613,6 +637,14 @@ impl ClientWriter for H2ClientStreamWriter {
         self.writable = None;
     }
 
+    fn pause_body(&mut self) {
+        self.control.hold_body(true);
+    }
+
+    fn resume_body(&mut self) {
+        self.control.hold_body(false);
+    }
+
     fn version(&self) -> HttpVersion {
         HttpVersion::Http2
     }
@@ -626,8 +658,11 @@ impl ClientWriter for H2ClientStreamWriter {
     }
 }
 
-/// No-op [`ClientWriter`] passed to response callbacks (no more outbound data).
-struct NullClientWriter;
+/// [`ClientWriter`] passed to response callbacks: the request is no longer
+/// written through it (use the request handle for that), but the response
+/// body can be held back and released through it. A request that has failed
+/// has no stream to hold back, hence `None`.
+struct NullClientWriter(Option<Arc<H2ClientRequestControl>>);
 
 impl ClientWriter for NullClientWriter {
     fn headers(&mut self, _headers: Headers) {}
@@ -637,6 +672,16 @@ impl ClientWriter for NullClientWriter {
     }
     fn on_writable(&mut self, _callback: ClientWritableCallback) {}
     fn end_message(&mut self) {}
+    fn pause_body(&mut self) {
+        if let Some(control) = &self.0 {
+            control.hold_body(true);
+        }
+    }
+    fn resume_body(&mut self) {
+        if let Some(control) = &self.0 {
+            control.hold_body(false);
+        }
+    }
 
     fn version(&self) -> HttpVersion {
         HttpVersion::Http2
@@ -667,6 +712,8 @@ impl ClientWriter for H2ClientUpgradeWriter<'_> {
     }
     fn on_writable(&mut self, _callback: ClientWritableCallback) {}
     fn end_message(&mut self) {}
+    fn pause_body(&mut self) {}
+    fn resume_body(&mut self) {}
 
     fn upgrade(&mut self, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
         if self.pending.is_some() {
@@ -721,6 +768,11 @@ struct H2ClientStream {
     end_sent: bool,
     /// The server has ended an upgraded stream we still have bytes for.
     remote_ended: bool,
+    /// Response body held back while the handler has paused it: no more
+    /// than the stream's window, since its credit is withheld meanwhile.
+    paused_body: Vec<u8>,
+    /// The response ended while its body was held back.
+    paused_end: bool,
 }
 
 impl H2ClientStream {
@@ -1006,6 +1058,8 @@ impl H2Endpoint {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
         ep
@@ -1101,10 +1155,13 @@ impl H2Endpoint {
         for id in ids {
             if self.client_streams.contains_key(&id) {
                 self.apply_client_deferred_writes(id);
+                self.deliver_paused_client_body(id);
                 continue;
             }
             self.deliver_paused_request_body(id);
             self.flush_one_server_stream(id);
+            // A response that has just ended frees a paused body.
+            self.deliver_paused_request_body(id);
         }
     }
 
@@ -1173,15 +1230,21 @@ impl H2Endpoint {
             }
             return;
         }
-        if stream.writer.control.body_paused() {
-            if !data.is_empty() {
-                stream.paused_body.extend_from_slice(data);
+        // Held back while paused, and delivered in order once it is not:
+        // what is held goes ahead of anything newer.
+        let paused = stream.writer.control.body_held();
+        let held;
+        let (data, end_stream) = if paused || !stream.paused_body.is_empty() || stream.paused_end_stream {
+            stream.paused_body.extend_from_slice(data);
+            stream.paused_end_stream |= end_stream;
+            if paused {
+                return;
             }
-            if end_stream {
-                stream.paused_end_stream = true;
-            }
-            return;
-        }
+            held = std::mem::take(&mut stream.paused_body);
+            (&held[..], std::mem::take(&mut stream.paused_end_stream))
+        } else {
+            (data, end_stream)
+        };
         if !data.is_empty() {
             if !stream.request_body_started {
                 stream.request_body_started = true;
@@ -1202,16 +1265,19 @@ impl H2Endpoint {
         let Some(stream) = self.server_streams.get_mut(&stream_id) else {
             return;
         };
-        if stream.writer.control.body_paused() {
+        if stream.writer.control.body_held() {
             return;
         }
-        let body = std::mem::take(&mut stream.paused_body);
-        let end = stream.paused_end_stream;
-        stream.paused_end_stream = false;
-        if body.is_empty() && !end {
-            return;
+        if !stream.paused_body.is_empty() || stream.paused_end_stream {
+            // Empty and unended: what is held goes out ahead of it.
+            Self::deliver_server_request_body(stream, &[], false);
         }
-        Self::deliver_server_request_body(stream, &body, end);
+        // What the peer sent while it was held back is delivered: its
+        // window can open again.
+        let inc = self.flow.release_stream(stream_id);
+        if inc > 0 {
+            frame::write_window_update(&mut self.out, stream_id, inc);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1430,6 +1496,8 @@ impl H2Endpoint {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
     }
@@ -1512,6 +1580,8 @@ impl H2Endpoint {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
 
@@ -1580,7 +1650,7 @@ impl H2Endpoint {
                 // connection is gone.
                 up.closed();
             } else {
-                stream.handler.request_failed(&mut NullClientWriter, err);
+                stream.handler.request_failed(&mut NullClientWriter(None), err);
             }
         }
     }
@@ -1915,7 +1985,9 @@ impl H2Endpoint {
             headers.add(name, value);
         }
 
-        let mut w = NullClientWriter;
+        let mut w = NullClientWriter(
+            self.client_streams.get(&stream_id).and_then(|s| s.control.clone()),
+        );
         if let Some(stream) = self.client_streams.get_mut(&stream_id) {
             // RFC 9113 §8.1 / RFC 9110 §15.2: a 1xx HEADERS is an interim
             // response — never terminal, never trailers. The real final
@@ -2020,14 +2092,14 @@ impl H2Endpoint {
 
         // Connection-level flow control must still be accounted for even if
         // the stream itself has since closed — the peer already spent these
-        // bytes against the shared connection window.
-        let (conn_upd, stream_upd) = self.flow.on_data_received(stream_id, len);
-        if conn_upd > 0 {
-            frame::write_window_update(&mut self.out, 0, conn_upd);
-        }
-        if stream_upd > 0 {
-            frame::write_window_update(&mut self.out, stream_id, stream_upd);
-        }
+        // bytes against the shared connection window. A request body the
+        // handler is holding back keeps the stream's own window shut, so
+        // the peer cannot send more than that window's worth meanwhile.
+        let held = self.server_streams.get(&stream_id).is_some_and(|s| {
+            s.upgraded.is_none()
+                && (s.writer.control.body_held() || !s.paused_body.is_empty() || s.paused_end_stream)
+        });
+        self.account_received(stream_id, len, held);
 
         if self.stream_state(stream_id) == StreamState::Closed {
             // RFC 9113 §6.1: DATA on a stream that isn't open or
@@ -2116,16 +2188,15 @@ impl H2Endpoint {
         let data = frame::strip_data_payload(payload, flags);
         let len = data.len();
 
-        // Connection-level flow control must still be accounted for even if
-        // the stream itself has since closed — the peer already spent these
-        // bytes against the shared connection window.
-        let (conn_upd, stream_upd) = self.flow.on_data_received(stream_id, len);
-        if conn_upd > 0 {
-            frame::write_window_update(&mut self.out, 0, conn_upd);
-        }
-        if stream_upd > 0 {
-            frame::write_window_update(&mut self.out, stream_id, stream_upd);
-        }
+        // A response body the handler is holding back keeps the stream's
+        // window shut: what is held is no more than that window.
+        let held = self.client_streams.get(&stream_id).is_some_and(|s| {
+            s.upgraded.is_none()
+                && (s.control.as_ref().is_some_and(|c| c.shared.lock().unwrap().body_paused)
+                    || !s.paused_body.is_empty()
+                    || s.paused_end)
+        });
+        self.account_received(stream_id, len, held);
 
         if self.stream_state(stream_id) == StreamState::Closed {
             // RFC 9113 §6.1: DATA on a stream that isn't open or
@@ -2173,22 +2244,85 @@ impl H2Endpoint {
                 return;
             }
 
-            let mut w = NullClientWriter;
-            if !data.is_empty() {
-                if !stream.response_body_started {
-                    stream.response_body_started = true;
-                    stream.handler.start_response_body(&mut w);
-                }
-                stream.handler.response_body_content(&mut w, data);
-            }
-            if end_stream {
-                if stream.response_body_started {
-                    stream.handler.end_response_body(&mut w);
-                }
-                stream.handler.response_complete(&mut w);
+            if Self::deliver_client_response_body(stream, data, end_stream) {
                 self.flow.close_stream(stream_id);
                 self.client_streams.remove(&stream_id);
             }
+        }
+    }
+
+    /// Hand a response body to the handler, or hold it while the handler has
+    /// it paused. What is held is delivered, in order, ahead of anything
+    /// newer once it is resumed. True once the response is complete.
+    fn deliver_client_response_body(stream: &mut H2ClientStream, data: &[u8], end_stream: bool) -> bool {
+        let paused = stream.control.as_ref().is_some_and(|c| c.shared.lock().unwrap().body_paused);
+        let held;
+        let (data, end_stream) = if paused || !stream.paused_body.is_empty() || stream.paused_end {
+            stream.paused_body.extend_from_slice(data);
+            stream.paused_end |= end_stream;
+            if paused {
+                return false;
+            }
+            held = std::mem::take(&mut stream.paused_body);
+            (&held[..], std::mem::take(&mut stream.paused_end))
+        } else {
+            (data, end_stream)
+        };
+        let mut w = NullClientWriter(stream.control.clone());
+        if !data.is_empty() {
+            if !stream.response_body_started {
+                stream.response_body_started = true;
+                stream.handler.start_response_body(&mut w);
+            }
+            stream.handler.response_body_content(&mut w, data);
+        }
+        if end_stream {
+            if stream.response_body_started {
+                stream.handler.end_response_body(&mut w);
+            }
+            stream.handler.response_complete(&mut w);
+        }
+        end_stream
+    }
+
+    /// Account for `len` bytes of DATA received on a stream. A stream whose
+    /// receiver is holding it back is not given its window again.
+    fn account_received(&mut self, stream_id: u32, len: usize, held: bool) {
+        let (conn_upd, stream_upd) = if held {
+            (self.flow.on_data_received_held(stream_id, len), 0)
+        } else {
+            self.flow.on_data_received(stream_id, len)
+        };
+        if conn_upd > 0 {
+            frame::write_window_update(&mut self.out, 0, conn_upd);
+        }
+        if stream_upd > 0 {
+            frame::write_window_update(&mut self.out, stream_id, stream_upd);
+        }
+    }
+
+    /// The handler has resumed a client stream: deliver what was held back
+    /// and open the stream's window again.
+    fn deliver_paused_client_body(&mut self, stream_id: u32) {
+        let Some(stream) = self.client_streams.get_mut(&stream_id) else {
+            return;
+        };
+        if stream.control.as_ref().is_some_and(|c| c.shared.lock().unwrap().body_paused) {
+            return;
+        }
+        let ended = if !stream.paused_body.is_empty() || stream.paused_end {
+            Self::deliver_client_response_body(stream, &[], false)
+        } else {
+            false
+        };
+        if ended {
+            self.flow.close_stream(stream_id);
+            self.client_streams.remove(&stream_id);
+            return;
+        }
+        let inc = self.flow.release_stream(stream_id);
+        if inc > 0 {
+            frame::write_window_update(&mut self.out, stream_id, inc);
         }
     }
 
@@ -2254,7 +2388,7 @@ impl H2Endpoint {
         // `response_complete`), carrying the peer's error code.
         if let Some(mut stream) = self.client_streams.remove(&stream_id) {
             stream.handler.request_failed(
-                &mut NullClientWriter,
+                &mut NullClientWriter(None),
                 &std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     format!("stream reset by peer: RST_STREAM error code {error_code:#x}"),
@@ -2279,7 +2413,7 @@ impl H2Endpoint {
                 .copied()
                 .filter(|id| *id > last_stream_id)
                 .collect();
-            let mut w = NullClientWriter;
+            let mut w = NullClientWriter(None);
             for id in stale {
                 if let Some(mut stream) = self.client_streams.remove(&id) {
                     self.flow.close_stream(id);
@@ -2322,7 +2456,7 @@ impl H2Endpoint {
             }
             if let Some(mut stream) = self.client_streams.remove(&stream_id) {
                 stream.handler.request_failed(
-                    &mut NullClientWriter,
+                    &mut NullClientWriter(None),
                     &std::io::Error::other("stream flow-control window overflow"),
                 );
             }
@@ -3108,6 +3242,8 @@ mod flow_control_tests {
             capsule_parser: crate::capsule::CapsuleParser::new(),
             end_sent: false,
             remote_ended: false,
+            paused_body: Vec::new(),
+            paused_end: false,
         };
         if !body.is_empty() {
             stream.push_body(Bytes::copy_from_slice(body));
@@ -3934,6 +4070,8 @@ mod client_goaway_tests {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
         ep.flow.open_stream(id, crate::h2::flow::INITIAL_WINDOW_SIZE);
@@ -4113,6 +4251,8 @@ mod client_rst_stream_tests {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
         ep.flow.open_stream(id, crate::h2::flow::INITIAL_WINDOW_SIZE);
@@ -4212,6 +4352,8 @@ mod client_connection_specific_header_tests {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
         ep.flow.open_stream(id, crate::h2::flow::INITIAL_WINDOW_SIZE);
@@ -4310,6 +4452,8 @@ mod flow_control_error_tests {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
         ep.flow.open_stream(id, i32::MAX - 5);
@@ -4592,6 +4736,8 @@ mod client_informational_response_tests {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
     }
@@ -4761,6 +4907,8 @@ mod client_upgrade_tests {
                 capsule_parser: crate::capsule::CapsuleParser::new(),
                 end_sent: false,
                 remote_ended: false,
+                paused_body: Vec::new(),
+                paused_end: false,
             },
         );
     }
@@ -5855,5 +6003,184 @@ mod write_backpressure_tests {
         // task-only handle has no endpoint to run it on.
         assert!(control.shared.lock().unwrap().tunnel_ready.is_none());
         assert!(!ran.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod body_pause_tests {
+    use super::*;
+    use crate::stream::{
+        ClientHandler, ClientHandlerFactory, ClientWriter, ServerHandler, ServerHandlerFactory,
+        ServerResponseHandle, ServerWriter,
+    };
+    use std::sync::Mutex;
+
+    fn encode_headers(pairs: &[(&str, &str)]) -> Vec<u8> {
+        super::super::hpack::Encoder::new(4096).encode(pairs.iter().copied())
+    }
+
+    /// `(stream id, increment)` of every WINDOW_UPDATE in `out`.
+    fn window_updates(out: &[u8]) -> Vec<(u32, u32)> {
+        let mut at = 0;
+        let mut found = Vec::new();
+        while at < out.len() {
+            let h = frame::parse_frame_header(&out[at..at + 9]);
+            let end = at + 9 + h.length as usize;
+            if h.ty == frame::TYPE_WINDOW_UPDATE {
+                let p = &out[at + 9..end];
+                found.push((h.stream_id, u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff));
+            }
+            at = end;
+        }
+        found
+    }
+
+    // -- server ---------------------------------------------------------
+
+    /// Pauses the request body after each piece and records what it saw.
+    struct Pauser {
+        seen: Arc<Mutex<Vec<String>>>,
+        handle: Arc<Mutex<Option<ServerResponseHandle>>>,
+    }
+    impl ServerHandler for Pauser {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _: &Headers) {
+            *self.handle.lock().unwrap() = Some(response.response_handle());
+        }
+        fn request_body_content(&mut self, response: &mut dyn ServerWriter, data: &[u8]) {
+            self.seen.lock().unwrap().push(format!("content {}", data.len()));
+            response.pause_body();
+        }
+        fn end_request_body(&mut self, _: &mut dyn ServerWriter) {
+            self.seen.lock().unwrap().push("end".into());
+        }
+        fn request_complete(&mut self, _: &mut dyn ServerWriter) {
+            self.seen.lock().unwrap().push("complete".into());
+        }
+    }
+    struct PauserFactory {
+        seen: Arc<Mutex<Vec<String>>>,
+        handle: Arc<Mutex<Option<ServerResponseHandle>>>,
+    }
+    impl ServerHandlerFactory for PauserFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Pauser { seen: Arc::clone(&self.seen), handle: Arc::clone(&self.handle) })
+        }
+    }
+
+    /// While the request body is paused the stream's window is not opened
+    /// again, whatever the peer sends; the connection's is, so other streams
+    /// go on. What the peer sent is held, in order, and delivered with the
+    /// stream's window once the body is resumed.
+    #[test]
+    fn a_paused_request_body_keeps_the_streams_window_shut() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handle = Arc::new(Mutex::new(None));
+        let mut ep = H2Endpoint::server(
+            Arc::new(PauserFactory { seen: Arc::clone(&seen), handle: Arc::clone(&handle) }),
+            HttpLimits::default(),
+            false,
+        );
+        let block = encode_headers(&[
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/up"),
+            (":authority", "example.test"),
+        ]);
+        ep.process_server_headers_block(1, &block, false);
+
+        // The first piece is delivered, and the handler pauses on it.
+        ep.data_frame(1, 0, &[1u8; 40_000]);
+        assert_eq!(*seen.lock().unwrap(), ["content 40000"]);
+        ep.out.clear();
+
+        // What follows is held. The stream's window is not opened; the
+        // connection's is.
+        ep.data_frame(1, 0, &[2u8; 20_000]);
+        ep.data_frame(1, FLAG_END_STREAM, &[3u8; 20_000]);
+        assert_eq!(*seen.lock().unwrap(), ["content 40000"], "nothing more while paused");
+        let updates = window_updates(&ep.out);
+        assert!(updates.iter().all(|(id, _)| *id == 0), "the stream's window stays shut: {updates:?}");
+        assert!(!updates.is_empty(), "the connection's window is opened for the others");
+        ep.out.clear();
+
+        // Resumed: the held body is delivered in order, and the stream's
+        // window opens.
+        handle.lock().unwrap().as_ref().unwrap().resume_body();
+        ep.drain_deferred_flush();
+        let log = seen.lock().unwrap().clone();
+        assert_eq!(log[..2], ["content 40000", "content 40000"], "{log:?}");
+        assert_eq!(log[2..], ["end", "complete"], "{log:?}");
+        let updates = window_updates(&ep.out);
+        assert!(updates.iter().any(|(id, inc)| *id == 1 && *inc > 0), "{updates:?}");
+    }
+
+    // -- client ---------------------------------------------------------
+
+    struct PausingClient {
+        seen: Arc<Mutex<Vec<String>>>,
+        slot: Arc<Mutex<Option<ClientRequestHandle>>>,
+    }
+    impl ClientHandler for PausingClient {
+        fn start(&mut self, request: &mut dyn ClientWriter) {
+            let mut h = Headers::new();
+            h.set(":method", "GET");
+            h.set(":path", "/");
+            h.set(":scheme", "https");
+            h.set(":authority", "example.test");
+            request.headers(h);
+            request.end_message();
+            *self.slot.lock().unwrap() = Some(request.request_handle());
+        }
+        fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
+        fn response_body_content(&mut self, request: &mut dyn ClientWriter, data: &[u8]) {
+            self.seen.lock().unwrap().push(format!("content {}", data.len()));
+            request.pause_body();
+        }
+        fn response_complete(&mut self, _: &mut dyn ClientWriter) {
+            self.seen.lock().unwrap().push("complete".into());
+        }
+    }
+    struct PausingClientFactory {
+        seen: Arc<Mutex<Vec<String>>>,
+        slot: Arc<Mutex<Option<ClientRequestHandle>>>,
+    }
+    impl ClientHandlerFactory for PausingClientFactory {
+        fn create_handler(&self) -> Box<dyn ClientHandler> {
+            Box::new(PausingClient { seen: Arc::clone(&self.seen), slot: Arc::clone(&self.slot) })
+        }
+    }
+
+    /// The same for a response body: the client's stream window stays shut
+    /// while the handler has the body paused, and what arrived is delivered
+    /// in order, with the window, once it resumes.
+    #[test]
+    fn a_paused_response_body_keeps_the_streams_window_shut() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot = Arc::new(Mutex::new(None));
+        let mut ep = H2Endpoint::client(
+            Arc::new(PausingClientFactory { seen: Arc::clone(&seen), slot: Arc::clone(&slot) }),
+            HttpLimits::default(),
+            false,
+        );
+        ep.start_client_request();
+        let handle = slot.lock().unwrap().take().expect("start parked the request handle");
+        ep.out.clear();
+
+        ep.data_frame(1, 0, &[1u8; 40_000]);
+        assert_eq!(*seen.lock().unwrap(), ["content 40000"]);
+        ep.out.clear();
+
+        ep.data_frame(1, 0, &[2u8; 20_000]);
+        ep.data_frame(1, FLAG_END_STREAM, &[3u8; 20_000]);
+        assert_eq!(*seen.lock().unwrap(), ["content 40000"], "nothing more while paused");
+        let updates = window_updates(&ep.out);
+        assert!(updates.iter().all(|(id, _)| *id == 0), "the stream's window stays shut: {updates:?}");
+        assert!(!updates.is_empty(), "the connection's window is opened for the others");
+        ep.out.clear();
+
+        handle.resume_body();
+        ep.drain_deferred_flush();
+        let log = seen.lock().unwrap().clone();
+        assert_eq!(log, ["content 40000", "content 40000", "complete"], "{log:?}");
     }
 }

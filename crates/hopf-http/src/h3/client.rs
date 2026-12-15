@@ -271,6 +271,8 @@ struct H3ClientRequestShared {
     tunnel: bool,
     /// A tunnel's write-ready callback and the handle it runs through.
     tunnel_ready: Option<(hopf_core::WriteReadyCallback, hopf_core::ConnHandle)>,
+    /// The handler has asked for the response body to be held back.
+    body_paused: bool,
 }
 
 impl Default for H3ClientRequestShared {
@@ -285,6 +287,7 @@ impl Default for H3ClientRequestShared {
             cancel: false,
             tunnel: false,
             tunnel_ready: None,
+            body_paused: false,
         }
     }
 }
@@ -394,8 +397,18 @@ impl H3ClientRequestControl {
         self.conn.lock().unwrap().clone()
     }
 
+    /// Hold back the response body (`true`) or let it come again. A resume
+    /// has the stream run, to deliver what was held and read on.
+    fn hold_body(&self, paused: bool) {
+        self.shared.lock().unwrap().body_paused = paused;
+        if !paused {
+            self.conn_handle().poke();
+        }
+    }
+
     fn handle(self: &Arc<Self>) -> ClientRequestHandle {
         let control = Arc::clone(self);
+        let held = Arc::clone(self);
         ClientRequestHandle::from_runner(
             self.conn_handle(),
             Arc::new(move |task: ClientWriterTask| {
@@ -408,6 +421,7 @@ impl H3ClientRequestControl {
                 }));
             }),
         )
+        .with_body_hold(Arc::new(move |paused| held.hold_body(paused)))
     }
 }
 
@@ -434,6 +448,12 @@ impl ClientWriter for H3ClientSessionWriter {
         let mut shared = self.control.shared.lock().unwrap();
         shared.cancel = true;
         shared.writable = None;
+    }
+    fn pause_body(&mut self) {
+        self.control.hold_body(true);
+    }
+    fn resume_body(&mut self) {
+        self.control.hold_body(false);
     }
     fn version(&self) -> crate::version::HttpVersion {
         crate::version::HttpVersion::Http3
@@ -496,6 +516,14 @@ impl ClientWriter for H3ClientWriter {
         self.control.shared.lock().unwrap().writable = None;
     }
 
+    fn pause_body(&mut self) {
+        self.control.hold_body(true);
+    }
+
+    fn resume_body(&mut self) {
+        self.control.hold_body(false);
+    }
+
     fn version(&self) -> crate::version::HttpVersion {
         crate::version::HttpVersion::Http3
     }
@@ -509,7 +537,11 @@ impl ClientWriter for H3ClientWriter {
     }
 }
 
-struct NullClientWriter;
+/// [`ClientWriter`] passed to response callbacks: the request is no longer
+/// written through it (use the request handle for that), but the response
+/// body can be held back and released through it. A request that has failed
+/// has no stream to hold back, hence `None`.
+struct NullClientWriter(Option<Arc<H3ClientRequestControl>>);
 
 impl ClientWriter for NullClientWriter {
     fn headers(&mut self, _: Headers) {}
@@ -519,6 +551,16 @@ impl ClientWriter for NullClientWriter {
     }
     fn on_writable(&mut self, _: ClientWritableCallback) {}
     fn end_message(&mut self) {}
+    fn pause_body(&mut self) {
+        if let Some(control) = &self.0 {
+            control.hold_body(true);
+        }
+    }
+    fn resume_body(&mut self) {
+        if let Some(control) = &self.0 {
+            control.hold_body(false);
+        }
+    }
 
     fn version(&self) -> crate::version::HttpVersion {
         crate::version::HttpVersion::Http3
@@ -549,6 +591,8 @@ impl ClientWriter for H3ClientUpgradeWriter<'_> {
     }
     fn on_writable(&mut self, _: ClientWritableCallback) {}
     fn end_message(&mut self) {}
+    fn pause_body(&mut self) {}
+    fn resume_body(&mut self) {}
 
     fn upgrade(&mut self, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
         if self.pending.is_some() {
@@ -656,6 +700,12 @@ struct H3ClientStream {
     request_sent: bool,
     /// The request has been ended on the stream.
     request_ended: bool,
+    /// Response body held back while the handler has it paused: no more
+    /// than the QUIC stream's flow-control window, since the stream is not
+    /// read meanwhile.
+    paused_body: Vec<u8>,
+    /// The QUIC stream is not being read, to hold the peer back.
+    read_held: bool,
 }
 
 impl Drop for H3ClientStream {
@@ -706,6 +756,8 @@ impl H3ClientStream {
             request_control: None,
             request_sent: false,
             request_ended: false,
+            paused_body: Vec::new(),
+            read_held: false,
         }
     }
 
@@ -996,7 +1048,56 @@ impl H3ClientStream {
         }
         if let Some(handler) = &mut self.handler {
             self.settled = true;
-            handler.request_failed(&mut NullClientWriter, err);
+            handler.request_failed(&mut NullClientWriter(None), err);
+        }
+    }
+
+    fn body_paused(&self) -> bool {
+        self.request_control
+            .as_ref()
+            .is_some_and(|c| c.shared.lock().unwrap().body_paused)
+    }
+
+    /// Hand a piece of the response body to the handler, or hold it while
+    /// the handler has the body paused. What is held is delivered, in order,
+    /// ahead of anything newer once it is resumed.
+    fn deliver_response_body(&mut self, payload: &[u8]) {
+        let paused = self.body_paused();
+        let held;
+        let payload = if paused || !self.paused_body.is_empty() {
+            self.paused_body.extend_from_slice(payload);
+            if paused {
+                return;
+            }
+            held = std::mem::take(&mut self.paused_body);
+            &held[..]
+        } else {
+            payload
+        };
+        let mut w = NullClientWriter(self.request_control.clone());
+        if let Some(handler) = &mut self.handler {
+            if !payload.is_empty() {
+                if !self.response_body_started {
+                    self.response_body_started = true;
+                    handler.start_response_body(&mut w);
+                }
+                handler.response_body_content(&mut w, payload);
+            }
+        }
+    }
+
+    /// While the handler has the response body paused, stop reading the
+    /// stream: QUIC then opens no more of its flow-control window, so the
+    /// peer sends no more than the window it already has. Reading starts
+    /// again once the body is resumed and what was held has been delivered.
+    fn hold_reading(&mut self, endpoint: &mut dyn Endpoint) {
+        let paused = self.body_paused();
+        if paused && !self.read_held {
+            self.read_held = true;
+            endpoint.pause_read();
+        } else if !paused && self.read_held && self.paused_body.is_empty() {
+            self.read_held = false;
+            endpoint.resume_read();
         }
     }
 
@@ -1004,7 +1105,7 @@ impl H3ClientStream {
         if self.settled {
             return;
         }
-        let mut w = NullClientWriter;
+        let mut w = NullClientWriter(self.request_control.clone());
         if let Some(handler) = &mut self.handler {
             self.settled = true;
             if self.response_body_started {
@@ -1060,16 +1161,7 @@ impl H3FrameHandler for H3ClientStream {
             }
             return;
         }
-        let mut w = NullClientWriter;
-        if let Some(handler) = &mut self.handler {
-            if !payload.is_empty() {
-                if !self.response_body_started {
-                    self.response_body_started = true;
-                    handler.start_response_body(&mut w);
-                }
-                handler.response_body_content(&mut w, payload);
-            }
-        }
+        self.deliver_response_body(payload);
     }
 
     fn headers_frame(&mut self, payload: &[u8]) {
@@ -1091,7 +1183,7 @@ impl H3FrameHandler for H3ClientStream {
             return;
         }
 
-        let mut w = NullClientWriter;
+        let mut w = NullClientWriter(self.request_control.clone());
         if !self.response_headers_received && validate_response_status(&pairs).is_err() {
             // RFC 9114 §4.3.2: malformed response → stream error. Tell the
             // app the request failed, then abort the stream in
@@ -1254,9 +1346,13 @@ impl ProtocolHandler for H3ClientStream {
             buf.advance(buf.len());
             return;
         }
+        if !self.paused_body.is_empty() && !self.body_paused() {
+            self.deliver_response_body(&[]);
+        }
         let mut parser = std::mem::take(&mut self.parser);
         parser.receive(buf, self);
         self.parser = parser;
+        self.hold_reading(endpoint);
         if let Some(up) = self.upgraded.as_mut() {
             let wants_close = up.wants_close();
             let out = up.take_outbound();
@@ -1377,6 +1473,8 @@ mod status_validation_tests {
         room: Option<usize>,
         /// A write-ready callback is registered.
         armed: bool,
+        /// The stream is not being read.
+        read_paused: bool,
     }
     impl Endpoint for RecordingEndpoint {
         fn write_room(&self) -> usize {
@@ -1417,8 +1515,12 @@ mod status_validation_tests {
         fn start_tls(&mut self) -> Result<(), hopf_core::StartTlsError> {
             unimplemented!("not exercised by these unit tests")
         }
-        fn pause_read(&mut self) {}
-        fn resume_read(&mut self) {}
+        fn pause_read(&mut self) {
+            self.read_paused = true;
+        }
+        fn resume_read(&mut self) {
+            self.read_paused = false;
+        }
         fn on_write_ready(&mut self, callback: Option<hopf_core::WriteReadyCallback>) {
             self.armed = callback.is_some();
         }
@@ -2256,6 +2358,82 @@ mod status_validation_tests {
         drop(stream);
 
         assert!(weak.upgrade().is_none(), "dropped without running");
+    }
+
+    /// Pauses the response body on each piece and records what it saw.
+    struct PausingResponse {
+        seen: Arc<Mutex<Vec<String>>>,
+        slot: Arc<Mutex<Option<ClientRequestHandle>>>,
+    }
+    impl ClientHandler for PausingResponse {
+        fn start(&mut self, request: &mut dyn ClientWriter) {
+            let mut h = Headers::new();
+            h.set(":method", "GET");
+            h.set(":path", "/");
+            h.set(":scheme", "https");
+            h.set(":authority", "example.test");
+            request.headers(h);
+            request.end_message();
+            *self.slot.lock().unwrap() = Some(request.request_handle());
+        }
+        fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
+        fn response_body_content(&mut self, request: &mut dyn ClientWriter, data: &[u8]) {
+            self.seen.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
+            request.pause_body();
+        }
+        fn response_complete(&mut self, _: &mut dyn ClientWriter) {
+            self.seen.lock().unwrap().push("complete".into());
+        }
+    }
+    struct PausingResponseFactory {
+        seen: Arc<Mutex<Vec<String>>>,
+        slot: Arc<Mutex<Option<ClientRequestHandle>>>,
+    }
+    impl ClientHandlerFactory for PausingResponseFactory {
+        fn create_handler(&self) -> Box<dyn ClientHandler> {
+            Box::new(PausingResponse { seen: Arc::clone(&self.seen), slot: Arc::clone(&self.slot) })
+        }
+    }
+
+    /// While the response body is paused the QUIC stream is not read, which
+    /// is what holds the peer to the window it already has; what had arrived
+    /// is delivered in order, and reading starts again, on resume.
+    #[test]
+    fn a_paused_response_body_stops_the_stream_being_read_until_resumed() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot = Arc::new(Mutex::new(None));
+        let mut stream = H3ClientStream::new(
+            Arc::new(PausingResponseFactory { seen: Arc::clone(&seen), slot: Arc::clone(&slot) }),
+            HttpLimits::default(),
+            0,
+            Arc::new(qpack::H3Qpack::new()),
+            Arc::new(Mutex::new(H3PeerState::default())),
+        );
+        let mut ep = RecordingEndpoint::default();
+        stream.start_request(&mut ep);
+        let handle = slot.lock().unwrap().take().expect("start parked the request handle");
+
+        let mut wire = Vec::new();
+        let block = qpack::encode([(":status", "200")]);
+        frame::write_headers(&mut wire, &block);
+        frame::write_data(&mut wire, b"abc");
+        frame::write_data(&mut wire, b"def");
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &wire[..]);
+
+        assert_eq!(*seen.lock().unwrap(), ["abc"], "the rest is held");
+        assert!(ep.read_paused, "the stream is not read while paused");
+
+        handle.resume_body();
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        // The handler paused again on what was held, so it is read no more.
+        assert_eq!(*seen.lock().unwrap(), ["abc", "def"]);
+        assert!(ep.read_paused, "paused again by the handler");
+
+        handle.resume_body();
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        assert!(!ep.read_paused, "reading starts again");
+        stream.disconnected(&mut ep);
+        assert_eq!(seen.lock().unwrap().last().map(String::as_str), Some("complete"));
     }
 
     #[test]

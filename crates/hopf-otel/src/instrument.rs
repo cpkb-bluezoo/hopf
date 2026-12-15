@@ -418,12 +418,12 @@ impl ServerWriter for InstrumentedWriter<'_> {
         })
     }
 
-    fn pause_request_body(&mut self) {
-        self.inner.pause_request_body();
+    fn pause_body(&mut self) {
+        self.inner.pause_body();
     }
 
-    fn resume_request_body(&mut self) {
-        self.inner.resume_request_body();
+    fn resume_body(&mut self) {
+        self.inner.resume_body();
     }
 }
 
@@ -508,8 +508,8 @@ mod tests {
             })
         }
 
-        fn pause_request_body(&mut self) {}
-        fn resume_request_body(&mut self) {}
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
 
         fn upgrade(&mut self, _: Headers, _: Box<dyn hopf_http::ProtocolUpgradeHandler>) -> bool {
             true
@@ -703,8 +703,8 @@ mod tests {
             fn response_handle(&self) -> hopf_http::ServerResponseHandle {
                 hopf_http::ServerResponseHandle::detached(self.conn_handle())
             }
-            fn pause_request_body(&mut self) {}
-            fn resume_request_body(&mut self) {}
+            fn pause_body(&mut self) {}
+            fn resume_body(&mut self) {}
         }
 
         let pipeline = TelemetryPipeline::start(crate::OtelConfig::new("forwarding")).unwrap();

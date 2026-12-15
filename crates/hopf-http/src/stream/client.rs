@@ -164,9 +164,10 @@ pub trait ClientWriter {
     /// [`ServerWriter::response_handle`](super::ServerWriter::response_handle).
     /// Call it from [`ClientHandler::start`] and keep the result; a task
     /// given to [`ClientRequestHandle::execute`] runs on the connection's
-    /// thread with a writer for this request. HTTP/2 and HTTP/3 support
-    /// writing the body in pieces this way (a client-streaming gRPC call,
-    /// say); on HTTP/1.1 the handle discards what is written.
+    /// thread with a writer for this request, so the body can be written in
+    /// pieces from anywhere (a client-streaming gRPC call, say). The handle
+    /// also holds back the response body: see
+    /// [`ClientRequestHandle::pause_body`].
     fn request_handle(&self) -> ClientRequestHandle {
         ClientRequestHandle::detached(self.conn_handle(), self.version())
     }
@@ -175,6 +176,19 @@ pub trait ClientWriter {
     /// stream reset. No further callbacks reach the [`ClientHandler`].
     /// Default: no effect.
     fn cancel(&mut self) {}
+
+    /// Stop delivering the response body, and hold back the peer.
+    ///
+    /// The peer is held back by flow control, not by buffering here: on
+    /// HTTP/1.1 the connection stops being read, on HTTP/2 the stream's
+    /// window is not opened again, and on HTTP/3 the QUIC stream stops being
+    /// read. What was already in flight is kept, at most a window's worth,
+    /// and delivered on [`resume_body`](Self::resume_body). Callable from
+    /// any callback of this request.
+    fn pause_body(&mut self);
+
+    /// Deliver what was held back, and let the peer send more.
+    fn resume_body(&mut self);
 }
 
 /// What [`ClientWriter::on_writable`] runs: it owns its source and is handed
@@ -206,13 +220,22 @@ pub type ClientWriterTask = Box<dyn FnOnce(&mut dyn ClientWriter) + Send>;
 pub struct ClientRequestHandle {
     conn: ConnHandle,
     run: Arc<dyn Fn(ClientWriterTask) + Send + Sync>,
+    /// Holds back (`true`) or releases (`false`) the response body.
+    hold: Arc<dyn Fn(bool) + Send + Sync>,
 }
 
 impl ClientRequestHandle {
     /// A handle whose tasks `run` carries out; transports build theirs
     /// this way, and so can a test that wants to see what is written.
     pub fn from_runner(conn: ConnHandle, run: Arc<dyn Fn(ClientWriterTask) + Send + Sync>) -> Self {
-        Self { conn, run }
+        Self { conn, run, hold: Arc::new(|_| {}) }
+    }
+
+    /// This handle, with `hold` carrying out [`pause_body`](Self::pause_body)
+    /// (`true`) and [`resume_body`](Self::resume_body) (`false`).
+    pub fn with_body_hold(mut self, hold: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        self.hold = hold;
+        self
     }
 
     /// A handle bound to no request: tasks run on `conn` against a writer
@@ -240,6 +263,18 @@ impl ClientRequestHandle {
     pub fn execute(&self, f: impl FnOnce(&mut dyn ClientWriter) + Send + 'static) {
         (self.run)(Box::new(f));
     }
+
+    /// Stop delivering the response body, from any thread: see
+    /// [`ClientWriter::pause_body`]. It takes effect at once, not when the
+    /// connection next runs a task.
+    pub fn pause_body(&self) {
+        (self.hold)(true);
+    }
+
+    /// Resume after [`pause_body`](Self::pause_body).
+    pub fn resume_body(&self) {
+        (self.hold)(false);
+    }
 }
 
 /// A [`ClientWriter`] that accepts and discards everything.
@@ -263,6 +298,8 @@ impl ClientWriter for DiscardingClientWriter {
     }
     fn on_writable(&mut self, _callback: ClientWritableCallback) {}
     fn end_message(&mut self) {}
+    fn pause_body(&mut self) {}
+    fn resume_body(&mut self) {}
     fn version(&self) -> HttpVersion {
         self.version
     }

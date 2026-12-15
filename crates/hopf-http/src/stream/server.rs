@@ -140,8 +140,8 @@ pub fn write_body(writer: &mut dyn ServerWriter, mut body: Bytes) {
 pub(crate) trait ResponseControl: Send + Sync {
     fn conn_handle(&self) -> ConnHandle;
     fn execute(&self, f: WriterTask);
-    fn pause_request_body(&self);
-    fn resume_request_body(&self);
+    fn pause_body(&self);
+    fn resume_body(&self);
 }
 
 /// [`ResponseControl`] for a [`ServerResponseHandle::wrapped`] handle.
@@ -160,12 +160,12 @@ impl ResponseControl for WrappedControl {
         self.inner.execute(Box::new(move |writer| around(writer, f)));
     }
 
-    fn pause_request_body(&self) {
-        self.inner.pause_request_body();
+    fn pause_body(&self) {
+        self.inner.pause_body();
     }
 
-    fn resume_request_body(&self) {
-        self.inner.resume_request_body();
+    fn resume_body(&self) {
+        self.inner.resume_body();
     }
 }
 
@@ -187,9 +187,9 @@ impl ResponseControl for DetachedControl {
         }));
     }
 
-    fn pause_request_body(&self) {}
+    fn pause_body(&self) {}
 
-    fn resume_request_body(&self) {}
+    fn resume_body(&self) {}
 }
 
 /// A [`ServerWriter`] that accepts and discards everything: what a deferred
@@ -220,8 +220,8 @@ impl ServerWriter for DiscardingWriter {
     fn response_handle(&self) -> ServerResponseHandle {
         ServerResponseHandle::detached(self.conn.clone())
     }
-    fn pause_request_body(&mut self) {}
-    fn resume_request_body(&mut self) {}
+    fn pause_body(&mut self) {}
+    fn resume_body(&mut self) {}
 }
 
 /// Cloneable handle to finish this Stream's response after offload.
@@ -280,14 +280,15 @@ impl ServerResponseHandle {
         self.control.execute(Box::new(f));
     }
 
-    /// Stop delivering request-body events for this Stream.
-    pub fn pause_request_body(&self) {
-        self.control.pause_request_body();
+    /// Stop delivering the request body, from any thread: see
+    /// [`ServerWriter::pause_body`].
+    pub fn pause_body(&self) {
+        self.control.pause_body();
     }
 
-    /// Resume after [`pause_request_body`](Self::pause_request_body).
-    pub fn resume_request_body(&self) {
-        self.control.resume_request_body();
+    /// Resume after [`pause_body`](Self::pause_body).
+    pub fn resume_body(&self) {
+        self.control.resume_body();
     }
 }
 
@@ -417,11 +418,19 @@ pub trait ServerWriter {
     /// Cloneable handle to finish this Stream's response after offload.
     fn response_handle(&self) -> ServerResponseHandle;
 
-    /// Stop delivering request-body events for this Stream.
-    fn pause_request_body(&mut self);
+    /// Stop delivering the request body, and hold the client back.
+    ///
+    /// The client is held back by flow control, not by buffering here: on
+    /// HTTP/1.1 the connection stops being read, on HTTP/2 the stream's
+    /// window is not opened again, and on HTTP/3 the QUIC stream stops being
+    /// read. What was already in flight, at most a window's worth, is kept
+    /// and delivered on [`resume_body`](Self::resume_body). Once the
+    /// response is over there is nothing to resume it for, and the body flows
+    /// again.
+    fn pause_body(&mut self);
 
-    /// Resume after [`pause_request_body`](Self::pause_request_body).
-    fn resume_request_body(&mut self);
+    /// Deliver what was held back, and let the client send more.
+    fn resume_body(&mut self);
 }
 
 impl ServerHandler for Box<dyn ServerHandler> {

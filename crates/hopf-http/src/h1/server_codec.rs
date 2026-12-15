@@ -204,8 +204,8 @@ impl<H: ServerHandler> H1ServerCodec<H> {
     }
 
     /// Whether request-body delivery is paused for this connection.
-    pub fn pause_request_body(&self) -> bool {
-        self.driver.response.pause_request_body_flag()
+    pub fn pause_body(&self) -> bool {
+        self.driver.response.pause_body_flag()
     }
 
     /// Replace the application handler (e.g. after factory creates a new one).
@@ -974,7 +974,7 @@ mod tests {
 
     impl ServerHandler for DeferredHandler {
         fn headers(&mut self, response: &mut dyn ServerWriter, _headers: &Headers) {
-            response.pause_request_body();
+            response.pause_body();
             let handle = response.response_handle();
             let write = move |w: &mut dyn ServerWriter| {
                 let mut h = Headers::new();
@@ -993,7 +993,7 @@ mod tests {
             } else {
                 handle.execute(write);
             }
-            response.resume_request_body();
+            response.resume_body();
         }
 
         fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}
@@ -1013,7 +1013,7 @@ mod tests {
         let out = String::from_utf8(p.take_outbound()).unwrap();
         assert!(out.contains("HTTP/1.1 200"), "{out}");
         assert!(out.contains("deferred"), "{out}");
-        assert!(!p.pause_request_body());
+        assert!(!p.pause_body());
     }
 
     #[test]

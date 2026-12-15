@@ -222,8 +222,8 @@
 <td>Cloneable <code>ServerResponseHandle</code> for deferred writes</td>
 </tr>
 <tr>
-<td><code>pause_request_body()</code> / <code>resume_request_body()</code></td>
-<td>Stop / resume inbound body events</td>
+<td><code>pause_body()</code> / <code>resume_body()</code></td>
+<td>Stop / resume inbound body events, and hold the client back meanwhile (see below)</td>
 </tr>
 </tbody>
 </table>
@@ -263,7 +263,7 @@
 <span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="kw">impl</span> ServerHandler <span class="cf">for</span> Offload <span class="op">{</span></span>
 <span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> headers(<span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">self</span><span class="op">,</span> response<span class="op">:</span> <span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">dyn</span> ServerWriter<span class="op">,</span> _req<span class="op">:</span> <span class="op">&amp;</span>Headers) <span class="op">{</span></span>
 <span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>        <span class="kw">let</span> handle <span class="op">=</span> response<span class="op">.</span>response_handle()<span class="op">;</span></span>
-<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>        handle<span class="op">.</span>pause_request_body()<span class="op">;</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>        handle<span class="op">.</span>pause_body()<span class="op">;</span></span>
 <span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a>        <span class="kw">let</span> conn <span class="op">=</span> handle<span class="op">.</span>conn_handle()<span class="op">.</span>clone()<span class="op">;</span></span>
 <span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a>        <span class="kw">self</span><span class="op">.</span>storage<span class="op">.</span>submit_on(conn<span class="op">,</span> <span class="op">||</span> <span class="op">{</span></span>
 <span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a>            <span class="co">// blocking work off the reactor</span></span>
@@ -279,7 +279,7 @@
 <span id="cb2-25"><a href="#cb2-25" aria-hidden="true" tabindex="-1"></a>                h<span class="op">.</span>set(<span class="st">&quot;content-type&quot;</span><span class="op">,</span> <span class="st">&quot;text/plain&quot;</span>)<span class="op">;</span></span>
 <span id="cb2-26"><a href="#cb2-26" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>headers(h)<span class="op">;</span></span>
 <span id="cb2-27"><a href="#cb2-27" aria-hidden="true" tabindex="-1"></a>                <span class="pp">hopf_http::</span>write_body(w<span class="op">,</span> <span class="pp">Bytes::</span>from(body))<span class="op">;</span></span>
-<span id="cb2-31"><a href="#cb2-31" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>resume_request_body()<span class="op">;</span></span>
+<span id="cb2-31"><a href="#cb2-31" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>resume_body()<span class="op">;</span></span>
 <span id="cb2-32"><a href="#cb2-32" aria-hidden="true" tabindex="-1"></a>            <span class="op">}</span>)<span class="op">;</span></span>
 <span id="cb2-33"><a href="#cb2-33" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span>)<span class="op">;</span></span>
 <span id="cb2-34"><a href="#cb2-34" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
@@ -287,6 +287,8 @@
 <span id="cb2-36"><a href="#cb2-36" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> request_complete(<span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">self</span><span class="op">,</span> _response<span class="op">:</span> <span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">dyn</span> ServerWriter) <span class="op">{}</span></span>
 <span id="cb2-37"><a href="#cb2-37" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span></code></pre></div>
 <p>Framing stays inside the transport’s <code>ResponseControl</code>; application code only sees <code>ServerWriter</code> / <code>ServerResponseHandle</code>.</p>
+<h3 id="holding-back-the-request-body">Holding back the request body</h3>
+<p><code>pause_body</code> holds the client back through the transport's own flow control, so a handler that relays the request to something slower never buffers more than a window's worth of it. On HTTP/1.1 the connection stops being read. On HTTP/2 the stream's window is not opened again, while the connection's is, so other streams carry on. On HTTP/3 the QUIC stream stops being read. What was already in flight (no more than that window) is held and delivered, in order, on <code>resume_body</code>, which also opens the window again. If the response ends while the body is paused there is nothing left to resume it for, and it flows again. Both methods can be called from the handler's own callbacks, or from any thread through <code>ServerResponseHandle</code>; <code>resume_body</code> wakes the connection.</p>
 <h2 id="hsts">Strict-Transport-Security (HSTS)</h2>
 <p>RFC 6797 tells a browser to use only HTTPS for a host for a stated time, so a downgrade or SSL-stripping attempt on a repeat visit fails before any request is sent. Enable it with <code>HttpServer::hsts(HstsPolicy)</code>:</p>
 <pre><code>HttpServer::new()

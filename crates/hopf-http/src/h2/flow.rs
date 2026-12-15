@@ -55,6 +55,32 @@ impl FlowControl {
     /// Returns the connection WINDOW_UPDATE increment (0 if not needed) and the
     /// stream WINDOW_UPDATE increment (0 if not needed), each to be sent immediately.
     pub fn on_data_received(&mut self, stream_id: u32, len: usize) -> (u32, u32) {
+        self.received(stream_id, len, false)
+    }
+
+    /// As [`on_data_received`](Self::on_data_received) for a stream whose
+    /// receiver is holding it back: the connection's window is opened again
+    /// so that other streams go on, but the stream's own is not, so the peer
+    /// can send no more than the window it already has. The stream's credit
+    /// is returned by [`release_stream`](Self::release_stream).
+    pub fn on_data_received_held(&mut self, stream_id: u32, len: usize) -> u32 {
+        self.received(stream_id, len, true).0
+    }
+
+    /// The stream is no longer held back: the WINDOW_UPDATE increment owed
+    /// to the peer for what it sent in the meantime (0 if not yet due).
+    pub fn release_stream(&mut self, stream_id: u32) -> u32 {
+        match self.stream_recv.get_mut(&stream_id) {
+            Some(w) if *w <= UPDATE_THRESHOLD => {
+                let inc = INITIAL_WINDOW_SIZE - *w;
+                *w += inc;
+                inc as u32
+            }
+            _ => 0,
+        }
+    }
+
+    fn received(&mut self, stream_id: u32, len: usize, hold_stream: bool) -> (u32, u32) {
         let len = len as i32;
         self.conn_recv -= len;
         let conn_update = if self.conn_recv <= UPDATE_THRESHOLD {
@@ -67,7 +93,7 @@ impl FlowControl {
 
         let stream_update = if let Some(w) = self.stream_recv.get_mut(&stream_id) {
             *w -= len;
-            if *w <= UPDATE_THRESHOLD {
+            if !hold_stream && *w <= UPDATE_THRESHOLD {
                 let inc = INITIAL_WINDOW_SIZE - *w;
                 *w += inc;
                 inc as u32
@@ -226,5 +252,31 @@ mod tests {
         fc.apply_initial_window_size_change(2000, 1000);
         assert_eq!(fc.available_send(1), 2000);
     }
-}
 
+    /// A held stream is not given its window again, however much it takes;
+    /// the connection's is, so the other streams are not starved. The credit
+    /// owed comes back, in one update, when the stream is released.
+    #[test]
+    fn a_held_stream_keeps_its_window_shut_and_the_connections_open() {
+        let mut fc = FlowControl::new();
+        fc.open_stream(1, 100);
+
+        // 40000 bytes: past the threshold on both windows.
+        let conn = fc.on_data_received_held(1, 40_000);
+        assert_eq!(conn, 40_000, "the connection's window is opened again");
+        let conn = fc.on_data_received_held(1, 20_000);
+        assert_eq!(conn, 0, "not yet due");
+        assert_eq!(fc.release_stream(1), 60_000, "all of what the peer sent");
+        assert_eq!(fc.release_stream(1), 0, "and only once");
+    }
+
+    /// A stream that has not gone far into its window is owed nothing.
+    #[test]
+    fn releasing_a_stream_with_most_of_its_window_left_owes_nothing() {
+        let mut fc = FlowControl::new();
+        fc.open_stream(1, 100);
+        fc.on_data_received_held(1, 1_000);
+        assert_eq!(fc.release_stream(1), 0);
+        assert_eq!(fc.release_stream(7), 0, "an unknown stream owes nothing");
+    }
+}

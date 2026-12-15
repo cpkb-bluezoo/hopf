@@ -539,14 +539,14 @@ impl GrpcResponseChannel {
     /// Stop delivering request messages for a while (read backpressure).
     pub fn pause_requests(&self) {
         if let Some(h) = &self.inner.lock().unwrap().handle {
-            h.pause_request_body();
+            h.pause_body();
         }
     }
 
     /// Resume after [`pause_requests`](Self::pause_requests).
     pub fn resume_requests(&self) {
         if let Some(h) = &self.inner.lock().unwrap().handle {
-            h.resume_request_body();
+            h.resume_body();
         }
     }
 
@@ -1511,8 +1511,8 @@ mod tests {
         fn response_handle(&self) -> ServerResponseHandle {
             ServerResponseHandle::detached(ConnHandle::from_execute(Arc::new(|task| task())))
         }
-        fn pause_request_body(&mut self) {}
-        fn resume_request_body(&mut self) {}
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
     }
 
     /// One length-prefixed, uncompressed gRPC frame wrapping `payload`.

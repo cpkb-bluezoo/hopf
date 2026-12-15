@@ -193,6 +193,10 @@
 <td>Finish the request (flushes headers if no body was started). Anything of the body still held by the caller must be written first</td>
 </tr>
 <tr>
+<td><code>pause_body()</code> / <code>resume_body()</code></td>
+<td>Stop / resume delivery of the response body, and hold the server back meanwhile (see below)</td>
+</tr>
+<tr>
 <td><code>upgrade(handler)</code></td>
 <td>Install a <code>ProtocolUpgradeHandler</code> from <code>switching_protocols</code> (101 on H1, 2xx Extended CONNECT on H2/H3)</td>
 </tr>
@@ -222,6 +226,8 @@
     }
 }</code></pre>
 <p>What counts as room is what the connection can take now: the socket's room on HTTP/1.1, and on HTTP/2 the stream's and the connection's flow-control windows as well, and on HTTP/3 what the QUIC stream will take. The body is handed to the connection as the <code>Bytes</code> it was given, and on HTTP/1.1 and HTTP/3 it reaches the stream without being copied. A request that fails while it waits drops its callback without running it, and the handler is told through <code>request_failed</code>. From another thread the same three methods are used through a <code>ClientRequestHandle</code>, whose <code>execute</code> runs them on the connection's thread.</p>
+<h3 id="holding-back-the-response-body">Holding back the response body</h3>
+<p><code>pause_body</code> holds the server back through the transport's own flow control, so a relay that is slower than its source never buffers more than a window's worth of the response. On HTTP/1.1 the connection stops being read. On HTTP/2 the stream's window is not opened again, while the connection's is, so other streams carry on. On HTTP/3 the QUIC stream stops being read. What was already in flight (no more than that window) is held and delivered, in order, on <code>resume_body</code>, which also opens the window again. The writer given to any response callback can pause the body, and so can a <code>ClientRequestHandle</code> from any thread (<code>pause_body</code> there takes effect at once; <code>resume_body</code> wakes the connection). The HTTP/1.1 hold is released when the response ends.</p>
 <h2 id="httpclient-session-api">HttpClient session API</h2>
 <p>A second, higher-level client face, the dial-side counterpart of <a href="server.html#httpserver-facade"><code>HttpServer</code></a>: <code>HttpClient</code> (builder + <code>connect</code> / <code>fetch</code>), <code>HttpConnectionHandler</code> (connection lifecycle: <code>on_security_established</code>, <code>on_connected</code>, <code>on_disconnected</code>, <code>on_error</code>), <code>HttpClientSessionHandle</code> (request factory: <code>get</code>/<code>post</code>/<code>put</code>/<code>delete</code>/<code>head</code>/<code>options</code>/<code>patch</code>/<code>method</code>), and <code>HttpRequest</code> (headers, deferred body). The negotiated version (HTTP/1.1, HTTP/2 via ALPN or prior knowledge, HTTP/3 when configured) is transparent to application code; <code>HttpClientSessionHandle::version()</code> reports it.</p>
 <table>

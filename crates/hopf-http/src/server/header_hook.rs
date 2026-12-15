@@ -105,12 +105,12 @@ impl ServerWriter for HookWriter<'_> {
         }))
     }
 
-    fn pause_request_body(&mut self) {
-        self.inner.pause_request_body();
+    fn pause_body(&mut self) {
+        self.inner.pause_body();
     }
 
-    fn resume_request_body(&mut self) {
-        self.inner.resume_request_body();
+    fn resume_body(&mut self) {
+        self.inner.resume_body();
     }
 }
 
@@ -132,12 +132,12 @@ impl ResponseControl for HookControl {
         }));
     }
 
-    fn pause_request_body(&self) {
-        self.inner.pause_request_body();
+    fn pause_body(&self) {
+        self.inner.pause_body();
     }
 
-    fn resume_request_body(&self) {
-        self.inner.resume_request_body();
+    fn resume_body(&self) {
+        self.inner.resume_body();
     }
 }
 

@@ -82,7 +82,7 @@ pub(crate) struct H1ResponseShared {
     pub method: String,
     pub version: HttpVersion,
     /// When true, [`H1Endpoint`](super::endpoint::H1Endpoint) should `pause_read`.
-    pub pause_request_body: bool,
+    pub pause_body: bool,
     /// Set when execute wrote bytes but `with_endpoint` could not flush.
     pub needs_flush: bool,
     /// Pending protocol upgrade handler (WebSocket, etc.).
@@ -103,7 +103,7 @@ impl H1ResponseShared {
             response_ended: false,
             method: String::new(),
             version: HttpVersion::Http11,
-            pause_request_body: false,
+            pause_body: false,
             needs_flush: false,
             upgrade_handler: None,
         }
@@ -116,7 +116,7 @@ impl H1ResponseShared {
         self.response_ended = false;
         self.writable = None;
         self.method.clear();
-        self.pause_request_body = false;
+        self.pause_body = false;
         // Keep `close_connection` across messages when Connection: close / HTTP/1.0.
         // Keep upgrade_handler — connection leaves HTTP after upgrade.
     }
@@ -213,8 +213,8 @@ impl H1ResponseControl {
         s.close_connection && s.response_ended
     }
 
-    pub(crate) fn pause_request_body_flag(&self) -> bool {
-        self.shared.lock().unwrap().pause_request_body
+    pub(crate) fn pause_body_flag(&self) -> bool {
+        self.shared.lock().unwrap().pause_body
     }
 
     pub(crate) fn needs_flush(&self) -> bool {
@@ -225,7 +225,7 @@ impl H1ResponseControl {
     /// being held back. The response may still be going out, so its own
     /// state is left alone until the next request begins.
     pub(crate) fn end_request(&self) {
-        self.shared.lock().unwrap().pause_request_body = false;
+        self.shared.lock().unwrap().pause_body = false;
     }
 
     /// A new request has begun: if the last response has ended, start the
@@ -303,7 +303,7 @@ impl H1ResponseControl {
         for part in self.take_outbound_parts() {
             ep.send_bytes(part);
         }
-        Self::apply_pause_to_endpoint(ep, self.pause_request_body_flag());
+        Self::apply_pause_to_endpoint(ep, self.pause_body_flag());
         self.arm_writable(ep);
         // A response that finished later than the request, from a deferred
         // write or a wait for room, still ends a `Connection: close`.
@@ -361,14 +361,14 @@ impl H1ResponseControl {
         }
     }
 
-    fn pause_request_body(&self) {
-        self.shared.lock().unwrap().pause_request_body = true;
+    fn pause_body(&self) {
+        self.shared.lock().unwrap().pause_body = true;
         let conn = self.conn_handle();
         conn.with_endpoint(|ep| ep.pause_read());
     }
 
-    fn resume_request_body(&self) {
-        self.shared.lock().unwrap().pause_request_body = false;
+    fn resume_body(&self) {
+        self.shared.lock().unwrap().pause_body = false;
         let conn = self.conn_handle();
         conn.with_endpoint(|ep| ep.resume_read());
     }
@@ -400,12 +400,12 @@ impl ResponseControl for ArcH1ResponseControl {
         }));
     }
 
-    fn pause_request_body(&self) {
-        self.inner.pause_request_body();
+    fn pause_body(&self) {
+        self.inner.pause_body();
     }
 
-    fn resume_request_body(&self) {
-        self.inner.resume_request_body();
+    fn resume_body(&self) {
+        self.inner.resume_body();
     }
 }
 
@@ -575,12 +575,12 @@ impl ServerWriter for H1SessionWriter {
         ServerResponseHandle::new(ArcH1ResponseControl::new(Arc::clone(&self.control)))
     }
 
-    fn pause_request_body(&mut self) {
-        self.control.shared.lock().unwrap().pause_request_body = true;
+    fn pause_body(&mut self) {
+        self.control.shared.lock().unwrap().pause_body = true;
     }
 
-    fn resume_request_body(&mut self) {
-        self.control.shared.lock().unwrap().pause_request_body = false;
+    fn resume_body(&mut self) {
+        self.control.shared.lock().unwrap().pause_body = false;
     }
 }
 
