@@ -59,6 +59,10 @@ struct ClientCallInner {
     compression: Option<ContentCoding>,
     /// Framed messages sent and not yet taken by the stream, in order.
     outbox: VecDeque<Bytes>,
+    /// Bytes in `outbox`, for [`GrpcClientCall::write_room`].
+    queued: usize,
+    /// Runs once there is room again: see [`GrpcClientCall::on_writable`].
+    writable: Option<Box<dyn FnOnce() + Send>>,
     half_closed: bool,
     cancelled: bool,
     handle: Option<hopf_http::ClientRequestHandle>,
@@ -66,11 +70,27 @@ struct ClientCallInner {
     draining: bool,
 }
 
+/// How much more may be queued: nothing once the call is half-closed or
+/// cancelled, otherwise what [`CLIENT_QUEUE_LIMIT`] leaves.
+fn room_of(g: &ClientCallInner) -> usize {
+    if g.half_closed || g.cancelled {
+        return 0;
+    }
+    CLIENT_QUEUE_LIMIT.saturating_sub(g.queued)
+}
+
+/// How much of a call's request may wait to be written before the sender is
+/// told to stop: see [`GrpcClientCall::write_room`].
+pub const CLIENT_QUEUE_LIMIT: usize = 64 * 1024;
+
 /// Write what the call has queued as the stream takes it, and end the
 /// request once the call is half-closed and the queue is empty. Runs on the
 /// connection's thread: as a task of the request's handle or as the
 /// stream's own write-ready callback.
 fn drain_outbox(call: &Arc<Mutex<ClientCallInner>>, writer: &mut dyn ClientWriter) {
+    // A sender waiting for room is run once per call, so one that waits
+    // again for room it already has cannot hold the stream here.
+    let mut woken = false;
     loop {
         let mut next = {
             let mut g = call.lock().unwrap();
@@ -79,10 +99,25 @@ fn drain_outbox(call: &Arc<Mutex<ClientCallInner>>, writer: &mut dyn ClientWrite
                 return;
             }
             match g.outbox.pop_front() {
-                Some(next) => next,
+                Some(next) => {
+                    g.queued = g.queued.saturating_sub(next.len());
+                    next
+                }
                 None => {
-                    if g.half_closed {
+                    let waiter = if !woken && room_of(&g) > 0 { g.writable.take() } else { None };
+                    if let Some(waiter) = waiter {
                         drop(g);
+                        woken = true;
+                        waiter();
+                        continue;
+                    }
+                    let again = g.writable.is_some() && room_of(&g) > 0;
+                    let end = g.half_closed;
+                    drop(g);
+                    if again {
+                        schedule_drain(call);
+                    }
+                    if end {
                         writer.end_message();
                     }
                     return;
@@ -92,10 +127,23 @@ fn drain_outbox(call: &Arc<Mutex<ClientCallInner>>, writer: &mut dyn ClientWrite
         writer.body_content(&mut next);
         if !next.is_empty() {
             // The stream is full: what it did not take goes first next time.
-            call.lock().unwrap().outbox.push_front(next);
+            {
+                let mut g = call.lock().unwrap();
+                g.queued += next.len();
+                g.outbox.push_front(next);
+            }
             let again = Arc::clone(call);
             writer.on_writable(Box::new(move |writer| drain_outbox(&again, writer)));
             return;
+        }
+        // Room again: a sender that was waiting for it goes on.
+        let waiter = {
+            let mut g = call.lock().unwrap();
+            if !woken && room_of(&g) > 0 { g.writable.take() } else { None }
+        };
+        if let Some(waiter) = waiter {
+            woken = true;
+            waiter();
         }
     }
 }
@@ -124,6 +172,8 @@ impl GrpcClientCall {
             inner: Arc::new(Mutex::new(ClientCallInner {
                 compression,
                 outbox: VecDeque::new(),
+                queued: 0,
+                writable: None,
                 half_closed: false,
                 cancelled: false,
                 handle: None,
@@ -149,8 +199,35 @@ impl GrpcClientCall {
             return;
         }
         let framed = frame_request(g.compression, message);
+        g.queued += framed.len();
         g.outbox.push_back(Bytes::from(framed));
         drop(g);
+        schedule_drain(&self.inner);
+    }
+
+    /// How many bytes of request messages may be sent now: what
+    /// [`CLIENT_QUEUE_LIMIT`] leaves once those still waiting for the
+    /// stream are counted. Zero once the call is half-closed or cancelled.
+    /// A message may be sent whenever this is above zero, however large it
+    /// is, so a sender that sends one message at a time, waiting here
+    /// between them, never has more than one queued.
+    pub fn write_room(&self) -> usize {
+        room_of(&self.inner.lock().unwrap())
+    }
+
+    /// Calls `task` once, on the connection's thread, when there is room to
+    /// send a message. A second registration replaces the first, and a call
+    /// that is half-closed or cancelled drops it. It never runs from inside
+    /// the call that registers it: if there is room already it runs on the
+    /// next turn of the connection, once the request has started.
+    pub fn on_writable(&self, task: impl FnOnce() + Send + 'static) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.half_closed || g.cancelled {
+                return;
+            }
+            g.writable = Some(Box::new(task));
+        }
         schedule_drain(&self.inner);
     }
 
@@ -162,6 +239,7 @@ impl GrpcClientCall {
             return;
         }
         g.half_closed = true;
+        g.writable = None;
         drop(g);
         schedule_drain(&self.inner);
     }
@@ -175,6 +253,8 @@ impl GrpcClientCall {
         }
         g.cancelled = true;
         g.outbox.clear();
+        g.queued = 0;
+        g.writable = None;
         if let Some(handle) = g.handle.clone() {
             drop(g);
             handle.execute(|w| w.cancel());
@@ -958,6 +1038,99 @@ mod tests {
                 }),
             )
         }
+    }
+
+    /// A request that takes at most `take` bytes of a body at a time, keeps
+    /// the callback it was asked to run when there is room, and runs the
+    /// tasks the call hands to its handle only when told to, as the
+    /// connection's thread would.
+    struct PacedRequest {
+        take: usize,
+        body: Vec<u8>,
+        waiting: Option<hopf_http::ClientWritableCallback>,
+        ended: bool,
+    }
+
+    impl ClientWriter for PacedRequest {
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
+        fn headers(&mut self, _headers: Headers) {}
+        fn start_request_body(&mut self) {}
+        fn body_content(&mut self, data: &mut Bytes) {
+            let n = data.len().min(self.take);
+            self.body.extend_from_slice(&data.split_to(n));
+        }
+        fn on_writable(&mut self, callback: hopf_http::ClientWritableCallback) {
+            self.waiting = Some(callback);
+        }
+        fn end_message(&mut self) {
+            self.ended = true;
+        }
+        fn cancel(&mut self) {}
+        fn version(&self) -> HttpVersion {
+            HttpVersion::Http2
+        }
+        fn conn_handle(&self) -> ConnHandle {
+            ConnHandle::from_execute(Arc::new(|task| task()))
+        }
+        fn request_handle(&self) -> hopf_http::ClientRequestHandle {
+            unimplemented!("the test builds its own handle")
+        }
+    }
+
+    /// A sender that sends one message and waits for room again holds no
+    /// more than one queued, however many it has to send.
+    #[test]
+    fn a_sender_that_waits_for_room_holds_one_message_queued() {
+        const MESSAGES: usize = 200;
+        let tasks: Arc<Mutex<VecDeque<hopf_http::ClientWriterTask>>> = Arc::default();
+        let queue = Arc::clone(&tasks);
+        let handle = hopf_http::ClientRequestHandle::from_runner(
+            ConnHandle::from_execute(Arc::new(|task| task())),
+            Arc::new(move |task: hopf_http::ClientWriterTask| queue.lock().unwrap().push_back(task)),
+        );
+        let call = GrpcClientCall::new(None);
+        let mut req = PacedRequest { take: 1000, body: Vec::new(), waiting: None, ended: false };
+        call.started(&mut req, handle);
+        assert_eq!(call.write_room(), CLIENT_QUEUE_LIMIT);
+
+        let sent = Arc::new(Mutex::new(0usize));
+        let deepest = Arc::new(Mutex::new(0usize));
+        fn send_next(call: GrpcClientCall, sent: Arc<Mutex<usize>>, deepest: Arc<Mutex<usize>>) {
+            if *sent.lock().unwrap() == MESSAGES {
+                call.half_close();
+                return;
+            }
+            call.send(&vec![1u8; 40 * 1024 - 5]);
+            *sent.lock().unwrap() += 1;
+            let queued = call.inner.lock().unwrap().queued;
+            let mut d = deepest.lock().unwrap();
+            *d = (*d).max(queued);
+            let again = call.clone();
+            let (s, dd) = (Arc::clone(&sent), Arc::clone(&deepest));
+            call.on_writable(move || send_next(again, s, dd));
+        }
+        send_next(call.clone(), Arc::clone(&sent), Arc::clone(&deepest));
+
+        for _ in 0..200_000 {
+            let task = tasks.lock().unwrap().pop_front();
+            if let Some(task) = task {
+                task(&mut req);
+            } else if let Some(cb) = req.waiting.take() {
+                // The peer has taken more.
+                cb(&mut req);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(*sent.lock().unwrap(), MESSAGES);
+        assert!(req.ended, "the request was never ended");
+        assert_eq!(req.body.len(), MESSAGES * 40 * 1024);
+        assert!(
+            *deepest.lock().unwrap() <= 2 * 40 * 1024,
+            "{} bytes queued at once",
+            *deepest.lock().unwrap()
+        );
     }
 
     fn client() -> GrpcClient {

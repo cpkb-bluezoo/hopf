@@ -23,7 +23,7 @@ pub mod server;
 pub mod timeout;
 
 pub use call_options::GrpcCallOptions;
-pub use client::{GrpcClient, GrpcClientCall, GrpcResponseHandler, GrpcStreamingCall, GrpcUnaryCall};
+pub use client::{GrpcClient, GrpcClientCall, CLIENT_QUEUE_LIMIT, GrpcResponseHandler, GrpcStreamingCall, GrpcUnaryCall};
 pub use server::{GrpcCall, GrpcCallHandler};
 pub use codec::{parse_grpc_content_type, GrpcCodec};
 pub use compression::{
@@ -40,6 +40,7 @@ pub use framing::{
 pub use proto::*;
 pub use server::{
     GrpcHandlerFactory, GrpcResponseChannel, GrpcResponseMessage, GrpcService,
+    RESPONSE_QUEUE_LIMIT,
 };
 
 /// Crate version.

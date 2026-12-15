@@ -285,6 +285,17 @@ pub trait GrpcCallHandler: ProtoMessageHandler {
     fn cancelled(&amp;mut self) {}      // stream reset, connection gone, or deadline passed
 }</code></pre>
 <p>Request messages arrive as <code>ProtoMessageHandler</code> events, one <code>start_message</code> / <code>end_message</code> pair each. <code>GrpcCall</code> is the <code>GrpcResponseChannel</code> for the call; it is <code>Clone</code> and may be used from any thread. Send any number of messages with <code>open_message</code> … <code>complete</code>, then end the call with <code>close()</code> (status 0) or <code>close_with(status, message)</code>. <code>pause_requests</code> / <code>resume_requests</code> apply read backpressure.</p>
+<p>A call that sends a long stream, or large messages, to a peer that reads slowly should send at the peer's pace. <code>write_room()</code> says how many bytes of messages may be sent now: what a limit of 64 KiB (<code>RESPONSE_QUEUE_LIMIT</code>) leaves once the messages still waiting to be written are counted, and zero once the call is closed or the response has only part of a message. A message may be sent whenever the room is above zero, however large it is. <code>on_writable(task)</code> runs <code>task</code> once, on the connection's thread, when there is room; it never runs inside the call that registers it. A handler that sends one message and then registers the next send with <code>on_writable</code> holds one message in memory, however long the stream:</p>
+<pre><code>fn send_next(call: GrpcCall, left: usize) {
+    if left == 0 {
+        call.close();
+        return;
+    }
+    // ... open_message, fields, complete ...
+    let again = call.clone();
+    call.on_writable(move || send_next(again, left - 1));
+}</code></pre>
+<p>A handler that ignores the room still works: its messages are queued without limit.</p>
 <h3 id="metadata-and-deadlines">Metadata, peer and deadlines</h3>
 <table>
 <thead><tr><th><code>GrpcResponseChannel</code> method</th><th>Purpose</th></tr></thead>
@@ -352,7 +363,7 @@ pub trait GrpcCallHandler: ProtoMessageHandler {
 <tr><td><code>GrpcClient::compression(ContentCoding)</code></td><td>Compress request messages (default none); a message that would not shrink is sent as is</td></tr>
 <tr><td><code>GrpcClient::encodings(&amp;[ContentCoding])</code></td><td>Codings decoded in responses and offered in <code>grpc-accept-encoding</code> (default <code>gzip</code>, <code>deflate</code>)</td></tr>
 <tr><td><code>unary_call_with_options(path, req, handler, GrpcCallOptions)</code></td><td><code>GrpcCallOptions::new().timeout(d)</code> or <code>.deadline(t)</code> sends <code>grpc-timeout</code> and ends the call locally with <code>DEADLINE_EXCEEDED</code>; <code>metadata_mut()</code> adds request metadata</td></tr>
-<tr><td><code>streaming_call(path, handler)</code></td><td>Returns <code>(GrpcStreamingCall, GrpcClientCall)</code>; the handle's <code>send</code> / <code>half_close</code> / <code>cancel</code> work from any thread, before or after the request starts</td></tr>
+<tr><td><code>streaming_call(path, handler)</code></td><td>Returns <code>(GrpcStreamingCall, GrpcClientCall)</code>; the handle's <code>send</code> / <code>half_close</code> / <code>cancel</code> work from any thread, before or after the request starts. <code>write_room()</code> and <code>on_writable(task)</code> work as on the server: a sender that sends one message and registers the next with <code>on_writable</code> holds one message in memory, however long the stream</td></tr>
 </tbody>
 </table>
 <h2 id="configuration">Configuration</h2>

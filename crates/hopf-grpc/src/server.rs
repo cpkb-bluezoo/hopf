@@ -232,6 +232,10 @@ struct ChannelInner {
     /// A unary response: the first message also ends the call.
     unary: bool,
     queue: VecDeque<QueuedItem>,
+    /// Bytes of messages in `queue`, for [`GrpcResponseChannel::write_room`].
+    queued: usize,
+    /// Runs once there is room again: see [`GrpcResponseChannel::on_writable`].
+    writable: Option<WritableTask>,
     /// The framed message the response took only part of: the rest goes
     /// out before anything else.
     partial: Option<Bytes>,
@@ -256,6 +260,13 @@ struct ChannelInner {
     connection_info: ConnectionInfo,
 }
 
+/// What [`GrpcResponseChannel::on_writable`] runs.
+type WritableTask = Box<dyn FnOnce() + Send>;
+
+/// How much of a call's response may wait to be written before the
+/// handler is told to stop sending: see [`GrpcResponseChannel::write_room`].
+pub const RESPONSE_QUEUE_LIMIT: usize = 64 * 1024;
+
 enum QueuedItem {
     /// A serialised response message, framed (and compressed) when sent.
     Message(Vec<u8>),
@@ -277,6 +288,8 @@ impl GrpcResponseChannel {
                 codec,
                 unary,
                 queue: VecDeque::new(),
+                queued: 0,
+                writable: None,
                 partial: None,
                 messages_sent: 0,
                 closed: false,
@@ -339,6 +352,8 @@ impl GrpcResponseChannel {
         g.closed = true;
         g.cancelled = true;
         g.queue.clear();
+        g.queued = 0;
+        g.writable = None;
         g.partial = None;
     }
 
@@ -357,8 +372,14 @@ impl GrpcResponseChannel {
                 return false;
             }
             match &item {
-                QueuedItem::Message(_) => g.messages_sent += 1,
-                QueuedItem::Close { .. } => g.closed = true,
+                QueuedItem::Message(m) => {
+                    g.messages_sent += 1;
+                    g.queued += m.len();
+                }
+                QueuedItem::Close { .. } => {
+                    g.closed = true;
+                    g.writable = None;
+                }
             }
             g.queue.push_back(item);
             g.detached
@@ -369,8 +390,74 @@ impl GrpcResponseChannel {
         true
     }
 
-    /// Write every queued message and, if queued, the end of the call.
+    /// Write every queued message and, if queued, the end of the call, and
+    /// then tell a handler waiting for room that there is some.
     fn flush_into(&self, response: &mut dyn ServerWriter) {
+        self.flush_queue(response);
+        let ready = {
+            let mut g = self.inner.lock().unwrap();
+            if g.writable.is_some() && Self::room_of(&g) > 0 {
+                g.writable.take()
+            } else {
+                None
+            }
+        };
+        let Some(task) = ready else {
+            return;
+        };
+        task();
+        // What it sent goes out now. One that waits again for room that
+        // there already is runs on a turn of its own, so a handler that
+        // never fills its room cannot hold the stream here.
+        self.flush_queue(response);
+        let again = {
+            let g = self.inner.lock().unwrap();
+            g.writable.is_some() && Self::room_of(&g) > 0
+        };
+        if again {
+            self.schedule_flush();
+        }
+    }
+
+    /// How much more may be queued: nothing once the call is closed or a
+    /// message is only part written, otherwise what the limit leaves.
+    fn room_of(g: &ChannelInner) -> usize {
+        if g.closed || g.cancelled || g.finished || g.partial.is_some() {
+            return 0;
+        }
+        RESPONSE_QUEUE_LIMIT.saturating_sub(g.queued)
+    }
+
+    /// How many bytes of response messages may be sent now: what the
+    /// limit leaves once those still waiting to be written are counted.
+    /// Zero once the call is closed, and while the response has only part
+    /// of a message. A message may be sent whenever this is above zero,
+    /// however large it is, so a handler that sends one message at a time,
+    /// waiting here between them, never has more than one queued.
+    pub fn write_room(&self) -> usize {
+        Self::room_of(&self.inner.lock().unwrap())
+    }
+
+    /// Calls `task` once, on the connection's thread, when there is room
+    /// to send a message. A second registration replaces the first, and a
+    /// call that is closed or cancelled drops it. It never runs from inside
+    /// the call that registers it: if there is room already it runs on the
+    /// next turn.
+    pub fn on_writable(&self, task: impl FnOnce() + Send + 'static) {
+        let ready = {
+            let mut g = self.inner.lock().unwrap();
+            if g.closed || g.cancelled {
+                return;
+            }
+            g.writable = Some(Box::new(task));
+            Self::room_of(&g) > 0
+        };
+        if ready {
+            self.schedule_flush();
+        }
+    }
+
+    fn flush_queue(&self, response: &mut dyn ServerWriter) {
         // What the response took only part of last time goes first.
         let partial = {
             let mut g = self.inner.lock().unwrap();
@@ -395,8 +482,9 @@ impl GrpcResponseChannel {
                 let Some(item) = g.queue.pop_front() else {
                     return;
                 };
-                if matches!(item, QueuedItem::Close { .. }) {
-                    g.finished = true;
+                match &item {
+                    QueuedItem::Message(m) => g.queued = g.queued.saturating_sub(m.len()),
+                    QueuedItem::Close { .. } => g.finished = true,
                 }
                 let was_sent = g.headers_sent;
                 g.headers_sent = true;
@@ -1513,6 +1601,121 @@ mod tests {
         }
         fn pause_body(&mut self) {}
         fn resume_body(&mut self) {}
+    }
+
+    /// A response that takes at most `take` bytes of a body at a time and
+    /// keeps the callback it was asked to run when there is room.
+    struct PacedWriter {
+        take: usize,
+        body: Vec<u8>,
+        waiting: Option<hopf_http::WritableCallback>,
+        trailers: bool,
+    }
+
+    impl PacedWriter {
+        fn new(take: usize) -> Self {
+            Self { take, body: Vec::new(), waiting: None, trailers: false }
+        }
+        /// The peer has taken more: run what was waiting for room.
+        fn open_up(&mut self) {
+            if let Some(cb) = self.waiting.take() {
+                cb(self);
+            }
+        }
+    }
+
+    impl ServerWriter for PacedWriter {
+        fn headers(&mut self, _headers: Headers) {}
+        fn start_response_body(&mut self) {}
+        fn body_content(&mut self, data: &mut Bytes) {
+            let n = data.len().min(self.take);
+            self.body.extend_from_slice(&data.split_to(n));
+        }
+        fn on_writable(&mut self, callback: hopf_http::WritableCallback) {
+            self.waiting = Some(callback);
+        }
+        fn trailers(&mut self, _headers: Headers) {
+            self.trailers = true;
+        }
+        fn end_message(&mut self) {}
+        fn conn_handle(&self) -> ConnHandle {
+            ConnHandle::from_execute(Arc::new(|task| task()))
+        }
+        fn response_handle(&self) -> ServerResponseHandle {
+            ServerResponseHandle::detached(ConnHandle::from_execute(Arc::new(|task| task())))
+        }
+        fn pause_body(&mut self) {}
+        fn resume_body(&mut self) {}
+    }
+
+    fn channel() -> GrpcResponseChannel {
+        let proto = ProtoFileParser::parse(TEST_PROTO).unwrap();
+        GrpcResponseChannel::new(Arc::new(proto), None, GrpcCodec::Proto, false)
+    }
+
+    /// The room a call has shrinks as messages queue and returns as they are
+    /// written; a handler waiting for room is run once there is some, and
+    /// sends one message each time, so no more than one waits.
+    #[test]
+    fn a_handler_sending_one_message_at_a_time_holds_one_queued() {
+        const MESSAGES: usize = 200;
+        let ch = channel();
+        let mut w = PacedWriter::new(1000);
+        assert_eq!(ch.write_room(), RESPONSE_QUEUE_LIMIT);
+
+        let sent = Arc::new(Mutex::new(0usize));
+        let deepest = Arc::new(Mutex::new(0usize));
+        fn send_next(ch: GrpcResponseChannel, sent: Arc<Mutex<usize>>, deepest: Arc<Mutex<usize>>) {
+            // One message of 40 KiB, then wait for room again.
+            if *sent.lock().unwrap() == MESSAGES {
+                ch.close();
+                return;
+            }
+            assert!(ch.enqueue(QueuedItem::Message(vec![1u8; 40 * 1024])));
+            *sent.lock().unwrap() += 1;
+            let queued = ch.inner.lock().unwrap().queued;
+            let mut d = deepest.lock().unwrap();
+            *d = (*d).max(queued);
+            let again = ch.clone();
+            let (s, dd) = (Arc::clone(&sent), Arc::clone(&deepest));
+            ch.on_writable(move || send_next(again, s, dd));
+        }
+        send_next(ch.clone(), Arc::clone(&sent), Arc::clone(&deepest));
+        assert!(ch.write_room() < RESPONSE_QUEUE_LIMIT, "a queued message uses room");
+
+        // The peer takes 1000 bytes at a time.
+        for _ in 0..100_000 {
+            ch.flush_into(&mut w);
+            if !ch.is_open() && w.trailers {
+                break;
+            }
+            w.open_up();
+        }
+        assert_eq!(*sent.lock().unwrap(), MESSAGES);
+        assert!(w.trailers, "the call never ended");
+        assert_eq!(w.body.len(), MESSAGES * (40 * 1024 + 5));
+        assert!(
+            *deepest.lock().unwrap() <= 2 * 40 * 1024,
+            "{} bytes queued at once",
+            *deepest.lock().unwrap()
+        );
+    }
+
+    /// A call that is closed has no room, and drops what waited for it.
+    #[test]
+    fn a_closed_call_has_no_room_and_drops_its_waiter() {
+        let ch = channel();
+        let ran = Arc::new(Mutex::new(false));
+        let r = Arc::clone(&ran);
+        ch.on_writable(move || *r.lock().unwrap() = true);
+        ch.close();
+        assert_eq!(ch.write_room(), 0);
+        let mut w = PacedWriter::new(1000);
+        ch.flush_into(&mut w);
+        let r2 = Arc::clone(&ran);
+        ch.on_writable(move || *r2.lock().unwrap() = true);
+        ch.flush_into(&mut w);
+        assert!(!*ran.lock().unwrap(), "something waiting for room ran after the close");
     }
 
     /// One length-prefixed, uncompressed gRPC frame wrapping `payload`.
