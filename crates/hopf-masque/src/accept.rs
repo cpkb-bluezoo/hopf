@@ -63,10 +63,7 @@ pub(crate) fn send_error(w: &mut dyn ServerWriter, status: u16, message: &str) {
     h.set(":status", status.to_string());
     h.set("Content-Type", "text/plain");
     w.headers(h);
-    w.start_response_body();
-    w.response_body_content(message.as_bytes());
-    w.end_response_body();
-    w.complete();
+    hopf_http::write_body(w, hopf_core::Bytes::copy_from_slice(message.as_bytes()));
 }
 
 #[cfg(test)]

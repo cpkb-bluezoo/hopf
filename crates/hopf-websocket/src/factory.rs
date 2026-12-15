@@ -109,10 +109,7 @@ impl<F: WsEventHandlerFactory> ServerHandler for WsHttpHandler<F> {
             h.status(403);
             h.set("Content-Type", "text/plain");
             response.headers(h);
-            response.start_response_body();
-            response.response_body_content(b"Origin not allowed");
-            response.end_response_body();
-            response.complete();
+            hopf_http::write_body(response, hopf_core::Bytes::from_static(b"Origin not allowed"));
             return;
         }
 
@@ -123,7 +120,7 @@ impl<F: WsEventHandlerFactory> ServerHandler for WsHttpHandler<F> {
                 let mut h = Headers::new();
                 h.status(500);
                 response.headers(h);
-                response.complete();
+                response.end_message();
             }
             return;
         }
@@ -135,7 +132,7 @@ impl<F: WsEventHandlerFactory> ServerHandler for WsHttpHandler<F> {
                 let mut h = Headers::new();
                 h.status(500);
                 response.headers(h);
-                response.complete();
+                response.end_message();
             }
             return;
         }
@@ -144,10 +141,7 @@ impl<F: WsEventHandlerFactory> ServerHandler for WsHttpHandler<F> {
         h.status(400);
         h.set("Content-Type", "text/plain");
         response.headers(h);
-        response.start_response_body();
-        response.response_body_content(b"WebSocket upgrade required");
-        response.end_response_body();
-        response.complete();
+        hopf_http::write_body(response, hopf_core::Bytes::from_static(b"WebSocket upgrade required"));
     }
 
     fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}

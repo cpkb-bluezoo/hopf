@@ -17,13 +17,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use hopf_core::ConnHandle;
+use hopf_core::{Bytes, ConnHandle};
 
 use crate::caching::{evaluate_preconditions, EntityTag, Precondition, Validators};
 use crate::headers::Headers;
 use crate::stream::{
     ConnectionInfo, ProtocolUpgradeHandler, ResponseControl, ServerHandler, ServerHandlerFactory,
-    ServerResponseHandle, ServerWriter,
+    ServerResponseHandle, ServerWriter, WritableCallback,
 };
 use crate::utils::parse_http_date;
 
@@ -155,26 +155,31 @@ impl ServerWriter for ConditionalWriter<'_> {
         }
     }
 
-    fn response_body_content(&mut self, data: &[u8]) {
-        if !self.st.lock().unwrap().suppress {
-            self.inner.response_body_content(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        if self.st.lock().unwrap().suppress {
+            // A 304 or 412 has no body: what the handler offers is dropped.
+            data.clear();
+        } else {
+            self.inner.body_content(data);
         }
     }
 
-    fn end_response_body(&mut self) {
-        if !self.st.lock().unwrap().suppress {
-            self.inner.end_response_body();
-        }
+    fn on_writable(&mut self, callback: WritableCallback) {
+        let st = Arc::clone(&self.st);
+        self.inner.on_writable(Box::new(move |inner| {
+            let mut writer = ConditionalWriter { inner, st };
+            callback(&mut writer);
+        }));
+    }
+
+    fn end_message(&mut self) {
+        self.inner.end_message();
     }
 
     fn trailers(&mut self, headers: Headers) {
         if !self.st.lock().unwrap().suppress {
             self.inner.trailers(headers);
         }
-    }
-
-    fn complete(&mut self) {
-        self.inner.complete();
     }
 
     fn upgrade(&mut self, headers: Headers, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {

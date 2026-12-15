@@ -257,17 +257,14 @@ impl ServerHandler for WwwHandler {
             let mut h = Headers::new();
             h.status(404);
             response.headers(h);
-            response.complete();
+            response.end_message();
             return;
         };
         let mut h = Headers::new();
         h.status(200);
         h.set("Content-Length", file.len().to_string());
         response.headers(h);
-        response.start_response_body();
-        response.response_body_content(&file);
-        response.end_response_body();
-        response.complete();
+        hopf_http::write_body(response, hopf_core::Bytes::from(file));
     }
 }
 

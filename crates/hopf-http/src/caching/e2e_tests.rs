@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hopf_core::Runtime;
+use hopf_core::{Bytes, Runtime};
 
 use crate::content_coding::e2e_tests::{
     client_for, dechunk, head_has, head_lacks, read_response, rt, run_with, Job, Outcome, Proto,
@@ -59,23 +59,21 @@ impl ServerHandler for App {
                 std::thread::spawn(move || {
                     handle.execute(|w| {
                         w.headers(App::validated());
-                        w.response_body_content(&body());
-                        w.end_response_body();
-                        w.complete();
+                        crate::write_body(w, Bytes::copy_from_slice(&body()));
                     });
                 });
                 return;
             }
             "/res" => {
                 w.headers(Self::validated());
-                w.response_body_content(&body());
+                w.body_content(&mut Bytes::copy_from_slice(&body()));
             }
             "/plain" => {
                 let mut h = Headers::new();
                 h.status(200);
                 h.set("content-type", "text/plain");
                 w.headers(h);
-                w.response_body_content(&body());
+                w.body_content(&mut Bytes::copy_from_slice(&body()));
             }
             _ => {
                 let mut h = Headers::new();
@@ -84,8 +82,7 @@ impl ServerHandler for App {
                 w.headers(h);
             }
         }
-        w.end_response_body();
-        w.complete();
+        w.end_message();
     }
 }
 

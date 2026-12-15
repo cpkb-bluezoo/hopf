@@ -63,9 +63,11 @@ impl ServerWriter for Out {
         self.sent.push(headers);
     }
     fn start_response_body(&mut self) {}
-    fn response_body_content(&mut self, _: &[u8]) {}
-    fn end_response_body(&mut self) {}
-    fn complete(&mut self) {
+    fn body_content(&mut self, data: &mut hopf_core::Bytes) {
+        data.clear();
+    }
+    fn on_writable(&mut self, _: crate::WritableCallback) {}
+    fn end_message(&mut self) {
         self.completed += 1;
     }
     fn conn_handle(&self) -> ConnHandle {

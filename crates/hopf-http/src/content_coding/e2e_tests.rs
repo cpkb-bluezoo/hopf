@@ -10,7 +10,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hopf_core::{Runtime, RuntimeConfig};
+use std::collections::VecDeque;
+use std::sync::mpsc::Sender;
+
+use hopf_core::{Bytes, Runtime, RuntimeConfig};
 
 #[cfg_attr(not(feature = "integration"), allow(unused_imports))]
 use super::tests::{decode, encode, plain, GOLDEN_BROTLI, GOLDEN_GZIP, GOLDEN_ZLIB};
@@ -32,6 +35,32 @@ fn text_body() -> Vec<u8> {
         v.extend_from_slice(format!("line {i}: the quick brown fox jumps over the lazy dog\n").as_bytes());
     }
     v
+}
+
+/// Writes `chunks` in order, waiting for room whenever the writer takes only
+/// part of one, and ends the message.
+#[cfg_attr(not(feature = "integration"), allow(dead_code))]
+fn pump_chunks(w: &mut dyn ServerWriter, mut chunks: VecDeque<Bytes>) {
+    while let Some(mut chunk) = chunks.pop_front() {
+        w.body_content(&mut chunk);
+        if !chunk.is_empty() {
+            chunks.push_front(chunk);
+            w.on_writable(Box::new(move |w| pump_chunks(w, chunks)));
+            return;
+        }
+    }
+    w.end_message();
+}
+
+/// Writes one chunk, and says on `done` once the writer has taken all of it.
+#[cfg_attr(not(feature = "integration"), allow(dead_code))]
+fn push_chunk(w: &mut dyn ServerWriter, mut chunk: Bytes, done: Sender<()>) {
+    w.body_content(&mut chunk);
+    if chunk.is_empty() {
+        let _ = done.send(());
+    } else {
+        w.on_writable(Box::new(move |w| push_chunk(w, chunk, done)));
+    }
 }
 
 #[cfg_attr(not(feature = "integration"), allow(dead_code))]
@@ -61,17 +90,16 @@ impl ServerHandler for App {
                 h.set("content-type", "text/plain");
                 h.set("content-length", body.len().to_string());
                 w.headers(h);
-                w.response_body_content(body.as_bytes());
+                w.body_content(&mut Bytes::copy_from_slice(body.as_bytes()));
             }
             (_, "/text") => {
                 h.set("content-type", "text/plain; charset=utf-8");
                 h.set("etag", "\"v1\"");
                 w.headers(h);
                 // Streamed in uneven chunks, as an SPI producer would.
-                let body = text_body();
-                for chunk in body.chunks(29_000) {
-                    w.response_body_content(chunk);
-                }
+                let chunks = text_body().chunks(29_000).map(Bytes::copy_from_slice).collect();
+                pump_chunks(w, chunks);
+                return;
             }
             (_, "/deferred") => {
                 // The whole response is produced later, off the request
@@ -82,13 +110,14 @@ impl ServerHandler for App {
                 std::thread::spawn(move || {
                     handle.execute(move |w| w.headers(h));
                     for chunk in text_body().chunks(50_000) {
-                        let c = chunk.to_vec();
-                        handle.execute(move |w| w.response_body_content(&c));
+                        let c = Bytes::copy_from_slice(chunk);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        handle.execute(move |w| push_chunk(w, c, tx));
+                        let _ = rx.recv();
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     handle.execute(|w| {
-                        w.end_response_body();
-                        w.complete();
+                        w.end_message();
                     });
                 });
                 return;
@@ -98,11 +127,8 @@ impl ServerHandler for App {
                 let handle = w.response_handle();
                 handle.execute(move |w| {
                     w.headers(h);
-                    for chunk in text_body()[..60_000].chunks(7_000) {
-                        w.response_body_content(chunk);
-                    }
-                    w.end_response_body();
-                    w.complete();
+                    let chunks = text_body()[..60_000].chunks(7_000).map(Bytes::copy_from_slice).collect();
+                    pump_chunks(w, chunks);
                 });
                 return;
             }
@@ -111,24 +137,24 @@ impl ServerHandler for App {
                 h.set("content-type", "text/plain");
                 h.set("content-encoding", "identity");
                 w.headers(h);
-                w.response_body_content(&text_body()[..5000]);
+                w.body_content(&mut Bytes::copy_from_slice(&text_body()[..5000]));
             }
             (_, "/notransform") => {
                 h.set("content-type", "text/plain");
                 h.set("cache-control", "public, no-transform");
                 w.headers(h);
-                w.response_body_content(&text_body()[..5000]);
+                w.body_content(&mut Bytes::copy_from_slice(&text_body()[..5000]));
             }
             (_, "/small") => {
                 h.set("content-type", "text/plain");
                 h.set("content-length", "10");
                 w.headers(h);
-                w.response_body_content(b"tiny reply");
+                w.body_content(&mut Bytes::from_static(b"tiny reply"));
             }
             (_, "/binary") => {
                 h.set("content-type", "image/png");
                 w.headers(h);
-                w.response_body_content(&vec![7u8; 4000]);
+                w.body_content(&mut Bytes::from(vec![7u8; 4000]));
             }
             (_, "/empty") => {
                 h.set("content-type", "text/plain");
@@ -139,8 +165,7 @@ impl ServerHandler for App {
                 w.headers(h);
             }
         }
-        w.end_response_body();
-        w.complete();
+        w.end_message();
     }
 }
 

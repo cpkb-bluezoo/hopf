@@ -4,10 +4,12 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use hopf_core::{subsystem_log, ConnHandle, Endpoint, LogLevel};
+use hopf_core::{subsystem_log, Bytes, ConnHandle, Endpoint, LogLevel};
 
 use crate::headers::Headers;
-use crate::stream::{ProtocolUpgradeHandler, ResponseControl, ServerResponseHandle, ServerWriter};
+use crate::stream::{
+    ProtocolUpgradeHandler, ResponseControl, ServerResponseHandle, ServerWriter, WritableCallback,
+};
 use crate::tunnel::TunnelSink;
 
 /// Outbound response fields for one HTTP/3 request stream.
@@ -224,13 +226,20 @@ impl ServerWriter for H3SessionWriter {
 
     fn start_response_body(&mut self) {}
 
-    fn response_body_content(&mut self, data: &[u8]) {
+    fn body_content(&mut self, data: &mut Bytes) {
         self.with_shared(|s| {
             s.body.extend_from_slice(data);
         });
+        data.clear();
     }
 
-    fn end_response_body(&mut self) {
+    fn on_writable(&mut self, callback: WritableCallback) {
+        // Everything is taken as it comes, so there is always room: run the
+        // callback on the next turn of the loop, as the contract says.
+        ArcH3ResponseControl::new(Arc::clone(&self.control)).execute(callback);
+    }
+
+    fn end_message(&mut self) {
         self.with_shared(|s| {
             s.complete = true;
         });
@@ -239,12 +248,6 @@ impl ServerWriter for H3SessionWriter {
     fn trailers(&mut self, headers: Headers) {
         self.with_shared(|s| {
             s.trailers = Some(headers);
-            s.complete = true;
-        });
-    }
-
-    fn complete(&mut self) {
-        self.with_shared(|s| {
             s.complete = true;
         });
     }

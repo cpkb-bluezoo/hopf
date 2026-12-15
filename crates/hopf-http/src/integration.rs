@@ -11,7 +11,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use hopf_core::{Endpoint, ProtocolHandler, Runtime, RuntimeConfig, TcpListenerConfig};
+use hopf_core::{Bytes, Endpoint, ProtocolHandler, Runtime, RuntimeConfig, TcpListenerConfig};
 
 use crate::client::{
     connect_auto, connect_http, connect_http2_upgrade, DialSettings, H3DialSettings, H3Discovery,
@@ -82,9 +82,7 @@ impl ServerHandler for FixedServerHandler {
         let mut h = Headers::new();
         h.set(":status", "200");
         response.headers(h);
-        response.response_body_content(b"hello-h2c-client");
-        response.end_response_body();
-        response.complete();
+        crate::write_body(response, Bytes::from_static(b"hello-h2c-client"));
     }
 }
 struct FixedServerFactory;
@@ -243,9 +241,7 @@ impl ServerHandler for CapturingServerHandler {
         let mut h = Headers::new();
         h.set(":status", "200");
         response.headers(h);
-        response.response_body_content(b"ok");
-        response.end_response_body();
-        response.complete();
+        crate::write_body(response, Bytes::from_static(b"ok"));
     }
 }
 
@@ -945,10 +941,7 @@ fn h3_response_completed_from_another_thread_is_sent() {
                     let mut h = Headers::new();
                     h.status(200);
                     w.headers(h);
-                    w.start_response_body();
-                    w.response_body_content(b"late");
-                    w.end_response_body();
-                    w.complete();
+                    crate::write_body(w, Bytes::from_static(b"late"));
                 });
             });
         }
@@ -1014,10 +1007,7 @@ fn h3_response_over_sixteen_megabytes_arrives_whole() {
             let mut h = Headers::new();
             h.status(200);
             response.headers(h);
-            response.start_response_body();
-            response.response_body_content(&vec![7u8; SIZE]);
-            response.end_response_body();
-            response.complete();
+            crate::write_body(response, Bytes::copy_from_slice(&vec![7u8; SIZE]));
         }
         fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
     }
@@ -1083,10 +1073,7 @@ impl ServerHandler for H3Hello {
         h.set("content-type", "text/plain");
         h.set("content-length", body.len().to_string());
         response.headers(h);
-        response.start_response_body();
-        response.response_body_content(body);
-        response.end_response_body();
-        response.complete();
+        crate::write_body(response, Bytes::copy_from_slice(body));
     }
     fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
 }
@@ -2458,9 +2445,7 @@ impl ServerHandler for EchoBodyHandler {
         let mut h = Headers::new();
         h.set(":status", "200");
         response.headers(h);
-        response.response_body_content(&self.body);
-        response.end_response_body();
-        response.complete();
+        crate::write_body(response, Bytes::copy_from_slice(&self.body));
     }
 }
 
@@ -2770,7 +2755,7 @@ fn fetch_sees_an_early_response(h2: bool) {
             h.status(413);
             h.set("content-length", "0");
             response.headers(h);
-            response.complete();
+            response.end_message();
         }
         fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
     }

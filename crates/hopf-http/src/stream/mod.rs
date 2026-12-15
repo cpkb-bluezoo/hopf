@@ -12,7 +12,7 @@ mod server;
 pub use client::{ClientHandler, ClientHandlerFactory, ClientWriter, ClientRequestHandle, ClientWriterTask, DiscardingClientWriter};
 pub use server::{
     ConnectionInfo, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
-    ServerResponseHandle, ServerWriter, DiscardingWriter};
+    ServerResponseHandle, ServerWriter, DiscardingWriter, WritableCallback, write_body};
 pub(crate) use server::ResponseControl;
 
 /// How this peer participates in an HTTP request/response exchange.

@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hopf_core::{ConnHandle, Endpoint, LoopBuf, ProtocolHandler};
+use hopf_core::{Bytes, ConnHandle, Endpoint, LoopBuf, ProtocolHandler};
 use hopf_quic::{
     listen_quic_hooks, DatagramDecode, QuicConnApi, QuicConnection, QuicDriverHandle,
     QuicListenHooksConfig, QuicServerConfig, StreamId, StreamKey,
@@ -17,6 +17,7 @@ use hopf_quic::{
 use crate::priority::PriorityParams;
 use crate::stream::{
     ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory, ServerResponseHandle, ServerWriter,
+    WritableCallback,
 };
 use crate::tunnel::stream_handle;
 use crate::{Headers, HttpLimits};
@@ -365,17 +366,17 @@ impl ServerWriter for H3Writer {
         self.session_writer().headers(headers);
     }
     fn start_response_body(&mut self) {}
-    fn response_body_content(&mut self, data: &[u8]) {
-        self.session_writer().response_body_content(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.session_writer().body_content(data);
     }
-    fn end_response_body(&mut self) {
-        self.session_writer().end_response_body();
+    fn on_writable(&mut self, callback: WritableCallback) {
+        self.session_writer().on_writable(callback);
+    }
+    fn end_message(&mut self) {
+        self.session_writer().end_message();
     }
     fn trailers(&mut self, headers: Headers) {
         self.session_writer().trailers(headers);
-    }
-    fn complete(&mut self) {
-        self.session_writer().complete();
     }
 
     fn upgrade(
@@ -2312,7 +2313,7 @@ mod request_validation_tests {
                 let mut h = Headers::new();
                 h.status(204);
                 response.headers(h);
-                response.complete();
+                response.end_message();
             }
         }
         fn aborted(&mut self, _response: &mut dyn ServerWriter, _err: &io::Error) {
@@ -2923,9 +2924,9 @@ mod non_incremental_slot_tests {
             let mut h = Headers::new();
             h.status(200);
             response.headers(h);
-            response.response_body_content(&self.body);
+            response.body_content(&mut Bytes::copy_from_slice(&self.body));
             if self.complete {
-                response.complete();
+                response.end_message();
             }
         }
         fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
@@ -2987,7 +2988,7 @@ mod non_incremental_slot_tests {
 
         // The first response ends from a deferred task, as a file streamed
         // off a worker would, and its stream is re-driven.
-        a.writer.response_handle().execute(|w| w.complete());
+        a.writer.response_handle().execute(|w| w.end_message());
         hopf_core::forward_slice(&mut a, &mut a_ep, &mut &[][..]);
         assert!(a_ep.closed);
         assert_eq!(peer_state.lock().unwrap().non_inc_active[3], None);
@@ -3108,7 +3109,7 @@ mod non_incremental_slot_tests {
         let events = Arc::default();
         let (mut stream, mut endpoint) = paused_stream(&events);
         stream.disconnected(&mut endpoint);
-        stream.writer.response_handle().execute(|w| w.complete());
+        stream.writer.response_handle().execute(|w| w.end_message());
         hopf_core::forward_slice(&mut stream, &mut endpoint, &mut &[][..]);
         assert_eq!(*events.lock().unwrap(), ["complete"]);
     }
@@ -3220,10 +3221,7 @@ mod smoke {
             h.set("content-type", "text/plain");
             h.set("content-length", body.len().to_string());
             response.headers(h);
-            response.start_response_body();
-            response.response_body_content(body);
-            response.end_response_body();
-            response.complete();
+            crate::write_body(response, Bytes::copy_from_slice(body));
         }
         fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
     }

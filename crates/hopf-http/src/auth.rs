@@ -125,7 +125,7 @@ impl BasicAuthHandler {
         );
         h.set("content-length", "0");
         response.headers(h);
-        response.complete();
+        response.end_message();
         self.challenged = true;
     }
 }
@@ -387,7 +387,7 @@ impl DigestAuthHandler {
         }
         h.set("content-length", "0");
         response.headers(h);
-        response.complete();
+        response.end_message();
         self.challenged = true;
     }
 }
@@ -510,7 +510,7 @@ impl BearerAuthHandler {
         h.set("www-authenticate", wa);
         h.set("content-length", "0");
         response.headers(h);
-        response.complete();
+        response.end_message();
         self.challenged = true;
     }
 }
@@ -620,10 +620,7 @@ mod tests {
             h.status(200);
             h.set("content-length", "2");
             response.headers(h);
-            response.start_response_body();
-            response.response_body_content(b"ok");
-            response.end_response_body();
-            response.complete();
+            crate::write_body(response, hopf_core::Bytes::from_static(b"ok"));
         }
         fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
     }

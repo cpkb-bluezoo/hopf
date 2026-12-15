@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use hopf_auth::RolePolicy;
 use hopf_core::storage::{StorageError, StorageExecutor};
+use hopf_core::Bytes;
 use hopf_http::auth::AUTHENTICATED_USER;
-use hopf_http::Headers;
+use hopf_http::{write_body, Headers};
 use hopf_http::{
     evaluate_preconditions, EntityTag, Precondition, ServerHandler,
     ServerResponseHandle, ServerWriter, Validators,
@@ -155,7 +156,7 @@ impl WebDavHandler {
         h.status(code);
         h.set("Content-Length", "0");
         w.headers(h);
-        w.complete();
+        w.end_message();
     }
 
     /// `403` with the `DAV:need-privileges` precondition (RFC 3744 section 7.1.1).
@@ -181,12 +182,7 @@ impl WebDavHandler {
         h.set("Content-Type", content_type);
         h.set("Content-Length", body.len().to_string());
         w.headers(h);
-        if !body.is_empty() {
-            w.start_response_body();
-            w.response_body_content(body);
-            w.end_response_body();
-        }
-        w.complete();
+        write_body(w, Bytes::copy_from_slice(body));
     }
 
     fn offload<F, T>(&self, w: &mut dyn ServerWriter, op: F, on_ok: impl FnOnce(T, &mut dyn ServerWriter) + Send + 'static)
@@ -210,6 +206,25 @@ impl WebDavHandler {
                 });
             },
         );
+    }
+}
+
+/// Hands `chunk` to the response and waits until it has taken all of it, so a
+/// reader faster than the peer holds one chunk and not the whole body.
+/// Returns `false` once the response has gone away.
+fn send_chunk(response: &ServerResponseHandle, chunk: Bytes) -> bool {
+    let (taken, wait) = std::sync::mpsc::channel::<()>();
+    response.execute(move |w| push_chunk(w, chunk, taken));
+    // If the connection closes the task, and with it the sender, is dropped.
+    wait.recv().is_ok()
+}
+
+fn push_chunk(w: &mut dyn ServerWriter, mut chunk: Bytes, taken: std::sync::mpsc::Sender<()>) {
+    w.body_content(&mut chunk);
+    if chunk.is_empty() {
+        let _ = taken.send(());
+    } else {
+        w.on_writable(Box::new(move |w| push_chunk(w, chunk, taken)));
     }
 }
 
@@ -407,7 +422,7 @@ impl WebDavHandler {
         }
         h.set("Content-Length", "0");
         w.headers(h);
-        w.complete();
+        w.end_message();
     }
 
     fn start_webdav_body(&mut self, w: &mut dyn ServerWriter) {
@@ -481,11 +496,10 @@ impl WebDavHandler {
                             h.set("Content-Length", html.len().to_string());
                             w.headers(h);
                             if is_get {
-                                w.start_response_body();
-                                w.response_body_content(&html);
-                                w.end_response_body();
+                                write_body(w, Bytes::from(html));
+                            } else {
+                                w.end_message();
                             }
-                            w.complete();
                         });
                         return Ok(());
                     }
@@ -513,7 +527,7 @@ impl WebDavHandler {
                                 h.set("Cache-Control", cc);
                             }
                             w.headers(h);
-                            w.complete();
+                            w.end_message();
                         });
                         return Ok(());
                     }
@@ -556,19 +570,23 @@ impl WebDavHandler {
                     if stream_body {
                         w.start_response_body();
                     } else {
-                        w.complete();
+                        w.end_message();
                     }
                 });
 
                 if let Some(mut f) = file {
-                    let mut buf = [0u8; 8192];
+                    let mut buf = vec![0u8; 32 * 1024];
                     let mut clean = true;
                     loop {
                         match f.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                let chunk = buf[..n].to_vec();
-                                rh.execute(move |w| w.response_body_content(&chunk));
+                                // Wait for the response to take the chunk
+                                // before reading the next.
+                                if !send_chunk(&rh, Bytes::copy_from_slice(&buf[..n])) {
+                                    // The response has gone away.
+                                    return Ok(());
+                                }
                             }
                             Err(_) => {
                                 clean = false;
@@ -577,10 +595,7 @@ impl WebDavHandler {
                         }
                     }
                     if clean {
-                        rh.execute(|w| {
-                            w.end_response_body();
-                            w.complete();
-                        });
+                        rh.execute(|w| w.end_message());
                     } else {
                         // Headers (with a Content-Length) already went out —
                         // finishing normally would send a truncated body
@@ -1046,10 +1061,7 @@ impl WebDavHandler {
                 let body = write_active_lock(&lock, &href);
                 h.set("Content-Length", body.len().to_string());
                 writer.headers(h);
-                writer.start_response_body();
-                writer.response_body_content(&body);
-                writer.end_response_body();
-                writer.complete();
+                write_body(writer, Bytes::from(body));
             }
         });
     }
@@ -1196,18 +1208,16 @@ impl WebDavHandler {
                     })
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
                     let chunk = ms.take_written();
-                    if !chunk.is_empty() {
-                        rh.execute(move |writer| writer.response_body_content(&chunk));
+                    if !chunk.is_empty() && !send_chunk(&rh, Bytes::from(chunk)) {
+                        // The response has gone away.
+                        return Ok(());
                     }
                 }
                 let tail = ms.finish();
-                rh.execute(move |writer| {
-                    if !tail.is_empty() {
-                        writer.response_body_content(&tail);
-                    }
-                    writer.end_response_body();
-                    writer.complete();
-                });
+                if !tail.is_empty() && !send_chunk(&rh, Bytes::from(tail)) {
+                    return Ok(());
+                }
+                rh.execute(|writer| writer.end_message());
                 Ok(())
             },
             move |result: Result<(), StorageError>| {

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use hopf_core::{ConnHandle, PeerAddr, SecurityInfo};
+use hopf_core::{Bytes, ConnHandle, PeerAddr, SecurityInfo};
 
 use crate::headers::Headers;
 
@@ -114,6 +114,25 @@ pub trait ServerHandler: Send {
 /// A deferred-write task passed to [`ResponseControl::execute`].
 pub(crate) type WriterTask = Box<dyn FnOnce(&mut dyn ServerWriter) + Send>;
 
+/// What [`ServerWriter::on_writable`] runs once there is room: it owns
+/// whatever it needs to carry on (a source, a read position) and is handed
+/// the writer to carry on with.
+pub type WritableCallback = Box<dyn FnOnce(&mut dyn ServerWriter) + Send>;
+
+/// Writes `body` and ends the message, however long the peer takes.
+///
+/// For a body that is already in memory: it gives the writer what it has
+/// room for, and carries on from [`ServerWriter::on_writable`] with the
+/// rest. The body stays in the one buffer it started in.
+pub fn write_body(writer: &mut dyn ServerWriter, mut body: Bytes) {
+    writer.body_content(&mut body);
+    if body.is_empty() {
+        writer.end_message();
+    } else {
+        writer.on_writable(Box::new(move |writer| write_body(writer, body)));
+    }
+}
+
 /// Transport-internal control plane for deferred response writes.
 ///
 /// H1/H2/H3 each provide an implementation; application code uses only
@@ -190,9 +209,11 @@ impl DiscardingWriter {
 impl ServerWriter for DiscardingWriter {
     fn headers(&mut self, _headers: Headers) {}
     fn start_response_body(&mut self) {}
-    fn response_body_content(&mut self, _data: &[u8]) {}
-    fn end_response_body(&mut self) {}
-    fn complete(&mut self) {}
+    fn body_content(&mut self, data: &mut Bytes) {
+        data.clear();
+    }
+    fn on_writable(&mut self, _callback: WritableCallback) {}
+    fn end_message(&mut self) {}
     fn conn_handle(&self) -> ConnHandle {
         self.conn.clone()
     }
@@ -322,22 +343,37 @@ pub trait ServerWriter {
     /// Flush response headers and begin the body.
     fn start_response_body(&mut self);
 
-    /// Write response body bytes (auto-chunked when applicable).
-    fn response_body_content(&mut self, data: &[u8]);
+    /// Takes as much of `data` as there is room for, which may be none, and
+    /// splits it off the front: what is left is still the caller's. The
+    /// writer never queues it. Chunking, framing and flow control are the
+    /// writer's concern.
+    ///
+    /// Room is whatever the connection, and on HTTP/2 and HTTP/3 the
+    /// stream, can take now. A body of up to 64 KiB offered to a response
+    /// with nothing yet written is taken whole, unless an earlier response
+    /// on the same HTTP/1.1 connection is still waiting to go out.
+    fn body_content(&mut self, data: &mut Bytes);
 
-    /// Finish the response body (sends final chunk if chunked).
-    fn end_response_body(&mut self);
+    /// Calls `callback` once, on the connection's thread, when there is
+    /// room. A second registration replaces the first. It never runs from
+    /// inside the call that registers it: if there is room already it runs
+    /// on the next turn of the loop. If the response fails the callback is
+    /// dropped and the handler is told through
+    /// [`ServerHandler::aborted`].
+    fn on_writable(&mut self, callback: WritableCallback);
+
+    /// Ends the message: flushes the headers if no body was ever written,
+    /// finishes a chunked body, and sends any trailers. Knows nothing of
+    /// what [`body_content`](Self::body_content) did not take.
+    fn end_message(&mut self);
 
     /// Buffer trailer headers sent after the response body (H2/H3).
     ///
     /// On HTTP/2 this becomes a second HEADERS frame with `END_STREAM`.
     /// On HTTP/3 this is a second HEADERS frame before stream FIN.
-    /// HTTP/1.1 ignores trailers (same gap as Gumdrop). Call after body
-    /// bytes and before or with [`complete`](Self::complete).
+    /// HTTP/1.1 ignores trailers. Call after the body and before
+    /// [`end_message`](Self::end_message).
     fn trailers(&mut self, _headers: Headers) {}
-
-    /// Complete the response (flushes headers if body was never started).
-    fn complete(&mut self);
 
     /// Switch this connection (H1) or stream (H2/H3) to an upgraded byte protocol.
     ///

@@ -10,12 +10,12 @@
 
 use std::sync::Arc;
 
-use hopf_core::ConnHandle;
+use hopf_core::{Bytes, ConnHandle};
 
 use crate::headers::Headers;
 use crate::stream::{
     ConnectionInfo, ProtocolUpgradeHandler, ResponseControl, ServerHandler, ServerHandlerFactory,
-    ServerResponseHandle, ServerWriter,
+    ServerResponseHandle, ServerWriter, WritableCallback,
 };
 
 /// Adjusts response headers in place.
@@ -61,20 +61,24 @@ impl ServerWriter for HookWriter<'_> {
         self.inner.start_response_body();
     }
 
-    fn response_body_content(&mut self, data: &[u8]) {
-        self.inner.response_body_content(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.inner.body_content(data);
     }
 
-    fn end_response_body(&mut self) {
-        self.inner.end_response_body();
+    fn on_writable(&mut self, callback: WritableCallback) {
+        let hook = Arc::clone(&self.hook);
+        self.inner.on_writable(Box::new(move |inner| {
+            let mut writer = HookWriter { inner, hook };
+            callback(&mut writer);
+        }));
+    }
+
+    fn end_message(&mut self) {
+        self.inner.end_message();
     }
 
     fn trailers(&mut self, headers: Headers) {
         self.inner.trailers(headers);
-    }
-
-    fn complete(&mut self) {
-        self.inner.complete();
     }
 
     fn upgrade(&mut self, headers: Headers, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {

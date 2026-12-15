@@ -4,11 +4,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use hopf_core::ConnHandle;
+use hopf_core::{Bytes, ConnHandle};
 
 use crate::headers::Headers;
 use crate::stream::{
     ConnectionInfo, ProtocolUpgradeHandler, ResponseControl, ServerResponseHandle, ServerWriter,
+    WritableCallback,
 };
 
 /// Outbound response fields for one server stream (shared with deferred execute).
@@ -194,13 +195,20 @@ impl ServerWriter for H2SessionWriter {
 
     fn start_response_body(&mut self) {}
 
-    fn response_body_content(&mut self, data: &[u8]) {
+    fn body_content(&mut self, data: &mut Bytes) {
         self.with_shared(|s| {
             s.body.extend_from_slice(data);
         });
+        data.clear();
     }
 
-    fn end_response_body(&mut self) {
+    fn on_writable(&mut self, callback: WritableCallback) {
+        // Everything is taken as it comes, so there is always room: run the
+        // callback on the next turn of the loop, as the contract says.
+        ArcH2ResponseControl::new(Arc::clone(&self.control)).execute(callback);
+    }
+
+    fn end_message(&mut self) {
         self.with_shared(|s| {
             s.done = true;
         });
@@ -209,12 +217,6 @@ impl ServerWriter for H2SessionWriter {
     fn trailers(&mut self, headers: Headers) {
         self.with_shared(|s| {
             s.trailers = Some(headers);
-            s.done = true;
-        });
-    }
-
-    fn complete(&mut self) {
-        self.with_shared(|s| {
             s.done = true;
         });
     }
@@ -269,7 +271,7 @@ mod tests {
         let mut h = Headers::new();
         h.status(200);
         w.headers(h);
-        w.response_body_content(b"abc");
+        w.body_content(&mut Bytes::from_static(b"abc"));
         let mut t = Headers::new();
         t.set("grpc-status", "0");
         w.trailers(t);

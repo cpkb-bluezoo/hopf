@@ -2,22 +2,78 @@
 
 //! Shared H1 response session for in-callback and deferred writes.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use hopf_core::{ConnHandle, Endpoint};
+use hopf_core::{Bytes, ConnHandle, Endpoint, WRITE_HIGH_WATER};
 
 use crate::headers::Headers;
 use crate::status::reason_phrase;
 use crate::stream::{
     ConnectionInfo, ProtocolUpgradeHandler, ResponseControl, ServerResponseHandle, ServerWriter,
+    WritableCallback,
 };
 use crate::utils::http_date_now;
 use crate::version::HttpVersion;
 
-/// Framing + outbound buffer shared by the codec driver and deferred
+/// A piece of body no larger than this is copied in among the framing
+/// around it, rather than queued as a part of its own.
+const COPY_BELOW: usize = 512;
+
+/// What has been written and not yet handed to the endpoint: small writes
+/// (the head, chunk framing) gathered into one buffer, and body given by
+/// reference as it came, in order.
+#[derive(Default)]
+pub(crate) struct OutQueue {
+    parts: VecDeque<Bytes>,
+    head: Vec<u8>,
+    len: usize,
+}
+
+impl OutQueue {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn push_small(&mut self, bytes: &[u8]) {
+        self.head.extend_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    pub(crate) fn push_bytes(&mut self, bytes: Bytes) {
+        if bytes.len() <= COPY_BELOW {
+            self.push_small(&bytes);
+            return;
+        }
+        self.seal();
+        self.len += bytes.len();
+        self.parts.push_back(bytes);
+    }
+
+    fn seal(&mut self) {
+        if !self.head.is_empty() {
+            self.parts.push_back(Bytes::from(std::mem::take(&mut self.head)));
+        }
+    }
+
+    fn take_parts(&mut self) -> Vec<Bytes> {
+        self.seal();
+        self.len = 0;
+        self.parts.drain(..).collect()
+    }
+}
+
+/// Framing + outbound queue shared by the codec driver and deferred
 /// [`ServerResponseHandle::execute`](ServerResponseHandle::execute).
 pub(crate) struct H1ResponseShared {
-    pub out: Vec<u8>,
+    pub out: OutQueue,
+    /// How much may be queued in `out` before the next flush: what the
+    /// endpoint could take at the last one.
+    pub room: usize,
+    /// Run once there is room to write more body.
+    pub writable: Option<WritableCallback>,
+    /// A write-ready callback is registered with the endpoint for it.
+    pub writable_armed: bool,
     pub close_connection: bool,
     pub response_headers: Option<Headers>,
     pub response_headers_sent: bool,
@@ -36,7 +92,10 @@ pub(crate) struct H1ResponseShared {
 impl H1ResponseShared {
     fn new() -> Self {
         Self {
-            out: Vec::new(),
+            out: OutQueue::default(),
+            room: WRITE_HIGH_WATER,
+            writable: None,
+            writable_armed: false,
             close_connection: false,
             response_headers: None,
             response_headers_sent: false,
@@ -55,6 +114,7 @@ impl H1ResponseShared {
         self.response_headers_sent = false;
         self.response_chunked = false;
         self.response_ended = false;
+        self.writable = None;
         self.method.clear();
         self.pause_request_body = false;
         // Keep `close_connection` across messages when Connection: close / HTTP/1.0.
@@ -116,10 +176,29 @@ impl H1ResponseControl {
         self.conn.lock().unwrap().clone()
     }
 
+    /// Everything queued, as one buffer, for a caller with no endpoint to
+    /// hand it to (the codec's own tests): it is taken at once, so there is
+    /// room again.
     pub(crate) fn take_outbound(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in self.take_outbound_parts() {
+            out.extend_from_slice(&part);
+        }
+        self.shared.lock().unwrap().room = WRITE_HIGH_WATER;
+        out
+    }
+
+    /// Everything queued, as the pieces it was written in.
+    pub(crate) fn take_outbound_parts(&self) -> Vec<Bytes> {
         let mut s = self.shared.lock().unwrap();
         s.needs_flush = false;
-        std::mem::take(&mut s.out)
+        s.out.take_parts()
+    }
+
+    /// The response failed or the connection is going: nothing more will be
+    /// written, so nothing is waiting for room.
+    pub(crate) fn drop_writable(&self) {
+        self.shared.lock().unwrap().writable = None;
     }
 
     /// Take a pending protocol-upgrade handler, if any.
@@ -142,8 +221,21 @@ impl H1ResponseControl {
         self.shared.lock().unwrap().needs_flush
     }
 
-    pub(crate) fn reset_message_fields(&self) {
-        self.shared.lock().unwrap().reset_message();
+    /// The request has been received in full: its body is no longer
+    /// being held back. The response may still be going out, so its own
+    /// state is left alone until the next request begins.
+    pub(crate) fn end_request(&self) {
+        self.shared.lock().unwrap().pause_request_body = false;
+    }
+
+    /// A new request has begun: if the last response has ended, start the
+    /// next one from a clean slate. A response still going out is carried
+    /// on.
+    pub(crate) fn begin_request(&self) {
+        let mut s = self.shared.lock().unwrap();
+        if s.response_ended {
+            s.reset_message();
+        }
     }
 
     pub(crate) fn set_version(&self, version: HttpVersion) {
@@ -181,14 +273,20 @@ impl H1ResponseControl {
              {body}",
             body.len()
         );
-        s.out.extend_from_slice(msg.as_bytes());
+        s.out.push_small(msg.as_bytes());
         s.response_headers_sent = true;
         s.response_ended = true;
         s.close_connection = true;
+        s.writable = None;
     }
 
     pub(crate) fn extend_out(&self, bytes: &[u8]) {
-        self.shared.lock().unwrap().out.extend_from_slice(bytes);
+        self.shared.lock().unwrap().out.push_small(bytes);
+    }
+
+    /// Queue `bytes` after what is already written, without copying them.
+    pub(crate) fn extend_out_bytes(&self, bytes: Bytes) {
+        self.shared.lock().unwrap().out.push_bytes(bytes);
     }
 
     fn apply_pause_to_endpoint(ep: &mut dyn Endpoint, pause: bool) {
@@ -199,12 +297,47 @@ impl H1ResponseControl {
         }
     }
 
-    fn flush_to_endpoint(self: &Arc<Self>, ep: &mut dyn Endpoint) {
-        let out = self.take_outbound();
-        if !out.is_empty() {
-            ep.send(&out);
+    /// Hand everything queued to `ep` without copying it, say how much it
+    /// can take now, and see that a writer waiting for room is told.
+    pub(crate) fn flush_to_endpoint(self: &Arc<Self>, ep: &mut dyn Endpoint) {
+        for part in self.take_outbound_parts() {
+            ep.send_bytes(part);
         }
         Self::apply_pause_to_endpoint(ep, self.pause_request_body_flag());
+        self.arm_writable(ep);
+        // A response that finished later than the request, from a deferred
+        // write or a wait for room, still ends a `Connection: close`.
+        if self.wants_close() {
+            ep.close();
+        }
+    }
+
+    /// Publish the endpoint's room, and if a writer is waiting for more,
+    /// ask to be told when there is some: on the next turn of the loop if
+    /// there is already.
+    fn arm_writable(self: &Arc<Self>, ep: &mut dyn Endpoint) {
+        let mut s = self.shared.lock().unwrap();
+        s.room = ep.write_room();
+        if s.writable.is_none() || s.writable_armed {
+            return;
+        }
+        s.writable_armed = true;
+        drop(s);
+        let this = Arc::clone(self);
+        ep.on_write_ready(Some(Box::new(move |ep| {
+            this.shared.lock().unwrap().writable_armed = false;
+            this.run_writable();
+            this.flush_to_endpoint(ep);
+        })));
+    }
+
+    /// Run the callback waiting for room, if there still is one.
+    fn run_writable(self: &Arc<Self>) {
+        let callback = self.shared.lock().unwrap().writable.take();
+        if let Some(callback) = callback {
+            let mut writer = self.writer();
+            callback(&mut writer);
+        }
     }
 
     fn try_flush_after_execute(self: &Arc<Self>) {
@@ -317,7 +450,7 @@ impl H1SessionWriter {
             msg.push_str(&format!("{}: {}\r\n", h.name, h.value));
         }
         msg.push_str("\r\n");
-        s.out.extend_from_slice(msg.as_bytes());
+        s.out.push_small(msg.as_bytes());
         s.response_headers_sent = true;
     }
 }
@@ -337,7 +470,7 @@ impl ServerWriter for H1SessionWriter {
                 msg.push_str(&format!("{}: {}\r\n", h.name, h.value));
             }
             msg.push_str("\r\n");
-            s.out.extend_from_slice(msg.as_bytes());
+            s.out.push_small(msg.as_bytes());
         });
     }
 
@@ -357,46 +490,53 @@ impl ServerWriter for H1SessionWriter {
         self.with_shared(Self::flush_response_headers);
     }
 
-    fn response_body_content(&mut self, data: &[u8]) {
+    fn body_content(&mut self, data: &mut Bytes) {
         self.with_shared(|s| {
+            if data.is_empty() {
+                return;
+            }
             if !s.response_headers_sent {
                 Self::flush_response_headers(s);
             }
             if s.method == "HEAD" || s.response_ended {
+                // No body goes out: there is nothing to wait for.
+                data.clear();
                 return;
             }
+            let room = s.room.saturating_sub(s.out.len());
+            let n = data.len().min(room);
+            if n == 0 {
+                return;
+            }
+            let piece = data.split_to(n);
             if s.response_chunked {
-                let hdr = format!("{:x}\r\n", data.len());
-                s.out.extend_from_slice(hdr.as_bytes());
-                s.out.extend_from_slice(data);
-                s.out.extend_from_slice(b"\r\n");
+                s.out.push_small(format!("{n:x}\r\n").as_bytes());
+                s.out.push_bytes(piece);
+                s.out.push_small(b"\r\n");
             } else {
-                s.out.extend_from_slice(data);
+                s.out.push_bytes(piece);
             }
         });
     }
 
-    fn end_response_body(&mut self) {
+    fn on_writable(&mut self, callback: WritableCallback) {
         self.with_shared(|s| {
-            if !s.response_headers_sent {
-                Self::flush_response_headers(s);
+            if !s.response_ended {
+                s.writable = Some(callback);
             }
-            if s.response_chunked && s.method != "HEAD" {
-                s.out.extend_from_slice(b"0\r\n\r\n");
-            }
-            s.response_ended = true;
         });
     }
 
-    fn complete(&mut self) {
+    fn end_message(&mut self) {
         self.with_shared(|s| {
             if !s.response_headers_sent {
                 Self::flush_response_headers(s);
             }
             if s.response_chunked && !s.response_ended && s.method != "HEAD" {
-                s.out.extend_from_slice(b"0\r\n\r\n");
+                s.out.push_small(b"0\r\n\r\n");
             }
             s.response_ended = true;
+            s.writable = None;
         });
     }
 
@@ -413,6 +553,7 @@ impl ServerWriter for H1SessionWriter {
         s.response_chunked = false;
         Self::flush_response_headers(&mut s);
         s.response_ended = true;
+        s.writable = None;
         s.upgrade_handler = Some(handler);
         true
     }

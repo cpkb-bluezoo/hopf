@@ -1,0 +1,223 @@
+// Copyright (C) 2026 Chris Burdess <dog@gnu.org>
+
+//! A response many times the size of the buffers, sent to a peer slower than
+//! the source, holds no more heap for being longer. The test has this binary
+//! to itself, since it counts every allocation in it.
+//!
+//! Run with `cargo test -p hopf-http --features integration --test write_memory`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hopf_core::{Bytes, ProtocolHandler, Runtime, RuntimeConfig, TcpListenerConfig};
+use hopf_http::{
+    ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
+    ServerHandler, ServerHandlerFactory, ServerWriter,
+};
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
+        PEAK.fetch_max(live, Ordering::SeqCst);
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+static TOTAL_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// 64 MiB, or what `WRITE_MEMORY_MIB` says, for trying other sizes.
+fn total() -> u64 {
+    *TOTAL_BYTES.get_or_init(|| {
+        let mib = std::env::var("WRITE_MEMORY_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        mib * 1024 * 1024
+    })
+}
+const BLOCK: u64 = 16 * 1024;
+const PAUSE_EVERY: usize = 64 * 1024;
+
+/// A block that does not compress: what a pseudo-random generator makes of
+/// `seed`.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Writes `left` more bytes in blocks, a block at a time, waiting for room
+/// whenever the writer takes only part of one.
+fn send_some(response: &mut dyn ServerWriter, mut left: u64, mut block: Bytes, random: bool) {
+    loop {
+        if block.is_empty() {
+            if left == 0 {
+                response.end_message();
+                return;
+            }
+            let n = left.min(BLOCK);
+            left -= n;
+            block = if random {
+                Bytes::from(noise(left, n as usize))
+            } else {
+                Bytes::from(vec![7u8; n as usize])
+            };
+        }
+        response.body_content(&mut block);
+        if !block.is_empty() {
+            response.on_writable(Box::new(move |response| send_some(response, left, block, random)));
+            return;
+        }
+    }
+}
+
+struct Big {
+    sized: bool,
+    random: bool,
+}
+
+impl ServerHandler for Big {
+    fn headers(&mut self, response: &mut dyn ServerWriter, _headers: &Headers) {
+        let mut h = Headers::new();
+        h.status(200);
+        if self.random {
+            h.set("content-type", "text/plain");
+        }
+        if self.sized {
+            h.set("content-length", total().to_string());
+        }
+        response.headers(h);
+        send_some(response, total(), Bytes::new(), self.random);
+    }
+    fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}
+}
+
+struct BigFactory {
+    sized: bool,
+    random: bool,
+}
+
+impl ServerHandlerFactory for BigFactory {
+    fn create_handler(&self) -> Box<dyn ServerHandler> {
+        Box::new(Big { sized: self.sized, random: self.random })
+    }
+}
+
+/// Reads a whole response, a little slower than the server can send it.
+/// Returns the bytes read and the last five of them.
+fn slow_get(addr: std::net::SocketAddr, extra: &str) -> (u64, Vec<u8>, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(format!("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}\r\n").as_bytes())
+        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut count = 0usize;
+    let mut tail = Vec::new();
+    let mut head = Vec::new();
+    loop {
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => panic!("read failed after {count} bytes: {e}"),
+        };
+        if n == 0 {
+            break;
+        }
+        if (count + n) / PAUSE_EVERY != count / PAUSE_EVERY {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if head.len() < 512 {
+            head.extend_from_slice(&buf[..n.min(512)]);
+        }
+        count += n;
+        tail.extend_from_slice(&buf[..n]);
+        let keep = tail.len().saturating_sub(5);
+        tail.drain(..keep);
+    }
+    (count as u64, tail, String::from_utf8_lossy(&head).into_owned())
+}
+
+#[test]
+fn http1_response_heap_does_not_grow_with_its_size() {
+    let rt = Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap();
+    for sized in [true, false] {
+        let factory: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized, random: false });
+        let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+            Box::new(H1Endpoint::server(Arc::clone(&factory), HttpLimits::default(), false))
+                as Box<dyn ProtocolHandler>
+        });
+        let (addr, _) = rt.add_tcp_listener(listener).unwrap();
+
+        let before = LIVE.load(Ordering::SeqCst);
+        PEAK.store(before, Ordering::SeqCst);
+        let (count, tail, _) = slow_get(addr, "");
+        let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+        println!("sized={sized}: {count} bytes, peak heap growth {} KiB", grown / 1024);
+
+        // Headers, and for a chunked body the chunk framing, come on top.
+        assert!(count > total(), "sized={sized}: only {count} bytes arrived");
+        assert!(count < total() + total() / 100, "sized={sized}: {count} bytes");
+        if !sized {
+            assert_eq!(tail, b"0\r\n\r\n", "sized={sized}: the final chunk");
+        }
+        assert!(
+            grown < 8 * 1024 * 1024,
+            "sized={sized}: {} KiB of heap for {} KiB sent",
+            grown / 1024,
+            total() / 1024
+        );
+    }
+    rt.shutdown();
+}
+
+/// The same through the content-coding wrapper, which holds a block of
+/// output of its own: data that does not compress, so that what is read is
+/// about what is sent, and the coder has real work to hold back on.
+#[test]
+fn compressed_http1_response_heap_does_not_grow_with_its_size() {
+    let rt = Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap();
+    let limits = HttpLimits::default();
+    let inner: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized: false, random: true });
+    let factory: Arc<dyn ServerHandlerFactory> =
+        Arc::new(ContentEncodingServerFactory::new(inner, ServerContentEncodingPolicy::new(&limits)));
+    let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+        Box::new(H1Endpoint::server(Arc::clone(&factory), limits, false)) as Box<dyn ProtocolHandler>
+    });
+    let (addr, _) = rt.add_tcp_listener(listener).unwrap();
+
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let (count, tail, head) = slow_get(addr, "Accept-Encoding: gzip\r\n");
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    println!("compressed: {count} bytes, peak heap growth {} KiB", grown / 1024);
+
+    assert!(head.to_ascii_lowercase().contains("content-encoding: gzip"), "{head}");
+    assert!(count > total() / 2, "only {count} bytes arrived");
+    assert_eq!(tail, b"0\r\n\r\n", "the final chunk");
+    assert!(
+        grown < 8 * 1024 * 1024,
+        "{} KiB of heap for {} KiB sent",
+        grown / 1024,
+        total() / 1024
+    );
+    rt.shutdown();
+}

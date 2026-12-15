@@ -30,3 +30,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 hopf-core = { workspace = true, features = ["testing"] }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+
+[[test]]
+name = "write_memory"
+required-features = ["integration"]

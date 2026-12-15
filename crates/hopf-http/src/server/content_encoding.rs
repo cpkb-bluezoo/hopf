@@ -16,9 +16,10 @@
 //! It works below the version line: the same wrapper serves HTTP/1.1, HTTP/2
 //! and HTTP/3, because it only speaks [`ServerHandler`] / [`ServerWriter`].
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use hopf_core::ConnHandle;
+use hopf_core::{Bytes, ConnHandle};
 
 use crate::content_coding::{
     default_compressible, negotiate_accept_encoding, CodingError, CompressibleFn, ContentCoding,
@@ -28,8 +29,12 @@ use crate::headers::Headers;
 use crate::limits::HttpLimits;
 use crate::stream::{
     ConnectionInfo, ProtocolUpgradeHandler, ResponseControl, ServerHandler, ServerHandlerFactory,
-    ServerResponseHandle, ServerWriter,
+    ServerResponseHandle, ServerWriter, WritableCallback,
 };
+
+/// How much of the application's body is compressed at a time: what the
+/// compressed output of one step can add to the queue is bounded by it.
+const BLOCK: usize = 16 * 1024;
 
 /// What the server compresses and decodes.
 #[derive(Clone)]
@@ -171,6 +176,13 @@ struct ResponseState {
     decided: bool,
     encoder: Option<Encoder>,
     finished: bool,
+    /// Compressed output the transport had no room for yet.
+    queued: VecDeque<Bytes>,
+    /// The application ended the message while `queued` still held output:
+    /// end it once that has gone.
+    end_pending: bool,
+    /// The application's wait for room, run once `queued` is clear.
+    on_writable: Option<WritableCallback>,
 }
 
 impl ResponseState {
@@ -256,41 +268,92 @@ impl ResponseState {
         }
     }
 
-    fn write(&mut self, inner: &mut dyn ServerWriter, data: &[u8]) {
-        if data.is_empty() {
+    /// Compress what the transport has room for, a block at a time, taking
+    /// it off the front of `data`. Anything not taken stays with the caller.
+    fn write(&mut self, inner: &mut dyn ServerWriter, data: &mut Bytes) {
+        if self.encoder.is_none() {
+            inner.body_content(data);
             return;
         }
-        match self.encoder.as_mut() {
-            Some(enc) => {
-                let _ = enc.push(data, &mut |out| {
+        loop {
+            self.drain(inner);
+            if data.is_empty() || !self.queued.is_empty() {
+                return;
+            }
+            let block = data.split_to(data.len().min(BLOCK));
+            let queued = &mut self.queued;
+            if let Some(enc) = self.encoder.as_mut() {
+                let _ = enc.push(&block, &mut |out| {
                     if !out.is_empty() {
-                        inner.response_body_content(out);
+                        queued.push_back(Bytes::copy_from_slice(out));
                     }
                 });
             }
-            None => inner.response_body_content(data),
         }
     }
 
-    fn finish(&mut self, inner: &mut dyn ServerWriter) {
+    /// Give the transport as much of the queued output as it will take.
+    fn drain(&mut self, inner: &mut dyn ServerWriter) {
+        while let Some(front) = self.queued.front_mut() {
+            inner.body_content(front);
+            if !front.is_empty() {
+                return;
+            }
+            self.queued.pop_front();
+        }
+    }
+
+    /// Compress what the encoder still holds, once.
+    fn finish(&mut self) {
         if self.finished {
             return;
         }
         self.finished = true;
+        let queued = &mut self.queued;
         if let Some(enc) = self.encoder.as_mut() {
             let _ = enc.finish(&mut |out| {
                 if !out.is_empty() {
-                    inner.response_body_content(out);
+                    queued.push_back(Bytes::copy_from_slice(out));
                 }
             });
         }
     }
 }
 
+/// Ask `inner` to say when it has room, so that what is queued goes out and
+/// the application's own wait, if any, is answered.
+fn arm(inner: &mut dyn ServerWriter, st: &Arc<Mutex<ResponseState>>) {
+    let st = Arc::clone(st);
+    inner.on_writable(Box::new(move |inner| {
+        let mut writer = CompressingWriter { inner, st };
+        writer.room_again();
+    }));
+}
+
 /// [`ServerWriter`] the wrapped handler talks to.
 struct CompressingWriter<'a> {
     inner: &'a mut dyn ServerWriter,
     st: Arc<Mutex<ResponseState>>,
+}
+
+impl CompressingWriter<'_> {
+    /// The transport has room: send what is queued, and when it is all gone
+    /// end the message if that is waiting, or tell the application.
+    fn room_again(&mut self) {
+        let mut st = self.st.lock().unwrap();
+        st.drain(self.inner);
+        if !st.queued.is_empty() {
+            drop(st);
+            arm(self.inner, &self.st);
+        } else if st.end_pending {
+            st.end_pending = false;
+            drop(st);
+            self.inner.end_message();
+        } else if let Some(callback) = st.on_writable.take() {
+            drop(st);
+            callback(self);
+        }
+    }
 }
 
 impl ServerWriter for CompressingWriter<'_> {
@@ -313,32 +376,40 @@ impl ServerWriter for CompressingWriter<'_> {
         self.inner.start_response_body();
     }
 
-    fn response_body_content(&mut self, data: &[u8]) {
+    fn body_content(&mut self, data: &mut Bytes) {
         let mut st = self.st.lock().unwrap();
         st.release(self.inner, true);
         st.write(self.inner, data);
+        if !st.queued.is_empty() {
+            drop(st);
+            arm(self.inner, &self.st);
+        }
     }
 
-    fn end_response_body(&mut self) {
+    fn on_writable(&mut self, callback: WritableCallback) {
+        self.st.lock().unwrap().on_writable = Some(callback);
+        arm(self.inner, &self.st);
+    }
+
+    fn end_message(&mut self) {
         let mut st = self.st.lock().unwrap();
         // No body was ever written: forward headers untouched.
         st.release(self.inner, false);
-        st.finish(self.inner);
-        drop(st);
-        self.inner.end_response_body();
+        st.finish();
+        st.drain(self.inner);
+        if st.queued.is_empty() {
+            drop(st);
+            self.inner.end_message();
+        } else {
+            st.end_pending = true;
+            drop(st);
+            arm(self.inner, &self.st);
+        }
     }
 
     fn trailers(&mut self, headers: Headers) {
         self.st.lock().unwrap().release(self.inner, false);
         self.inner.trailers(headers);
-    }
-
-    fn complete(&mut self) {
-        let mut st = self.st.lock().unwrap();
-        st.release(self.inner, false);
-        st.finish(self.inner);
-        drop(st);
-        self.inner.complete();
     }
 
     fn upgrade(&mut self, headers: Headers, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
@@ -438,7 +509,7 @@ impl ContentEncodingHandler {
             st.pending = None;
         }
         w.headers(h);
-        w.complete();
+        w.end_message();
     }
 
     fn writer<'a>(&self, w: &'a mut dyn ServerWriter) -> CompressingWriter<'a> {

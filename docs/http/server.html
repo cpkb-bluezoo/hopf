@@ -143,7 +143,8 @@
 </ol>
 <p>Without a body: <code>headers</code> → <code>request_complete</code>. Body callbacks have empty default implementations.</p>
 <p><code>aborted(&amp;mut dyn ServerWriter, &amp;io::Error)</code> fires at most once when the peer ends the stream abruptly or the connection goes away before the response is finished (<code>RST_STREAM</code> or <code>GOAWAY</code> on HTTP/2, a stream reset or <code>STOP_SENDING</code> on HTTP/3, a connection close on HTTP/1.1). It never fires after the response has completed. A handler that answers over time (a streaming body, server-sent events) uses it to stop its work; later writes go nowhere.</p>
-<div class="sourceCode" id="cb1"><pre class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">hopf_http::</span><span class="op">{</span>Headers<span class="op">,</span> ServerHandler<span class="op">,</span> ServerWriter<span class="op">};</span></span>
+<div class="sourceCode" id="cb1"><pre class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">hopf_core::</span>Bytes<span class="op">;</span></span>
+<span id="cb1-1b"><a href="#cb1-1b" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">hopf_http::</span><span class="op">{</span>write_body<span class="op">,</span> Headers<span class="op">,</span> ServerHandler<span class="op">,</span> ServerWriter<span class="op">};</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="kw">struct</span> Hello<span class="op">;</span></span>
 <span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a></span>
@@ -154,10 +155,7 @@
 <span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>        h<span class="op">.</span>status(<span class="dv">200</span>)<span class="op">;</span></span>
 <span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>        h<span class="op">.</span>set(<span class="st">&quot;content-type&quot;</span><span class="op">,</span> <span class="st">&quot;text/plain&quot;</span>)<span class="op">;</span></span>
 <span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>headers(h)<span class="op">;</span></span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>start_response_body()<span class="op">;</span></span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>response_body_content(<span class="pp">format!</span>(<span class="st">&quot;hello {path}</span><span class="sc">\n</span><span class="st">&quot;</span>)<span class="op">.</span>as_bytes())<span class="op">;</span></span>
-<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>end_response_body()<span class="op">;</span></span>
-<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>complete()<span class="op">;</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>        <span class="pp">hopf_http::</span>write_body(response<span class="op">,</span> <span class="pp">Bytes::</span>from(<span class="pp">format!</span>(<span class="st">&quot;hello {path}</span><span class="sc">\n</span><span class="st">&quot;</span>)))<span class="op">;</span></span>
 <span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
 <span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> request_complete(<span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">self</span><span class="op">,</span> _response<span class="op">:</span> <span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">dyn</span> ServerWriter) <span class="op">{}</span></span>
@@ -181,27 +179,27 @@
 </tr>
 <tr>
 <td><code>headers(Headers)</code></td>
-<td>Buffer response headers (flush on body start or <code>complete</code>)</td>
+<td>Buffer response headers (flush on body start or <code>end_message</code>)</td>
 </tr>
 <tr>
 <td><code>start_response_body()</code></td>
 <td>Flush headers and begin the body</td>
 </tr>
 <tr>
-<td><code>response_body_content(&amp;[u8])</code></td>
-<td>Write body bytes (auto-chunked when applicable)</td>
+<td><code>body_content(&amp;mut Bytes)</code></td>
+<td>Take as much of the buffer as there is room for, which may be none, and split it off the front (auto-chunked when applicable). What is not taken stays with the caller; the writer never queues it</td>
 </tr>
 <tr>
-<td><code>end_response_body()</code></td>
-<td>Finish body (final chunk if chunked)</td>
+<td><code>on_writable(callback)</code></td>
+<td>Run <code>callback</code> once, on the connection&rsquo;s thread, when there is room. A second registration replaces the first. It never runs from inside the call that registers it, and is dropped if the response fails</td>
 </tr>
 <tr>
 <td><code>trailers(Headers)</code></td>
 <td>Trailer headers after the body (<strong>H2/H3</strong>; H1 ignores)</td>
 </tr>
 <tr>
-<td><code>complete()</code></td>
-<td>Complete the response (flushes headers if no body was started)</td>
+<td><code>end_message()</code></td>
+<td>End the response: flush headers if no body was started, finish a chunked body, send trailers</td>
 </tr>
 <tr>
 <td><code>upgrade(headers, handler)</code></td>
@@ -229,6 +227,26 @@
 </tr>
 </tbody>
 </table>
+<h3 id="writing-a-body">Writing a body</h3>
+<p>A response is written at the pace the peer takes it. <code>body_content</code> takes what there is room for, which may be none, and leaves the rest in the caller&rsquo;s buffer; <code>on_writable</code> says when to try again; <code>end_message</code> ends the response and knows nothing of what was not taken. Room is what the connection can take now, and on HTTP/1.1 it is the same room <code>Endpoint::write_room</code> reports. A body that is already in memory is written with <code>hopf_http::write_body(response, bytes)</code>, which does all three. A source is written one block at a time:</p>
+<pre class="sourceCode rust"><code class="sourceCode rust">fn send_some(response: &amp;mut dyn ServerWriter, mut source: Source) {
+    while let Some(mut block) = source.next_block() {
+        response.body_content(&amp;mut block);
+        if !block.is_empty() {
+            source.put_back(block);
+            response.on_writable(Box::new(move |r| send_some(r, source)));
+            return;
+        }
+    }
+    response.end_message();
+}</code></pre>
+<ul>
+<li>The callback runs once. A second registration replaces the first. It never runs from inside the call that registers it: if there is room already it runs on the next turn of the loop.</li>
+<li>If the response fails (the connection closes, or the peer resets the stream) the callback is dropped and the handler is told through <code>aborted</code>.</li>
+<li>Another thread gets to the connection with <code>ServerResponseHandle::execute</code>, then uses the same three methods.</li>
+<li>The content-coding, conditional, header and telemetry wrappers pass all three through, so a handler is written the same way whether or not it is wrapped. The compressing wrapper holds at most one block of output.</li>
+<li>HTTP/2 and HTTP/3 responses accept the whole buffer for now; their stream windows are not yet part of the room.</li>
+</ul>
 <p>Pseudo-headers on outbound responses use <code>Headers::status(u16)</code> (sets <code>:status</code>). Request inspection uses <code>:method</code>, <code>:path</code>, <code>:scheme</code>, <code>:authority</code>, plus ordinary fields.</p>
 <p><code>connection_info()</code> returns a <code>ConnectionInfo</code> snapshot: <code>remote_addr()</code>, <code>local_addr()</code>, <code>is_secure()</code>, and <code>security_info()</code> (ALPN, TLS protocol/cipher, SNI, and, for mTLS, the peer's certificate fingerprint and full DER certificate chain). Captured once per connection, so it's cheap to read from every callback; useful for access logging, per-client rate limiting, or gating on the mTLS fingerprint. Wired for H1 and H2 today; H3 (QUIC) returns the default (unknown/plaintext) until <code>hopf_quic::QuicConnApi</code> grows the equivalent accessors.</p>
 <h2 id="deferred-responses">Deferred responses</h2>
@@ -259,10 +277,7 @@
 <span id="cb2-24"><a href="#cb2-24" aria-hidden="true" tabindex="-1"></a>                h<span class="op">.</span>status(<span class="dv">200</span>)<span class="op">;</span></span>
 <span id="cb2-25"><a href="#cb2-25" aria-hidden="true" tabindex="-1"></a>                h<span class="op">.</span>set(<span class="st">&quot;content-type&quot;</span><span class="op">,</span> <span class="st">&quot;text/plain&quot;</span>)<span class="op">;</span></span>
 <span id="cb2-26"><a href="#cb2-26" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>headers(h)<span class="op">;</span></span>
-<span id="cb2-27"><a href="#cb2-27" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>start_response_body()<span class="op">;</span></span>
-<span id="cb2-28"><a href="#cb2-28" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>response_body_content(body<span class="op">.</span>as_bytes())<span class="op">;</span></span>
-<span id="cb2-29"><a href="#cb2-29" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>end_response_body()<span class="op">;</span></span>
-<span id="cb2-30"><a href="#cb2-30" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>complete()<span class="op">;</span></span>
+<span id="cb2-27"><a href="#cb2-27" aria-hidden="true" tabindex="-1"></a>                <span class="pp">hopf_http::</span>write_body(w<span class="op">,</span> <span class="pp">Bytes::</span>from(body))<span class="op">;</span></span>
 <span id="cb2-31"><a href="#cb2-31" aria-hidden="true" tabindex="-1"></a>                w<span class="op">.</span>resume_request_body()<span class="op">;</span></span>
 <span id="cb2-32"><a href="#cb2-32" aria-hidden="true" tabindex="-1"></a>            <span class="op">}</span>)<span class="op">;</span></span>
 <span id="cb2-33"><a href="#cb2-33" aria-hidden="true" tabindex="-1"></a>        <span class="op">}</span>)<span class="op">;</span></span>
@@ -421,10 +436,7 @@ response.headers(h);</code></pre>
 <span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a>        h<span class="op">.</span>set(<span class="st">&quot;content-type&quot;</span><span class="op">,</span> <span class="st">&quot;text/plain&quot;</span>)<span class="op">;</span></span>
 <span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>        h<span class="op">.</span>set(<span class="st">&quot;content-length&quot;</span><span class="op">,</span> <span class="st">&quot;6&quot;</span>)<span class="op">;</span></span>
 <span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>headers(h)<span class="op">;</span></span>
-<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>start_response_body()<span class="op">;</span></span>
-<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>response_body_content(<span class="st">b&quot;hello</span><span class="sc">\n</span><span class="st">&quot;</span>)<span class="op">;</span></span>
-<span id="cb5-24"><a href="#cb5-24" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>end_response_body()<span class="op">;</span></span>
-<span id="cb5-25"><a href="#cb5-25" aria-hidden="true" tabindex="-1"></a>        response<span class="op">.</span>complete()<span class="op">;</span></span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>        <span class="pp">hopf_http::</span>write_body(response<span class="op">,</span> <span class="pp">Bytes::</span>from_static(<span class="st">b&quot;hello</span><span class="sc">\n</span><span class="st">&quot;</span>))<span class="op">;</span></span>
 <span id="cb5-26"><a href="#cb5-26" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
 <span id="cb5-27"><a href="#cb5-27" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> request_complete(<span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">self</span><span class="op">,</span> _<span class="op">:</span> <span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">dyn</span> ServerWriter) <span class="op">{}</span></span>
 <span id="cb5-28"><a href="#cb5-28" aria-hidden="true" tabindex="-1"></a><span class="op">}</span></span>

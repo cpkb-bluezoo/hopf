@@ -17,8 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rcgen::generate_simple_self_signed;
+use hopf_core::Bytes;
 use hopf_http::{
-    h3::listen_h3, Headers, HttpLimits, ServerHandler, ServerHandlerFactory, ServerWriter,
+    h3::listen_h3, write_body, Headers, HttpLimits, ServerHandler, ServerHandlerFactory,
+    ServerWriter,
 };
 use hopf_quic::{server_config_from_pem, ALPN_H3};
 
@@ -32,10 +34,7 @@ impl ServerHandler for Hello {
         h.set("Content-Type", "text/plain; charset=utf-8");
         h.set("Content-Length", body.len().to_string());
         response.headers(h);
-        response.start_response_body();
-        response.response_body_content(body);
-        response.end_response_body();
-        response.complete();
+        write_body(response, Bytes::from_static(body));
     }
 
     fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}

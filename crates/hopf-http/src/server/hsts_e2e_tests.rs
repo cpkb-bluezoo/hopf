@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hopf_core::{acceptor_from_pem, connector_from_pem, Runtime};
+use hopf_core::{acceptor_from_pem, connector_from_pem, Bytes, Runtime};
 
 use crate::content_coding::e2e_tests::{rt, run_with, Job, Outcome};
 use crate::stream::{ServerHandler, ServerHandlerFactory, ServerWriter};
@@ -39,9 +39,8 @@ impl ServerHandler for App {
             }
             "/info" => {
                 w.headers(h);
-                w.response_body_content(describe(w).as_bytes());
-                w.end_response_body();
-                w.complete();
+                let body = describe(w);
+                crate::write_body(w, Bytes::from(body));
                 return;
             }
             "/own" => {
@@ -55,9 +54,7 @@ impl ServerHandler for App {
                 std::thread::spawn(move || {
                     handle.execute(move |w| {
                         w.headers(h);
-                        w.response_body_content(b"later");
-                        w.end_response_body();
-                        w.complete();
+                        crate::write_body(w, Bytes::from_static(b"later"));
                     });
                 });
                 return;
@@ -65,9 +62,7 @@ impl ServerHandler for App {
             _ => {}
         }
         w.headers(h);
-        w.response_body_content(b"body");
-        w.end_response_body();
-        w.complete();
+        crate::write_body(w, Bytes::from_static(b"body"));
     }
 }
 

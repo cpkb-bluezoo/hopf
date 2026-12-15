@@ -95,15 +95,7 @@ impl H1Endpoint {
 
     fn flush_server(&mut self, endpoint: &mut dyn Endpoint) {
         if let Some(codec) = self.server.as_mut() {
-            let out = codec.take_outbound();
-            if !out.is_empty() {
-                endpoint.send(&out);
-            }
-            if codec.pause_request_body() {
-                endpoint.pause_read();
-            } else {
-                endpoint.resume_read();
-            }
+            codec.flush(endpoint);
             if codec.wants_close() {
                 endpoint.close();
             }
@@ -317,5 +309,204 @@ mod tests {
         peer.drain();
         assert!(writable.load(Ordering::SeqCst), "told once the output drained");
         assert_eq!(req.request_body_content(&body[accepted..]).unwrap().min(1), 1, "room again");
+    }
+
+    // -- server response backpressure ------------------------------------
+
+    use hopf_core::{Bytes, WRITE_HIGH_WATER};
+
+    use crate::stream::{ServerHandler, ServerHandlerFactory, ServerWriter};
+    use crate::Headers;
+
+    /// What a [`Responder`] does with the request it is given.
+    #[derive(Clone)]
+    enum Reply {
+        /// A body of this many bytes, through `write_body`.
+        Body(usize),
+        /// The first block of a body, then a wait for room that sets the flag.
+        WaitsForRoom(Arc<AtomicBool>, Arc<Mutex<Option<std::sync::Weak<()>>>>),
+        /// An empty write, then a short chunked body.
+        EmptyThenShort,
+    }
+
+    struct Responder {
+        reply: Reply,
+        method: String,
+        aborted: Arc<AtomicBool>,
+        taken: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl ServerHandler for Responder {
+        fn headers(&mut self, response: &mut dyn ServerWriter, headers: &Headers) {
+            self.method = headers.method().unwrap_or("GET").to_string();
+            let mut h = Headers::new();
+            h.status(200);
+            match &self.reply {
+                Reply::Body(len) => {
+                    if self.method != "HEAD" {
+                        h.set("content-length", len.to_string());
+                    }
+                    response.headers(h);
+                    let body: Vec<u8> = (0..*len).map(|i| (i % 251) as u8).collect();
+                    let mut body = Bytes::from(body);
+                    if self.method == "HEAD" {
+                        response.body_content(&mut body);
+                        *self.taken.lock().unwrap() = Some(body.len());
+                        response.end_message();
+                    } else {
+                        crate::write_body(response, body);
+                    }
+                }
+                Reply::WaitsForRoom(flag, owned) => {
+                    h.set("content-length", "1000000");
+                    response.headers(h);
+                    let mut block = Bytes::from(vec![1u8; 100_000]);
+                    response.body_content(&mut block);
+                    assert!(!block.is_empty(), "only part of it fits");
+                    let flag = Arc::clone(flag);
+                    // Only the callback owns this.
+                    let token = Arc::new(());
+                    *owned.lock().unwrap() = Some(Arc::downgrade(&token));
+                    response.on_writable(Box::new(move |_| {
+                        let _held = &token;
+                        flag.store(true, Ordering::SeqCst);
+                    }));
+                    assert!(!self.reply_flag_set(), "not from inside the call that registers it");
+                }
+                Reply::EmptyThenShort => {
+                    response.headers(h);
+                    response.body_content(&mut Bytes::new());
+                    response.body_content(&mut Bytes::from_static(b"hello"));
+                    response.end_message();
+                }
+            }
+        }
+
+        fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}
+
+        fn aborted(&mut self, _response: &mut dyn ServerWriter, _err: &std::io::Error) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Responder {
+        fn reply_flag_set(&self) -> bool {
+            match &self.reply {
+                Reply::WaitsForRoom(flag, _) => flag.load(Ordering::SeqCst),
+                _ => false,
+            }
+        }
+    }
+
+    struct Replies {
+        reply: Reply,
+        aborted: Arc<AtomicBool>,
+        taken: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl ServerHandlerFactory for Replies {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Responder {
+                reply: self.reply.clone(),
+                method: String::new(),
+                aborted: Arc::clone(&self.aborted),
+                taken: Arc::clone(&self.taken),
+            })
+        }
+    }
+
+    fn responder(reply: Reply) -> (Peer<H1Endpoint>, Arc<AtomicBool>, Arc<Mutex<Option<usize>>>) {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let taken = Arc::new(Mutex::new(None));
+        let factory = Arc::new(Replies {
+            reply,
+            aborted: Arc::clone(&aborted),
+            taken: Arc::clone(&taken),
+        });
+        let peer = Peer::connect(H1Endpoint::server(factory, HttpLimits::default(), false), |_| false);
+        (peer, aborted, taken)
+    }
+
+    const GET: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    /// A response bigger than the connection will hold goes out a part at a
+    /// time, as the peer takes what it was sent: nothing is queued beyond
+    /// the room, and nothing is lost.
+    #[test]
+    fn a_response_larger_than_the_room_goes_out_as_the_peer_takes_it() {
+        const LEN: usize = 300_000;
+        let (mut peer, _, _) = responder(Reply::Body(LEN));
+        peer.write_and_receive_once(GET.as_bytes());
+        let mut wire = peer.take_bytes();
+        assert!(
+            wire.len() <= WRITE_HIGH_WATER,
+            "{} bytes queued with room for {WRITE_HIGH_WATER}",
+            wire.len()
+        );
+        let mut turns = 0;
+        loop {
+            let head_end = wire.windows(4).position(|w| w == b"\r\n\r\n");
+            if head_end.is_some_and(|at| wire.len() >= at + 4 + LEN) {
+                break;
+            }
+            turns += 1;
+            assert!(turns < 100, "the response stopped at {} bytes", wire.len());
+            peer.drain();
+            let more = peer.take_bytes();
+            assert!(more.len() <= WRITE_HIGH_WATER, "{} bytes in one turn", more.len());
+            wire.extend_from_slice(&more);
+        }
+        let at = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(wire.len() - at, LEN);
+        assert!(wire[at..].iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+        assert!(turns > 3, "went out in {turns} turns");
+    }
+
+    /// The callback does not run from inside the call that registers it, nor
+    /// before the peer has taken what was sent, and runs once after.
+    #[test]
+    fn a_writable_callback_waits_for_room_and_runs_once() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let (mut peer, _, _) = responder(Reply::WaitsForRoom(Arc::clone(&flag), Arc::default()));
+        peer.write_and_receive_once(GET.as_bytes());
+        assert!(!flag.load(Ordering::SeqCst), "waits until the output has drained");
+        peer.drain();
+        assert!(flag.load(Ordering::SeqCst), "told once there is room");
+    }
+
+    /// When the connection goes, a callback still waiting is dropped, so
+    /// whatever it owns is released, and the handler is told.
+    #[test]
+    fn a_connection_that_closes_drops_the_writable_callback_and_tells_the_handler() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let owned = Arc::new(Mutex::new(None));
+        let (mut peer, aborted, _) = responder(Reply::WaitsForRoom(Arc::clone(&flag), Arc::clone(&owned)));
+        peer.write_and_receive_once(GET.as_bytes());
+        let token = owned.lock().unwrap().clone().expect("registered");
+        assert!(token.upgrade().is_some(), "the callback holds it");
+        peer.disconnect();
+        assert!(aborted.load(Ordering::SeqCst), "the handler was told");
+        assert!(token.upgrade().is_none(), "the callback was dropped");
+        assert!(!flag.load(Ordering::SeqCst), "and never run");
+    }
+
+    /// An empty write is nothing: in particular it is not the zero-length
+    /// chunk that ends a chunked body.
+    #[test]
+    fn an_empty_write_is_not_the_end_of_a_chunked_body() {
+        let (mut peer, _, _) = responder(Reply::EmptyThenShort);
+        let wire = peer.run(GET);
+        let body = &wire[wire.find("\r\n\r\n").unwrap() + 4..];
+        assert_eq!(body, "5\r\nhello\r\n0\r\n\r\n");
+    }
+
+    /// A response to HEAD has no body, and what the handler offers is
+    /// consumed so that it is not left waiting for room.
+    #[test]
+    fn a_head_response_consumes_the_body_it_is_offered() {
+        let (mut peer, _, taken) = responder(Reply::Body(1000));
+        let wire = peer.run("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(wire.ends_with("\r\n\r\n"), "{wire:?}");
+        assert_eq!(*taken.lock().unwrap(), Some(0));
     }
 }

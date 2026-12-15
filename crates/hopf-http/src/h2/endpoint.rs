@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use hopf_core::{Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, TimerHandle};
+use hopf_core::{Bytes, Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, TimerHandle};
 
 use super::hpack::{Decoder, Encoder};
 use super::response::{ArcH2ResponseControl, H2ResponseControl, H2SessionWriter, H2WriterShared};
@@ -39,7 +39,7 @@ use crate::version::HttpVersion;
 use crate::stream::{ClientRequestHandle, ClientWriterTask};
 use crate::stream::{
     ClientHandler, ClientHandlerFactory, ClientWriter, ConnectionInfo, ProtocolUpgradeHandler,
-    ServerHandler, ServerHandlerFactory, ServerResponseHandle, ServerWriter,
+    ServerHandler, ServerHandlerFactory, ServerResponseHandle, ServerWriter, WritableCallback,
 };
 
 use super::flow::FlowControl;
@@ -260,20 +260,20 @@ impl ServerWriter for H2StreamWriter {
         self.session_writer().start_response_body();
     }
 
-    fn response_body_content(&mut self, data: &[u8]) {
-        self.session_writer().response_body_content(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.session_writer().body_content(data);
     }
 
-    fn end_response_body(&mut self) {
-        self.session_writer().end_response_body();
+    fn on_writable(&mut self, callback: WritableCallback) {
+        self.session_writer().on_writable(callback);
+    }
+
+    fn end_message(&mut self) {
+        self.session_writer().end_message();
     }
 
     fn trailers(&mut self, headers: Headers) {
         self.session_writer().trailers(headers);
-    }
-
-    fn complete(&mut self) {
-        self.session_writer().complete();
     }
 
     fn upgrade(
@@ -4746,9 +4746,7 @@ mod flush_scheduler_tests {
             let mut h = Headers::new();
             h.set(":status", "200");
             response.headers(h);
-            response.response_body_content(b"ok");
-            response.end_response_body();
-            response.complete();
+            crate::write_body(response, Bytes::from_static(b"ok"));
         }
     }
     struct ImmediateOkFactory;

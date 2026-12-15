@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use hopf_core::TimerHandle;
+use hopf_core::{Bytes, TimerHandle};
 use hopf_http::{
     ConnectionInfo, Headers, ServerHandler, ServerHandlerFactory, ServerResponseHandle,
     ServerWriter,
@@ -54,7 +54,7 @@ fn write_trailers_only(
     h.set("grpc-status", status.to_string());
     h.set("grpc-message", message);
     response.headers(h);
-    response.complete();
+    response.end_message();
 }
 
 /// Application SPI for RPC handling.
@@ -232,6 +232,9 @@ struct ChannelInner {
     /// A unary response: the first message also ends the call.
     unary: bool,
     queue: VecDeque<QueuedItem>,
+    /// The framed message the response took only part of: the rest goes
+    /// out before anything else.
+    partial: Option<Bytes>,
     messages_sent: usize,
     /// The end of the call has been queued (or it was cancelled): nothing
     /// more is accepted.
@@ -274,6 +277,7 @@ impl GrpcResponseChannel {
                 codec,
                 unary,
                 queue: VecDeque::new(),
+                partial: None,
                 messages_sent: 0,
                 closed: false,
                 cancelled: false,
@@ -335,6 +339,7 @@ impl GrpcResponseChannel {
         g.closed = true;
         g.cancelled = true;
         g.queue.clear();
+        g.partial = None;
     }
 
     fn schedule_flush(&self) {
@@ -366,6 +371,21 @@ impl GrpcResponseChannel {
 
     /// Write every queued message and, if queued, the end of the call.
     fn flush_into(&self, response: &mut dyn ServerWriter) {
+        // What the response took only part of last time goes first.
+        let partial = {
+            let mut g = self.inner.lock().unwrap();
+            if g.finished || g.cancelled {
+                return;
+            }
+            g.partial.take()
+        };
+        if let Some(mut rest) = partial {
+            response.body_content(&mut rest);
+            if !rest.is_empty() {
+                self.wait_for_room(response, rest);
+                return;
+            }
+        }
         loop {
             let (item, ct, accept, coding, threshold, headers_sent, response_md, trailing_md) = {
                 let mut g = self.inner.lock().unwrap();
@@ -407,7 +427,12 @@ impl GrpcResponseChannel {
                         response.headers(h);
                         response.start_response_body();
                     }
-                    response.response_body_content(&frame_message(&message, coding, threshold));
+                    let mut framed = Bytes::from(frame_message(&message, coding, threshold));
+                    response.body_content(&mut framed);
+                    if !framed.is_empty() {
+                        self.wait_for_room(response, framed);
+                        return;
+                    }
                 }
                 QueuedItem::Close { status, message } => {
                     if !headers_sent {
@@ -416,7 +441,6 @@ impl GrpcResponseChannel {
                         write_trailers_only(response, ct, &accept, status, &message, &response_md);
                         return;
                     }
-                    response.end_response_body();
                     let mut t = Headers::new();
                     t.set("grpc-status", status.to_string());
                     if !message.is_empty() {
@@ -424,11 +448,19 @@ impl GrpcResponseChannel {
                     }
                     trailing_md.apply_to(&mut t);
                     response.trailers(t);
-                    response.complete();
+                    response.end_message();
                     return;
                 }
             }
         }
+    }
+
+    /// The response took only part of a framed message: keep the rest, and
+    /// carry on from it when there is room.
+    fn wait_for_room(&self, response: &mut dyn ServerWriter, rest: Bytes) {
+        self.inner.lock().unwrap().partial = Some(rest);
+        let channel = self.clone();
+        response.on_writable(Box::new(move |w| channel.flush_into(w)));
     }
 
     /// Negotiated response codec (`Proto` or `Json`).
@@ -1025,10 +1057,7 @@ impl GrpcHandler {
         h.status(code);
         h.set("content-type", "text/plain");
         response.headers(h);
-        response.start_response_body();
-        response.response_body_content(message.as_bytes());
-        response.end_response_body();
-        response.complete();
+        hopf_http::write_body(response, Bytes::copy_from_slice(message.as_bytes()));
     }
 
     /// Fails the call with a gRPC status. Once the service has been
@@ -1467,14 +1496,15 @@ mod tests {
             self.headers = Some(headers);
         }
         fn start_response_body(&mut self) {}
-        fn response_body_content(&mut self, data: &[u8]) {
+        fn body_content(&mut self, data: &mut Bytes) {
             self.body.extend_from_slice(data);
+            data.clear();
         }
-        fn end_response_body(&mut self) {}
+        fn on_writable(&mut self, _: hopf_http::WritableCallback) {}
         fn trailers(&mut self, headers: Headers) {
             self.trailers = Some(headers);
         }
-        fn complete(&mut self) {}
+        fn end_message(&mut self) {}
         fn conn_handle(&self) -> ConnHandle {
             ConnHandle::from_execute(Arc::new(|task| task()))
         }

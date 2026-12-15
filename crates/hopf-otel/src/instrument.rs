@@ -4,9 +4,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use hopf_core::Bytes;
 use hopf_http::{
     ConnectionInfo, Headers, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
-    ServerResponseHandle, ServerWriter,
+    ServerResponseHandle, ServerWriter, WritableCallback,
 };
 
 use crate::access_log::{build_record, client_host, AccessRecordParams};
@@ -353,25 +354,28 @@ impl ServerWriter for InstrumentedWriter<'_> {
         self.inner.start_response_body();
     }
 
-    fn response_body_content(&mut self, data: &[u8]) {
-        {
-            let mut p = self.exchange.progress();
-            p.response_bytes = p.response_bytes.saturating_add(data.len() as u64);
-        }
-        self.inner.response_body_content(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        let offered = data.len();
+        self.inner.body_content(data);
+        let taken = (offered - data.len()) as u64;
+        let mut p = self.exchange.progress();
+        p.response_bytes = p.response_bytes.saturating_add(taken);
     }
 
-    fn end_response_body(&mut self) {
-        self.inner.end_response_body();
-        self.exchange.progress().response_ended = true;
+    fn on_writable(&mut self, callback: WritableCallback) {
+        let exchange = Arc::clone(self.exchange);
+        self.inner.on_writable(Box::new(move |inner| {
+            let mut writer = InstrumentedWriter { inner, exchange: &exchange };
+            callback(&mut writer);
+        }));
     }
 
     fn trailers(&mut self, headers: Headers) {
         self.inner.trailers(headers);
     }
 
-    fn complete(&mut self) {
-        self.inner.complete();
+    fn end_message(&mut self) {
+        self.inner.end_message();
         self.exchange.progress().response_ended = true;
         self.exchange.record(None);
     }
@@ -450,10 +454,7 @@ mod tests {
             // App can read traceparent for outbound clients.
             let _ = response.traceparent();
             response.headers(h);
-            response.start_response_body();
-            response.response_body_content(body);
-            response.end_response_body();
-            response.complete();
+            hopf_http::write_body(response, Bytes::from_static(body));
         }
         fn request_complete(&mut self, _: &mut dyn ServerWriter) {}
     }
@@ -484,11 +485,12 @@ mod tests {
             self.headers = Some(headers);
         }
         fn start_response_body(&mut self) {}
-        fn response_body_content(&mut self, data: &[u8]) {
+        fn body_content(&mut self, data: &mut Bytes) {
             self.body.extend_from_slice(data);
+            data.clear();
         }
-        fn end_response_body(&mut self) {}
-        fn complete(&mut self) {}
+        fn on_writable(&mut self, _: WritableCallback) {}
+        fn end_message(&mut self) {}
 
         fn conn_handle(&self) -> hopf_core::ConnHandle {
             hopf_core::ConnHandle::from_execute(std::sync::Arc::new(|task| task()))
@@ -679,9 +681,11 @@ mod tests {
         impl ServerWriter for Transport {
             fn headers(&mut self, _: Headers) {}
             fn start_response_body(&mut self) {}
-            fn response_body_content(&mut self, _: &[u8]) {}
-            fn end_response_body(&mut self) {}
-            fn complete(&mut self) {}
+            fn body_content(&mut self, data: &mut Bytes) {
+                data.clear();
+            }
+            fn on_writable(&mut self, _: WritableCallback) {}
+            fn end_message(&mut self) {}
             fn trailers(&mut self, _: Headers) {
                 self.0.lock().unwrap().push("response trailers");
             }
@@ -920,10 +924,7 @@ mod tests {
             let mut h = Headers::new();
             h.status(502);
             w.headers(h);
-            w.start_response_body();
-            w.response_body_content(b"bad");
-            w.end_response_body();
-            w.complete();
+            hopf_http::write_body(w, Bytes::from_static(b"bad"));
         });
         t.assert_recorded("\" 502 3");
     }

@@ -163,6 +163,19 @@ impl<H: ServerHandler> H1ServerCodec<H> {
         out
     }
 
+    /// Hand everything queued for the peer to `endpoint`, without copying
+    /// the body, and have a response waiting for room told when there is
+    /// some.
+    pub fn flush(&mut self, endpoint: &mut dyn hopf_core::Endpoint) {
+        if let Some(up) = self.driver.upgraded.as_mut() {
+            let out = up.take_outbound();
+            if !out.is_empty() {
+                self.driver.response.extend_out_bytes(hopf_core::Bytes::from(out));
+            }
+        }
+        self.driver.response.flush_to_endpoint(endpoint);
+    }
+
     /// Whether the peer should be closed after flushing outbound data.
     pub fn wants_close(&self) -> bool {
         if self.driver.response.wants_close() || self.driver.fatal.is_some() {
@@ -343,6 +356,7 @@ impl<H: ServerHandler> Driver<H> {
             std::io::ErrorKind::ConnectionReset,
             "connection closed before the response completed",
         );
+        self.response.drop_writable();
         self.with_app_response(|app, resp| app.aborted(resp, &err));
     }
 
@@ -354,7 +368,7 @@ impl<H: ServerHandler> Driver<H> {
         self.body_received = 0;
         self.chunked = false;
         self.body_started = false;
-        self.response.reset_message_fields();
+        self.response.end_request();
         self.partial_method = None;
         self.partial_target = None;
         self.version_ready = false;
@@ -498,6 +512,7 @@ impl<H: ServerHandler> Driver<H> {
 impl<H: ServerHandler> H1Events for Driver<H> {
     fn method(&mut self, value: &[u8]) -> Next {
         self.line_too_long_status = 414;
+        self.response.begin_request();
         let s = match self.as_str(value) {
             Ok(s) => s,
             Err(e) => return self.fail_stop(e),
@@ -693,6 +708,7 @@ impl<H: ServerHandler> H1Events for Driver<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hopf_core::Bytes;
     use crate::stream::ServerHandler;
     use std::sync::{Arc, Mutex};
 
@@ -721,10 +737,7 @@ mod tests {
             h.status(200);
             h.set("Content-Type", "text/plain");
             response.headers(h);
-            response.start_response_body();
-            response.response_body_content(b"ok");
-            response.end_response_body();
-            response.complete();
+            crate::write_body(response, Bytes::from_static(b"ok"));
         }
 
         fn start_request_body(&mut self, _response: &mut dyn ServerWriter) {
@@ -969,10 +982,7 @@ mod tests {
                 h.set("Content-Type", "text/plain");
                 h.set("Content-Length", "8");
                 w.headers(h);
-                w.start_response_body();
-                w.response_body_content(b"deferred");
-                w.end_response_body();
-                w.complete();
+                crate::write_body(w, Bytes::from_static(b"deferred"));
             };
             if self.from_thread {
                 let handle2 = handle.clone();
@@ -1033,7 +1043,7 @@ mod tests {
                     h.status(201);
                     h.set("Content-Length", "0");
                     w.headers(h);
-                    w.complete();
+                    w.end_message();
                 });
             }
         }
