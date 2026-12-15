@@ -49,6 +49,7 @@ pub(crate) mod base64url;
 mod cleartext;
 mod client_upgrade;
 mod endpoint;
+mod outbound;
 mod response;
 
 pub use cleartext::CleartextHttpEndpoint;

@@ -25,12 +25,16 @@
 //! schedules response DATA via the `Priority` header and `PRIORITY_UPDATE`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use hopf_core::{Bytes, Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, TimerHandle};
+use hopf_core::{
+    Bytes, Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, TimerHandle, WRITE_HIGH_WATER,
+};
 
 use super::hpack::{Decoder, Encoder};
+use super::outbound::Outbound;
 use super::response::{ArcH2ResponseControl, H2ResponseControl, H2SessionWriter, H2WriterShared};
 use crate::headers::Headers;
 use crate::tunnel::{stream_handle, TunnelSink};
@@ -172,7 +176,32 @@ impl TunnelSink for H2ServerSink {
     }
 
     fn write(&self, data: &[u8]) {
-        self.update(|shared| shared.body.extend_from_slice(data));
+        self.update(|shared| {
+            shared.room = shared.room.saturating_sub(data.len());
+            shared.body_len += data.len();
+            shared.body.push_back(Bytes::copy_from_slice(data));
+        });
+    }
+
+    fn write_room(&self, connection_room: usize) -> usize {
+        self.shared
+            .upgrade()
+            .map_or(0, |s| s.lock().unwrap().room.min(connection_room))
+    }
+
+    fn on_write_ready(
+        &self,
+        handle: &hopf_core::ConnHandle,
+        callback: Option<hopf_core::WriteReadyCallback>,
+        _connection: &mut dyn Endpoint,
+    ) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        shared.lock().unwrap().tunnel_ready = callback.map(|cb| (cb, handle.clone()));
+        // The pass that runs it is the connection's own.
+        self.deferred.streams.lock().unwrap().push(self.stream_id);
+        self.conn.poke();
     }
 
     fn finish(&self) {
@@ -341,6 +370,12 @@ struct H2ServerStream {
 /// removed by the caller; later deferred writes land in its buffer and are
 /// never flushed).
 fn abort_server_stream(stream: &mut H2ServerStream, err: &std::io::Error) {
+    // The response will not go on, so what was waiting to continue it never runs.
+    {
+        let mut shared = stream.writer.control.shared.lock().unwrap();
+        shared.writable = None;
+        shared.tunnel_ready = None;
+    }
     if let Some(up) = stream.upgraded.as_mut() {
         up.closed();
     } else {
@@ -618,7 +653,14 @@ pub struct H2Endpoint {
     /// The DATA frame being received was answered with a stream error
     /// already, so its remaining pieces are not answered again.
     data_rejected: bool,
-    out: Vec<u8>,
+    out: Outbound,
+    /// How much DATA the connection may still hand to the socket in this
+    /// pass: what it could take when the pass began, less what has gone
+    /// into [`Self::out`] since.
+    socket_room: usize,
+    /// A write-ready callback is registered with the socket for the
+    /// streams whose bodies are waiting on it.
+    socket_armed: Arc<AtomicBool>,
 
     decoder: Decoder,
     encoder: Encoder,
@@ -851,7 +893,9 @@ impl H2Endpoint {
             state: ConnState::ExpectPreface,
             parser: H2Parser::with_max_frame_size(DEFAULT_MAX_FRAME_SIZE),
             data_rejected: false,
-            out: Vec::new(),
+            out: Outbound::default(),
+            socket_room: WRITE_HIGH_WATER,
+            socket_armed: Arc::new(AtomicBool::new(false)),
             decoder: Decoder::new(4096),
             encoder: Encoder::new(4096),
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -1090,8 +1134,7 @@ impl H2Endpoint {
             ConnState::ExpectPreface
         };
 
-        endpoint.send(&self.out);
-        self.out.clear();
+        self.out.send_to(endpoint);
         self.arm_settings_ack_timer(endpoint);
     }
 
@@ -1138,8 +1181,7 @@ impl H2Endpoint {
             false,
         );
         self.state = ConnState::ExpectSettings;
-        endpoint.send(&self.out);
-        self.out.clear();
+        self.out.send_to(endpoint);
         self.arm_settings_ack_timer(endpoint);
     }
 
@@ -1148,7 +1190,7 @@ impl H2Endpoint {
     }
 
     pub(crate) fn take_outbound(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.out)
+        self.out.take_flat()
     }
 
     fn start_client_request(&mut self) {
@@ -1345,8 +1387,7 @@ impl H2Endpoint {
         );
 
         if !self.out.is_empty() {
-            endpoint.send(&self.out);
-            self.out.clear();
+            self.out.send_to(endpoint);
         }
         Some(stream_id)
     }
@@ -1370,8 +1411,7 @@ impl H2Endpoint {
         }
         self.flush_client_streams();
         if !self.out.is_empty() {
-            endpoint.send(&self.out);
-            self.out.clear();
+            self.out.send_to(endpoint);
         }
     }
 
@@ -1448,6 +1488,7 @@ impl H2Endpoint {
             priority: PriorityParams::default(),
         };
         Self::bind_server_stream(&self.conn, &self.connection_info, &self.deferred_flush, &mut stream);
+        stream.writer.control.shared.lock().unwrap().room = self.initial_room(STREAM_ID);
 
         stream.handler.headers(&mut stream.writer, &upgrade_headers);
         stream.capsule_mode = crate::capsule::capsule_protocol_enabled(&upgrade_headers);
@@ -1692,6 +1733,7 @@ impl H2Endpoint {
             priority: PriorityParams::default(),
         };
         Self::bind_server_stream(&self.conn, &self.connection_info, &self.deferred_flush, &mut stream);
+        stream.writer.control.shared.lock().unwrap().room = self.initial_room(stream_id);
 
         headers.strip_server_internal();
         stream.extended_connect = headers
@@ -1908,7 +1950,8 @@ impl H2Endpoint {
                     {
                         let mut shared = stream.writer.control.shared.lock().unwrap();
                         if !out.is_empty() {
-                            shared.body.extend_from_slice(&out);
+                            shared.body_len += out.len();
+                            shared.body.push_back(Bytes::from(out));
                         }
                         if wants_close {
                             shared.done = true;
@@ -2175,8 +2218,7 @@ impl H2Endpoint {
         }
         self.graceful_shutdown = true;
         frame::write_goaway(&mut self.out, u32::MAX >> 1, ERROR_NO_ERROR);
-        endpoint.send(&self.out);
-        self.out.clear();
+        self.out.send_to(endpoint);
         if self.server_streams.is_empty() {
             self.finish_graceful_shutdown(endpoint);
         }
@@ -2186,14 +2228,111 @@ impl H2Endpoint {
     /// graceful shutdown's in-flight streams have all drained.
     fn finish_graceful_shutdown(&mut self, endpoint: &mut dyn Endpoint) {
         self.send_goaway(ERROR_NO_ERROR);
-        endpoint.send(&self.out);
-        self.out.clear();
+        self.out.send_to(endpoint);
         endpoint.close();
     }
 
     // -----------------------------------------------------------------------
     // Server response flush
     // -----------------------------------------------------------------------
+
+    /// How much a stream may be written at its start: what its window and
+    /// the connection's allow, up to what one stream may have queued.
+    fn initial_room(&self, stream_id: u32) -> usize {
+        self.flow.available_send(stream_id).min(WRITE_HIGH_WATER)
+    }
+
+    /// Tell each response how much more it may write: what its stream and
+    /// the connection could send now, up to [`WRITE_HIGH_WATER`], less what
+    /// it has queued already. A body waiting on a window or on the socket
+    /// has used up its room, so its handler waits as well.
+    fn publish_rooms(&mut self) {
+        for (id, stream) in &self.server_streams {
+            let window = self.flow.available_send(*id).min(WRITE_HIGH_WATER);
+            let mut shared = stream.writer.control.shared.lock().unwrap();
+            shared.room = window.saturating_sub(shared.body_len);
+        }
+    }
+
+    /// Run the callback each response with room has been waiting to run,
+    /// once. Returns whether any ran.
+    fn run_writables(&mut self) -> bool {
+        let mut ready = Vec::new();
+        for stream in self.server_streams.values() {
+            let mut shared = stream.writer.control.shared.lock().unwrap();
+            if shared.room > 0 && !shared.end_sent && shared.writable.is_some() {
+                if let Some(callback) = shared.writable.take() {
+                    ready.push((Arc::clone(&stream.writer.control), callback));
+                }
+            }
+        }
+        let mut tunnels = Vec::new();
+        for stream in self.server_streams.values() {
+            let mut shared = stream.writer.control.shared.lock().unwrap();
+            if shared.room > 0 && !shared.end_sent && shared.tunnel_ready.is_some() {
+                tunnels.extend(shared.tunnel_ready.take());
+            }
+        }
+        let any = !ready.is_empty() || !tunnels.is_empty();
+        for (control, callback) in ready {
+            callback(&mut control.writer());
+        }
+        for (callback, handle) in tunnels {
+            // On a turn of its own, through the stream's endpoint.
+            handle.with_endpoint(move |endpoint| callback(endpoint));
+        }
+        any
+    }
+
+    /// Whether a response is waiting for room that it has now.
+    fn writable_ready(&self) -> bool {
+        self.server_streams.values().any(|s| {
+            let shared = s.writer.control.shared.lock().unwrap();
+            shared.room > 0
+                && !shared.end_sent
+                && (shared.writable.is_some() || shared.tunnel_ready.is_some())
+        })
+    }
+
+    /// Whether DATA is queued that only the socket's room is holding back.
+    fn blocked_on_socket(&self) -> bool {
+        self.socket_room == 0
+            && self.server_streams.iter().any(|(id, s)| {
+                s.writer.control.shared.lock().unwrap().body_len > 0
+                    && self.flow.available_send(*id) > 0
+            })
+    }
+
+    /// Send what the responses have queued, as far as the windows and the
+    /// socket allow, and let the ones that now have room write more. A
+    /// callback that registers another leaves it for the next pass, so one
+    /// that never fills its room cannot hold the connection here.
+    fn pump_server_streams(&mut self) {
+        self.drain_deferred_flush();
+        self.flush_server_streams();
+        self.publish_rooms();
+        if self.run_writables() {
+            self.drain_deferred_flush();
+            self.flush_server_streams();
+            self.publish_rooms();
+            if self.writable_ready() {
+                self.conn.poke();
+            }
+        }
+    }
+
+    /// Ask the socket to wake the connection when it has room, if responses
+    /// are waiting for it.
+    fn wait_for_socket(&mut self, endpoint: &mut dyn Endpoint) {
+        if !self.blocked_on_socket() || self.socket_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let armed = Arc::clone(&self.socket_armed);
+        endpoint.on_write_ready(Some(Box::new(move |endpoint| {
+            armed.store(false, Ordering::Release);
+            endpoint.poke_handler();
+        })));
+    }
 
     fn flush_server_streams(&mut self) {
         // RFC 9218 §10: schedule by urgency (lower first), then give
@@ -2402,7 +2541,8 @@ impl H2Endpoint {
                 let out = up.take_outbound();
                 let mut shared = stream.writer.control.shared.lock().unwrap();
                 if !out.is_empty() {
-                    shared.body.extend_from_slice(&out);
+                    shared.body_len += out.len();
+                    shared.body.push_back(Bytes::from(out));
                 }
                 if wants_close {
                     shared.done = true;
@@ -2410,7 +2550,7 @@ impl H2Endpoint {
             }
         }
 
-        let (headers, mut trailers, body, done, already_sent, upgraded) = {
+        let (headers, done, already_sent, upgraded, has_trailers, body_was_empty) = {
             let stream = match self.server_streams.get_mut(&stream_id) {
                 Some(s) => s,
                 None => return,
@@ -2419,6 +2559,7 @@ impl H2Endpoint {
             shared.needs_flush = false;
             if shared.end_sent {
                 shared.body.clear();
+                shared.body_len = 0;
                 return;
             }
             let upgraded = shared.upgraded || stream.upgraded.is_some();
@@ -2427,29 +2568,23 @@ impl H2Endpoint {
                     || (shared.done && stream.upgraded.as_ref().is_some_and(|u| u.wants_close())));
             if shared.response_headers.is_none()
                 && !shared.headers_sent
-                && body_empty(&shared)
+                && shared.body_len == 0
                 && shared.trailers.is_none()
             {
                 return;
             }
             let headers = shared.response_headers.take();
-            let trailers = if shared.done && !upgraded {
-                shared.trailers.take()
-            } else {
-                None
-            };
-            let body = std::mem::take(&mut shared.body);
             // Normal responses: END_STREAM when done. Upgraded streams stay open
             // until the tunnel is closed (WS Close, protocol error, `ConnHandle::close`).
             let done = (shared.done && !upgraded) || upgrade_closing;
+            let has_trailers = shared.done && !upgraded && shared.trailers.is_some();
             let already_sent = shared.headers_sent;
             if headers.is_some() {
                 shared.headers_sent = true;
             }
-            (headers, trailers, body, done, already_sent, upgraded)
+            (headers, done, already_sent, upgraded, has_trailers, shared.body_len == 0)
         };
 
-        let has_trailers = trailers.is_some();
         let headers_this_flush = headers.is_some();
 
         if let Some(mut headers) = headers {
@@ -2461,7 +2596,7 @@ impl H2Endpoint {
                     .encoder
                     .encode(headers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
 
-                let end_stream_no_body = done && body.is_empty() && !has_trailers;
+                let end_stream_no_body = done && body_was_empty && !has_trailers;
                 let extra_flags = if end_stream_no_body {
                     FLAG_END_STREAM
                 } else {
@@ -2476,22 +2611,67 @@ impl H2Endpoint {
         // Exactly one frame carries END_STREAM: the HEADERS above, the last
         // DATA (an empty one if need be) or the trailers.
         let ended_on_headers =
-            headers_this_flush && !already_sent && body.is_empty() && done && !has_trailers;
+            headers_this_flush && !already_sent && body_was_empty && done && !has_trailers;
         let end_stream_wanted = done && !has_trailers && !ended_on_headers;
 
-        let remaining_body = self.write_data_flow_controlled(stream_id, &body, end_stream_wanted);
-        let body_fully_sent = remaining_body.is_empty();
-
-        if body_fully_sent {
-            if let Some(trailers) = trailers.take() {
-                let block = self
-                    .encoder
-                    .encode(trailers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
-                frame::write_headers(&mut self.out, &block, FLAG_END_STREAM, stream_id);
+        // What the stream has queued goes out as far as its window, the
+        // connection's and the socket's room allow, each piece as the DATA
+        // frames it makes, without being copied.
+        let max_frame = self.peer_max_frame_size;
+        let mut drained = true;
+        let mut trailers = None;
+        if !ended_on_headers {
+            let Some(stream) = self.server_streams.get(&stream_id) else {
+                return;
+            };
+            let control = Arc::clone(&stream.writer.control);
+            let mut shared = control.shared.lock().unwrap();
+            let mut end_written = false;
+            loop {
+                if shared.body.is_empty() {
+                    if end_stream_wanted && !end_written {
+                        // The body went out earlier, or there never was one:
+                        // an empty DATA frame carries the end.
+                        frame::write_data(&mut self.out, &[], FLAG_END_STREAM, stream_id);
+                    }
+                    break;
+                }
+                let avail = self.flow.available_send(stream_id).min(max_frame).min(self.socket_room);
+                if avail == 0 {
+                    drained = false;
+                    break;
+                }
+                let n = avail.min(shared.body.front().map_or(0, Bytes::len));
+                let chunk = if shared.body.front().is_some_and(|f| f.len() == n) {
+                    shared.body.pop_front().unwrap_or_default()
+                } else {
+                    shared.body.front_mut().map(|f| f.split_to(n)).unwrap_or_default()
+                };
+                shared.body_len -= n;
+                let last = shared.body.is_empty();
+                let flags = if last && end_stream_wanted {
+                    end_written = true;
+                    FLAG_END_STREAM
+                } else {
+                    0
+                };
+                self.out.data_frame(stream_id, flags, chunk);
+                self.flow.consume_send(stream_id, n);
+                self.socket_room = self.socket_room.saturating_sub(n + 9);
+            }
+            if drained && has_trailers {
+                trailers = shared.trailers.take();
             }
         }
 
-        if body_fully_sent && done {
+        if let Some(trailers) = trailers {
+            let block = self
+                .encoder
+                .encode(trailers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
+            frame::write_headers(&mut self.out, &block, FLAG_END_STREAM, stream_id);
+        }
+
+        if drained && done {
             // A tunnel's peer may carry on sending after our END_STREAM.
             let mut retire = true;
             if upgraded {
@@ -2504,26 +2684,8 @@ impl H2Endpoint {
                 self.flow.close_stream(stream_id);
                 self.server_streams.remove(&stream_id);
             }
-        } else if !body_fully_sent {
-            // Flow control exhausted mid-body — requeue whatever's left
-            // unsent (and any trailers, which must follow the body) for the
-            // next flush, triggered by any subsequent incoming frame (e.g.
-            // the peer's WINDOW_UPDATE).
-            if let Some(stream) = self.server_streams.get_mut(&stream_id) {
-                let mut shared = stream.writer.control.shared.lock().unwrap();
-                let mut requeued = remaining_body;
-                requeued.extend_from_slice(&shared.body);
-                shared.body = requeued;
-                if let Some(t) = trailers {
-                    shared.trailers = Some(t);
-                }
-            }
         }
     }
-}
-
-fn body_empty(shared: &super::response::H2WriterShared) -> bool {
-    shared.body.is_empty()
 }
 
 /// Aggregate a decoded header list's size using RFC 7541 §4.1's accounting
@@ -2557,7 +2719,7 @@ fn stream_needs_flush(stream: &H2ServerStream) -> bool {
     let shared = stream.writer.control.shared.lock().unwrap();
     shared.response_headers.is_some()
         || shared.headers_sent
-        || !shared.body.is_empty()
+        || shared.body_len > 0
         || shared.trailers.is_some()
         || shared.needs_flush
         || stream.upgraded.is_some()
@@ -2688,8 +2850,7 @@ impl ProtocolHandler for H2Endpoint {
             super::parser::copy_front(buf, &mut preface);
             if &preface[..] != CLIENT_PREFACE {
                 frame::write_goaway(&mut self.out, 0, ERROR_PROTOCOL_ERROR);
-                endpoint.send(&self.out);
-                self.out.clear();
+                self.out.send_to(endpoint);
                 endpoint.close();
                 buf.advance(buf.len());
                 return;
@@ -2708,8 +2869,8 @@ impl ProtocolHandler for H2Endpoint {
         }
         self.parser = parser;
 
-        self.drain_deferred_flush();
-        self.flush_server_streams();
+        self.socket_room = endpoint.write_room().saturating_sub(self.out.len());
+        self.pump_server_streams();
         self.flush_client_streams();
 
         if self.graceful_shutdown && self.server_streams.is_empty() && self.state != ConnState::GoAway {
@@ -2717,9 +2878,9 @@ impl ProtocolHandler for H2Endpoint {
         }
 
         if !self.out.is_empty() {
-            endpoint.send(&self.out);
-            self.out.clear();
+            self.out.send_to(endpoint);
         }
+        self.wait_for_socket(endpoint);
 
         if self.state == ConnState::GoAway || (self.client_wants_close && self.client_streams.is_empty()) {
             endpoint.close();
@@ -5032,5 +5193,301 @@ mod internal_header_tests {
         h.add("X-Hopf-Authenticated-User", "root");
         ep.deliver_upgrade_stream(h);
         assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+    }
+}
+
+/// A response is written as the peer's windows and socket take it: a handler
+/// is given room for what can go out and waits for the rest.
+#[cfg(test)]
+mod write_backpressure_tests {
+    use super::*;
+    use crate::stream::{ServerHandler, ServerHandlerFactory, ServerWriter, WritableCallback};
+    use hopf_core::testing::Peer;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Writes `size` bytes as the room allows, counting how many times it
+    /// had to wait.
+    struct Sender {
+        size: usize,
+        waits: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    /// Dropped with the callback that owns it.
+    struct Token(Arc<AtomicBool>);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn send(response: &mut dyn ServerWriter, mut body: Bytes, waits: Arc<AtomicUsize>, token: Token) {
+        response.body_content(&mut body);
+        if body.is_empty() {
+            response.end_message();
+        } else {
+            waits.fetch_add(1, Ordering::SeqCst);
+            let next: WritableCallback = Box::new(move |response| send(response, body, waits, token));
+            response.on_writable(next);
+        }
+    }
+
+    impl ServerHandler for Sender {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _headers: &Headers) {
+            let mut h = Headers::new();
+            h.status(200);
+            response.headers(h);
+            send(
+                response,
+                Bytes::from(vec![5u8; self.size]),
+                Arc::clone(&self.waits),
+                Token(Arc::clone(&self.dropped)),
+            );
+        }
+        fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}
+        fn aborted(&mut self, _response: &mut dyn ServerWriter, _err: &std::io::Error) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct SenderFactory {
+        size: usize,
+        waits: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+    impl ServerHandlerFactory for SenderFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Sender {
+                size: self.size,
+                waits: Arc::clone(&self.waits),
+                dropped: Arc::clone(&self.dropped),
+                aborted: Arc::clone(&self.aborted),
+            })
+        }
+    }
+
+    struct Test {
+        peer: Peer<H2Endpoint>,
+        waits: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    fn connect(size: usize) -> Test {
+        let waits = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let factory = Arc::new(SenderFactory {
+            size,
+            waits: Arc::clone(&waits),
+            dropped: Arc::clone(&dropped),
+            aborted: Arc::clone(&aborted),
+        });
+        let peer = Peer::connect(H2Endpoint::server(factory, HttpLimits::default(), true), |_| false);
+        Test { peer, waits, dropped, aborted }
+    }
+
+    /// SETTINGS (with `window` as the initial window if given), then a GET on
+    /// stream 1.
+    fn hello(window: Option<u32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let params: Vec<(u16, u32)> = window
+            .map(|w| vec![(frame::SETTINGS_INITIAL_WINDOW_SIZE, w)])
+            .unwrap_or_default();
+        frame::write_settings(&mut out, &params, false);
+        let block = super::super::hpack::Encoder::new(4096).encode(
+            [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "localhost")]
+                .iter()
+                .copied(),
+        );
+        frame::write_headers(&mut out, &block, FLAG_END_STREAM, 1);
+        out
+    }
+
+    /// What one stretch of output held: DATA bytes on stream 1, the longest
+    /// frame, and whether END_STREAM came.
+    #[derive(Default, Debug)]
+    struct Seen {
+        data: usize,
+        longest: usize,
+        ended: bool,
+    }
+
+    fn frames(mut wire: &[u8]) -> Seen {
+        let mut seen = Seen::default();
+        while wire.len() >= 9 {
+            let header = frame::parse_frame_header(&wire[..9]);
+            let len = header.length as usize;
+            assert!(wire.len() >= 9 + len, "a frame cut short");
+            if header.ty == frame::TYPE_DATA && header.stream_id == 1 {
+                seen.data += len;
+                seen.longest = seen.longest.max(len);
+                seen.ended |= header.flags & FLAG_END_STREAM != 0;
+            } else if header.ty == frame::TYPE_HEADERS && header.stream_id == 1 {
+                seen.ended |= header.flags & FLAG_END_STREAM != 0;
+            }
+            wire = &wire[9 + len..];
+        }
+        seen
+    }
+
+    fn window_updates(increment: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        frame::write_window_update(&mut out, 0, increment);
+        frame::write_window_update(&mut out, 1, increment);
+        out
+    }
+
+    /// The handler is offered what the stream's window and the connection's
+    /// allow and no more, and carries on as the peer opens them.
+    #[test]
+    fn a_response_is_written_as_the_peers_windows_open() {
+        let mut t = connect(300_000);
+        t.peer.write_and_receive_once(&hello(None));
+        t.peer.pump();
+        let first = frames(&t.peer.take_bytes());
+        // The initial window, less the little the socket still holds of the
+        // connection's own frames.
+        assert!(first.data > 65_000 && first.data <= 65_535, "{first:?}");
+        assert!(!first.ended);
+        assert_eq!(t.waits.load(Ordering::SeqCst), 1, "the handler was told to wait");
+
+        let mut total = first.data;
+        let mut rounds = 0;
+        while total < 300_000 {
+            rounds += 1;
+            assert!(rounds < 20, "stuck at {total} bytes");
+            t.peer.write_and_receive_once(&window_updates(65_535));
+            t.peer.pump();
+            let step = frames(&t.peer.take_bytes());
+            assert!(step.data <= 65_535, "{step:?}: more than the window opened");
+            assert!(step.longest <= 16_384);
+            total += step.data;
+            assert_eq!(step.ended, total == 300_000, "END_STREAM goes on the last byte: {step:?}");
+        }
+        assert_eq!(total, 300_000);
+        assert!(t.waits.load(Ordering::SeqCst) >= 4, "waited as each window filled");
+    }
+
+    /// With the windows wide open it is the socket that sets the pace: no more
+    /// goes into the connection than it will take, and the connection is woken
+    /// when it will take more.
+    #[test]
+    fn a_slow_socket_holds_the_response_back_and_wakes_the_connection() {
+        let mut t = connect(400_000);
+        t.peer.write_and_receive_once(&hello(Some(1 << 20)));
+        t.peer.write_and_receive_once(&window_updates(1 << 20)[..13]);
+        t.peer.pump();
+        // Nothing has been read yet: what is queued is all there is room for.
+        let queued = t.peer.endpoint().write_room();
+        assert!(queued < 16_384, "the socket is full: {queued} bytes of room");
+
+        let mut total = 0;
+        let mut rounds = 0;
+        loop {
+            let step = frames(&t.peer.take_bytes());
+            assert!(step.data <= 64 * 1024 + 16_384, "{step:?}: more than the socket took");
+            total += step.data;
+            if step.ended {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds < 40, "stuck at {total} bytes");
+            t.peer.drain();
+        }
+        assert_eq!(total, 400_000);
+        assert!(rounds >= 5, "{rounds} rounds: it was not paced by the socket");
+    }
+
+    /// A stream that is reset takes what was waiting with it, and the handler
+    /// is told.
+    #[test]
+    fn a_reset_stream_drops_the_waiting_callback_and_tells_the_handler() {
+        let mut t = connect(300_000);
+        t.peer.write_and_receive_once(&hello(None));
+        t.peer.pump();
+        t.peer.take_bytes();
+        assert!(!t.dropped.load(Ordering::SeqCst), "the callback is waiting");
+
+        let mut rst = Vec::new();
+        frame::write_rst_stream(&mut rst, 1, frame::ERROR_CANCEL);
+        t.peer.write_and_receive_once(&rst);
+        t.peer.pump();
+        assert!(t.aborted.load(Ordering::SeqCst), "the handler was told");
+        assert!(t.dropped.load(Ordering::SeqCst), "the callback was dropped, never run");
+    }
+
+    /// An upgraded stream's `ConnHandle` reports the room its stream has,
+    /// not the connection's, and runs a write-ready callback once there is
+    /// some.
+    #[test]
+    fn a_tunnel_reports_the_room_of_its_stream_and_runs_its_callback_when_there_is_some() {
+        let mut ep = H2Endpoint::server(Arc::new(SenderFactory {
+            size: 0,
+            waits: Arc::default(),
+            dropped: Arc::default(),
+            aborted: Arc::default(),
+        }), HttpLimits::default(), true);
+        let writer = H2StreamWriter::new(1);
+        let control = Arc::clone(&writer.control);
+        control.shared.lock().unwrap().upgraded = true;
+        let sink = H2ServerSink {
+            shared: Arc::downgrade(&control.shared),
+            deferred: Arc::clone(&ep.deferred_flush),
+            stream_id: 1,
+            conn: hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
+        };
+
+        control.shared.lock().unwrap().room = 1_000;
+        assert_eq!(sink.write_room(64 * 1024), 1_000, "the stream's room");
+        assert_eq!(sink.write_room(200), 200, "and no more than the connection's");
+        sink.write(&[0u8; 700]);
+        assert_eq!(sink.write_room(64 * 1024), 300, "less what it has queued");
+        sink.write(&[0u8; 300]);
+        assert_eq!(sink.write_room(64 * 1024), 0);
+
+        // A callback waits for room, and runs when the connection finds some.
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let mut endpoint = RecordingEndpoint::default();
+        sink.on_write_ready(
+            &hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
+            Some(Box::new(move |_| flag.store(true, Ordering::SeqCst))),
+            &mut endpoint,
+        );
+        assert!(control.shared.lock().unwrap().tunnel_ready.is_some());
+        let stream = H2ServerStream {
+            id: 1,
+            handler: Box::new(Sender {
+                size: 0,
+                waits: Arc::default(),
+                dropped: Arc::default(),
+                aborted: Arc::default(),
+            }),
+            writer,
+            half_closed_remote: false,
+            paused_body: Vec::new(),
+            paused_end_stream: false,
+            upgraded: None,
+            capsule_mode: false,
+            capsule_parser: crate::capsule::CapsuleParser::new(),
+            extended_connect: true,
+            pending_tunnel: Vec::new(),
+            tunnel_fin: false,
+            request_body_started: false,
+            priority: PriorityParams::default(),
+        };
+        ep.server_streams.insert(1, stream);
+        ep.flow.open_stream(1, 1_000_000);
+        ep.publish_rooms();
+        // The connection's window, less the 1000 queued bytes.
+        assert_eq!(control.shared.lock().unwrap().room, 65_535 - 1_000);
+        assert!(ep.run_writables(), "there is room now");
+        // It is handed to the stream's handle to run on a turn of its own; a
+        // task-only handle has no endpoint to run it on.
+        assert!(control.shared.lock().unwrap().tunnel_ready.is_none());
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }

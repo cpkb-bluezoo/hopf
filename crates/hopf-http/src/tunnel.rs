@@ -31,6 +31,26 @@ pub(crate) trait TunnelSink: Clone + Send + Sync + 'static {
 
     /// `close` on a stream that is not a tunnel.
     fn close_request(&self, endpoint: &mut dyn Endpoint);
+
+    /// How much the tunnel can take now. `connection_room` is what the
+    /// connection itself could: a stream that has windows of its own, or has
+    /// bytes queued already, has less.
+    fn write_room(&self, connection_room: usize) -> usize {
+        connection_room
+    }
+
+    /// Run `callback` once the tunnel has room, as
+    /// [`Endpoint::on_write_ready`] does for a connection. `handle` is the
+    /// stream's own, which the callback is to run through. A stream with no
+    /// room of its own passes it to the connection.
+    fn on_write_ready(
+        &self,
+        _handle: &ConnHandle,
+        callback: Option<WriteReadyCallback>,
+        connection: &mut dyn Endpoint,
+    ) {
+        connection.on_write_ready(callback);
+    }
 }
 
 /// The handle for `sink`'s stream, whose work runs where `conn`'s does.
@@ -143,11 +163,20 @@ impl<S: TunnelSink> Endpoint for StreamEndpoint<'_, S> {
     }
 
     fn write_room(&self) -> usize {
-        self.inner.write_room()
+        let room = self.inner.write_room();
+        if self.sink.is_tunnel() {
+            self.sink.write_room(room)
+        } else {
+            room
+        }
     }
 
     fn on_write_ready(&mut self, callback: Option<WriteReadyCallback>) {
-        self.inner.on_write_ready(callback);
+        if self.sink.is_tunnel() {
+            self.sink.on_write_ready(&self.handle, callback, self.inner);
+        } else {
+            self.inner.on_write_ready(callback);
+        }
     }
 
     fn execute(&self, task: Task) {

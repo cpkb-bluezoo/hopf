@@ -2,9 +2,10 @@
 
 //! Shared H2 stream response state for in-callback and deferred writes.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use hopf_core::{Bytes, ConnHandle};
+use hopf_core::{Bytes, ConnHandle, WriteReadyCallback, WRITE_HIGH_WATER};
 
 use crate::headers::Headers;
 use crate::stream::{
@@ -17,7 +18,20 @@ pub(crate) struct H2WriterShared {
     pub response_headers: Option<Headers>,
     /// Trailer headers (second HEADERS + END_STREAM after DATA).
     pub trailers: Option<Headers>,
-    pub body: Vec<u8>,
+    /// Body taken from the handler and not yet sent, in order. What is in it
+    /// went in by reference; it is sent as DATA frames as the windows and
+    /// the socket allow.
+    pub body: VecDeque<Bytes>,
+    /// Bytes in `body`.
+    pub body_len: usize,
+    /// How much more the handler may write now: what the stream could send
+    /// at the last flush, less what has been queued since.
+    pub room: usize,
+    /// Run once there is room to write more body.
+    pub writable: Option<WritableCallback>,
+    /// A tunnel's callback for room, with the handle it runs through: the
+    /// stream's own, as the `Endpoint` it was registered on is.
+    pub tunnel_ready: Option<(WriteReadyCallback, ConnHandle)>,
     pub done: bool,
     pub headers_sent: bool,
     /// Stream-scoped: withhold request DATA from the handler while true.
@@ -40,7 +54,11 @@ impl H2WriterShared {
         Self {
             response_headers: None,
             trailers: None,
-            body: Vec::new(),
+            body: VecDeque::new(),
+            body_len: 0,
+            room: WRITE_HIGH_WATER,
+            writable: None,
+            tunnel_ready: None,
             done: false,
             headers_sent: false,
             body_paused: false,
@@ -127,6 +145,16 @@ impl H2ResponseControl {
         self.conn_handle().poke();
     }
 
+    /// Have the connection look at this stream: a callback was registered
+    /// from somewhere that its pass will not be looking.
+    fn wake(&self) {
+        self.shared.lock().unwrap().needs_flush = true;
+        if let Some(cb) = self.flush.lock().unwrap().clone() {
+            cb();
+        }
+        self.conn_handle().poke();
+    }
+
     fn pause_request_body(&self) {
         self.shared.lock().unwrap().body_paused = true;
     }
@@ -197,15 +225,30 @@ impl ServerWriter for H2SessionWriter {
 
     fn body_content(&mut self, data: &mut Bytes) {
         self.with_shared(|s| {
-            s.body.extend_from_slice(data);
+            if s.done || s.end_sent {
+                // The response has ended; nothing more goes out on it.
+                data.clear();
+                return;
+            }
+            let n = data.len().min(s.room);
+            if n == 0 {
+                return;
+            }
+            s.room -= n;
+            s.body_len += n;
+            s.body.push_back(data.split_to(n));
         });
-        data.clear();
     }
 
     fn on_writable(&mut self, callback: WritableCallback) {
-        // Everything is taken as it comes, so there is always room: run the
-        // callback on the next turn of the loop, as the contract says.
-        ArcH2ResponseControl::new(Arc::clone(&self.control)).execute(callback);
+        // The connection runs it when the stream has room, on a pass of its
+        // own and not from here.
+        self.with_shared(|s| {
+            if !s.end_sent {
+                s.writable = Some(callback);
+            }
+        });
+        self.control.wake();
     }
 
     fn end_message(&mut self) {
@@ -281,7 +324,7 @@ mod tests {
             shared.trailers.as_ref().and_then(|h| h.get("grpc-status")),
             Some("0")
         );
-        assert_eq!(shared.body, b"abc");
+        assert_eq!(shared.body.front().map(|b| &b[..]), Some(&b"abc"[..]));
     }
 
     #[test]

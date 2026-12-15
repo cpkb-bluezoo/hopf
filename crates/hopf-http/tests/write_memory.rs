@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hopf_core::{Bytes, ProtocolHandler, Runtime, RuntimeConfig, TcpListenerConfig};
 use hopf_http::{
-    ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
+    CleartextHttpEndpoint, ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
     ServerHandler, ServerHandlerFactory, ServerWriter,
 };
 
@@ -221,3 +221,113 @@ fn compressed_http1_response_heap_does_not_grow_with_its_size() {
     );
     rt.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// HTTP/2
+// ---------------------------------------------------------------------------
+
+fn h2_frame(ty: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(9 + payload.len());
+    f.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    f.push(ty);
+    f.push(flags);
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+/// Reads one response over HTTP/2 with prior knowledge, a little slower than
+/// the server can send it, giving the window back as it goes. Returns the
+/// number of body bytes and the length of the longest DATA frame.
+fn slow_h2_get(addr: std::net::SocketAddr) -> (u64, usize) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend(h2_frame(0x4, 0, 0, &[]));
+    // :method GET, :scheme http, :path /, :authority localhost.
+    let mut block = vec![0x82, 0x86, 0x84, 0x41, 9];
+    block.extend_from_slice(b"localhost");
+    hello.extend(h2_frame(0x1, 0x4 | 0x1, 1, &block));
+    stream.write_all(&hello).unwrap();
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut have = 0usize;
+    let mut count = 0u64;
+    let mut longest = 0usize;
+    let mut owed = 0u32;
+    let mut since_pause = 0usize;
+    loop {
+        // A whole frame, or a read for more of it.
+        if have >= 9 {
+            let len = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]) as usize;
+            if have >= 9 + len {
+                let (ty, flags) = (buf[3], buf[4]);
+                let id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) & 0x7fff_ffff;
+                match ty {
+                    0x0 => {
+                        count += len as u64;
+                        longest = longest.max(len);
+                        owed += len as u32;
+                        since_pause += len;
+                        if owed >= 32 * 1024 {
+                            let inc = owed.to_be_bytes();
+                            let mut out = h2_frame(0x8, 0, 0, &inc);
+                            out.extend(h2_frame(0x8, 0, 1, &inc));
+                            stream.write_all(&out).unwrap();
+                            owed = 0;
+                        }
+                        if since_pause >= PAUSE_EVERY {
+                            since_pause = 0;
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if flags & 0x1 != 0 && id == 1 {
+                            return (count, longest);
+                        }
+                    }
+                    0x4 if flags & 0x1 == 0 => {
+                        stream.write_all(&h2_frame(0x4, 0x1, 0, &[])).unwrap();
+                    }
+                    0x7 => panic!("GOAWAY after {count} bytes"),
+                    0x3 => panic!("RST_STREAM after {count} bytes"),
+                    _ => {}
+                }
+                buf.copy_within(9 + len.., 0);
+                have -= 9 + len;
+                continue;
+            }
+        }
+        let n = match stream.read(&mut buf[have..]) {
+            Ok(0) => panic!("closed after {count} bytes"),
+            Ok(n) => n,
+            Err(e) => panic!("read failed after {count} bytes: {e}"),
+        };
+        have += n;
+    }
+}
+
+#[test]
+fn http2_response_heap_does_not_grow_with_its_size() {
+    let rt = Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap();
+    let factory: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized: true, random: false });
+    let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+        Box::new(CleartextHttpEndpoint::new(Arc::clone(&factory), HttpLimits::default()))
+            as Box<dyn ProtocolHandler>
+    });
+    let (addr, _) = rt.add_tcp_listener(listener).unwrap();
+
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let (count, longest) = slow_h2_get(addr);
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    println!("h2: {count} bytes, longest DATA frame {longest}, peak heap growth {} KiB", grown / 1024);
+
+    assert_eq!(count, total());
+    assert!(
+        grown < 8 * 1024 * 1024,
+        "{} KiB of heap for {} KiB sent",
+        grown / 1024,
+        total() / 1024
+    );
+    rt.shutdown();
+}
+
