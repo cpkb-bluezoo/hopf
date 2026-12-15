@@ -6,14 +6,20 @@
 //! [`FirstLineKind::Status`] mode; see `h1::parse` for the streaming
 //! contract (every byte consumed, partial tokens owned by the scanner).
 
-use hopf_core::ConnHandle;
+use std::sync::{Arc, Mutex};
+
+use hopf_core::{Bytes, ConnHandle, Endpoint, WRITE_HIGH_WATER};
 
 use crate::capsule::{self, CapsuleParser, CAPSULE_DATAGRAM};
 use crate::error::{HttpError, HttpResult};
 use crate::h1::parse::{parse_version, FirstLineKind, H1Events, H1Scanner, Next};
 use crate::headers::Headers;
 use crate::limits::HttpLimits;
-use crate::stream::{ClientHandler, ClientWriter, ProtocolUpgradeHandler};
+use crate::h1::response::OutQueue;
+use crate::stream::{
+    ClientHandler, ClientRequestHandle, ClientWritableCallback, ClientWriter, ClientWriterTask,
+    ProtocolUpgradeHandler,
+};
 use crate::utils::{is_chunked_te, is_invalid_te, method_implies_no_body, parse_content_length};
 use crate::version::HttpVersion;
 
@@ -57,7 +63,7 @@ impl<H: ClientHandler> H1ClientCodec<H> {
     /// see [`ClientWriter::conn_handle`]. Before this is called,
     /// `UaView::conn_handle` answers with a synchronous no-op handle.
     pub fn bind_conn_handle(&mut self, conn: ConnHandle) {
-        self.driver.conn = conn;
+        self.driver.control.bind_conn(conn);
     }
 
     /// Endpoint connected — start the outbound request.
@@ -148,18 +154,46 @@ impl<H: ClientHandler> H1ClientCodec<H> {
         if self.driver.state == ParseState::BodyUntilClose {
             self.driver.finish_response();
         } else if !matches!(self.driver.state, ParseState::Idle | ParseState::Done) {
+            self.driver.report_failure(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed before the response completed".to_string(),
+            );
             self.driver.fail(HttpError::new(0, "incomplete HTTP response"));
         }
         self.driver.take_error()
     }
 
-    /// Bytes queued for the peer.
+    /// The transport failed: the handler is told, once, and what it was
+    /// waiting to write is dropped.
+    pub fn fail_transport(&mut self, err: &std::io::Error) {
+        self.driver.report_failure(err.kind(), err.to_string());
+        self.driver.close_connection = true;
+        if self.driver.fatal.is_none() {
+            self.driver.fatal = Some(HttpError::new(0, "transport failed"));
+        }
+    }
+
+    /// Bytes queued for the peer, as one buffer, for a caller with no
+    /// endpoint to hand them to: they are taken at once, so there is room
+    /// again.
     pub fn take_outbound(&mut self) -> Vec<u8> {
-        let mut out = std::mem::take(&mut self.driver.out);
+        let mut out = self.driver.control.take_flat();
         if let Some(up) = self.driver.upgraded.as_mut() {
             out.extend(up.take_outbound());
         }
         out
+    }
+
+    /// Hand everything queued to `endpoint` without copying it, say how much
+    /// it can take now, and see that a writer waiting for room is told.
+    pub fn flush(&mut self, endpoint: &mut dyn Endpoint) {
+        if let Some(up) = self.driver.upgraded.as_mut() {
+            let out = up.take_outbound();
+            if !out.is_empty() {
+                self.driver.control.push_small(&out);
+            }
+        }
+        self.driver.control.flush_to_endpoint(endpoint);
     }
 
     /// Reclaim the handler after a `101 Switching Protocols` response halted
@@ -201,11 +235,11 @@ struct Driver<H: ClientHandler> {
     chunked: bool,
     body_started: bool,
     close_connection: bool,
-    out: Vec<u8>,
-    req_headers: Option<Headers>,
-    req_headers_sent: bool,
-    req_chunked: bool,
-    req_method: String,
+    /// The handler has been told how the request ended: it is told once.
+    settled: bool,
+    /// The request side: what is queued for the peer and the room to queue
+    /// more, shared with deferred writes.
+    control: Arc<H1RequestControl>,
     fatal: Option<HttpError>,
     /// Set by [`ClientWriter::upgrade`] from within
     /// [`ClientHandler::switching_protocols`]; picked up by
@@ -219,9 +253,6 @@ struct Driver<H: ClientHandler> {
     /// a raw byte stream.
     capsule_mode: bool,
     capsule_parser: CapsuleParser,
-    /// See [`ClientWriter::conn_handle`] — a synchronous no-op handle until
-    /// [`H1ClientCodec::bind_conn_handle`] installs the real one.
-    conn: ConnHandle,
 }
 
 impl<H: ClientHandler> Driver<H> {
@@ -240,17 +271,13 @@ impl<H: ClientHandler> Driver<H> {
             chunked: false,
             body_started: false,
             close_connection: false,
-            out: Vec::new(),
-            req_headers: None,
-            req_headers_sent: false,
-            req_chunked: false,
-            req_method: String::new(),
+            settled: false,
+            control: H1RequestControl::new(),
             fatal: None,
             pending_upgrade: None,
             upgraded: None,
             capsule_mode: false,
             capsule_parser: CapsuleParser::new(),
-            conn: ConnHandle::from_execute(std::sync::Arc::new(|task| task())),
         }
     }
 
@@ -266,7 +293,21 @@ impl<H: ClientHandler> Driver<H> {
             return;
         }
         self.close_connection = true;
+        self.report_failure(std::io::ErrorKind::InvalidData, err.to_string());
         self.fatal = Some(err);
+    }
+
+    /// Tell the handler the request failed, unless it already knows how the
+    /// request ended or has not begun. What it was waiting to write is
+    /// dropped with the request.
+    fn report_failure(&mut self, kind: std::io::ErrorKind, message: String) {
+        self.control.drop_writable();
+        if self.settled || self.state == ParseState::Idle || self.app.is_none() {
+            return;
+        }
+        self.settled = true;
+        let err = std::io::Error::new(kind, message);
+        self.with_app(|app, req| app.request_failed(req, &err));
     }
 
     fn fail_stop(&mut self, err: HttpError) -> Next {
@@ -281,15 +322,9 @@ impl<H: ClientHandler> Driver<H> {
         let mut app = self.app.take().expect("handler");
         {
             let mut view = UaView {
-                out: &mut self.out,
+                control: &self.control,
                 secure: self.secure,
-                req_headers: &mut self.req_headers,
-                req_headers_sent: &mut self.req_headers_sent,
-                req_chunked: &mut self.req_chunked,
-                req_method: &mut self.req_method,
-                version: self.version,
                 pending_upgrade: &mut self.pending_upgrade,
-                conn: self.conn.clone(),
             };
             app.start(&mut view);
         }
@@ -300,15 +335,9 @@ impl<H: ClientHandler> Driver<H> {
     fn with_app<R>(&mut self, f: impl FnOnce(&mut H, &mut UaView<'_>) -> R) -> R {
         let mut app = self.app.take().expect("handler");
         let mut view = UaView {
-            out: &mut self.out,
+            control: &self.control,
             secure: self.secure,
-            req_headers: &mut self.req_headers,
-            req_headers_sent: &mut self.req_headers_sent,
-            req_chunked: &mut self.req_chunked,
-            req_method: &mut self.req_method,
-            version: self.version,
             pending_upgrade: &mut self.pending_upgrade,
-            conn: self.conn.clone(),
         };
         let r = f(&mut app, &mut view);
         self.app = Some(app);
@@ -335,6 +364,7 @@ impl<H: ClientHandler> Driver<H> {
             self.with_app(|app, req| app.response_complete(req));
         }
         self.state = ParseState::Done;
+        self.settled = true;
     }
 
     /// Validate the completed response header block and decide what follows.
@@ -413,7 +443,7 @@ impl<H: ClientHandler> Driver<H> {
         if status == 204 || status == 304 {
             self.content_length = Some(0);
             self.chunked = false;
-        } else if self.req_method.eq_ignore_ascii_case("HEAD") {
+        } else if self.control.method_is_head() {
             // Only HEAD suppresses a *response* body; `method_implies_no_body`
             // concerns request bodies and must not be used here.
             self.content_length = Some(0);
@@ -463,6 +493,7 @@ impl<H: ClientHandler> H1Events for Driver<H> {
             return self.fail_stop(HttpError::new(0, "bad response version"));
         };
         self.version = v;
+        self.control.set_version(v);
         Next::Continue
     }
 
@@ -552,101 +583,168 @@ impl<H: ClientHandler> H1Events for Driver<H> {
     }
 }
 
-struct UaView<'a> {
-    out: &'a mut Vec<u8>,
-    secure: bool,
-    req_headers: &'a mut Option<Headers>,
-    req_headers_sent: &'a mut bool,
-    req_chunked: &'a mut bool,
-    req_method: &'a mut String,
-    version: HttpVersion,
-    pending_upgrade: &'a mut Option<Box<dyn ProtocolUpgradeHandler>>,
-    conn: ConnHandle,
+/// The request side of one HTTP/1.x client message: what has been written
+/// and not yet handed to the endpoint, how much more may be written, and
+/// the writer waiting for room. Shared by the callbacks the codec makes and
+/// by deferred writes through a [`ClientRequestHandle`].
+pub(crate) struct H1RequestControl {
+    conn: Mutex<ConnHandle>,
+    shared: Mutex<H1RequestShared>,
 }
 
-impl ClientWriter for UaView<'_> {
-    fn headers(&mut self, mut headers: Headers) {
-        if *self.req_headers_sent {
-            return;
-        }
-        if let Some(m) = headers.method() {
-            *self.req_method = m.to_string();
-        }
-        if !headers.contains(":scheme") {
-            headers.add(":scheme", if self.secure { "https" } else { "http" });
-        }
-        *self.req_chunked = headers
-            .get("transfer-encoding")
-            .map(is_chunked_te)
-            .unwrap_or(false);
-        *self.req_headers = Some(headers);
+struct H1RequestShared {
+    out: OutQueue,
+    /// How much may be queued in `out` before the next flush: what the
+    /// endpoint could take at the last one.
+    room: usize,
+    /// Run once there is room to write more body.
+    writable: Option<ClientWritableCallback>,
+    /// A write-ready callback is registered with the endpoint for it.
+    writable_armed: bool,
+    headers: Option<Headers>,
+    headers_sent: bool,
+    chunked: bool,
+    ended: bool,
+    method: String,
+    version: HttpVersion,
+}
+
+impl H1RequestControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            // Runs tasks inline until the transport binds the real handle.
+            conn: Mutex::new(ConnHandle::from_execute(Arc::new(|task| task()))),
+            shared: Mutex::new(H1RequestShared {
+                out: OutQueue::default(),
+                room: WRITE_HIGH_WATER,
+                writable: None,
+                writable_armed: false,
+                headers: None,
+                headers_sent: false,
+                chunked: false,
+                ended: false,
+                method: String::new(),
+                version: HttpVersion::Http11,
+            }),
+        })
     }
 
-    fn start_request_body(&mut self) {
-        self.flush_request_headers();
-    }
-
-    fn request_body_content(&mut self, data: &[u8]) {
-        if !*self.req_headers_sent {
-            self.flush_request_headers();
-        }
-        if *self.req_chunked {
-            let hdr = format!("{:x}\r\n", data.len());
-            self.out.extend_from_slice(hdr.as_bytes());
-            self.out.extend_from_slice(data);
-            self.out.extend_from_slice(b"\r\n");
-        } else {
-            self.out.extend_from_slice(data);
-        }
-    }
-
-    fn end_request_body(&mut self) {
-        if !*self.req_headers_sent {
-            self.flush_request_headers();
-        }
-        if *self.req_chunked {
-            self.out.extend_from_slice(b"0\r\n\r\n");
-            *self.req_chunked = false;
-        }
-    }
-
-    fn complete_request(&mut self) {
-        if !*self.req_headers_sent {
-            self.flush_request_headers();
-        }
-        if *self.req_chunked {
-            self.out.extend_from_slice(b"0\r\n\r\n");
-            *self.req_chunked = false;
-        }
-    }
-
-    fn upgrade(&mut self, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
-        if self.pending_upgrade.is_some() {
-            return false;
-        }
-        *self.pending_upgrade = Some(handler);
-        true
-    }
-
-    fn version(&self) -> HttpVersion {
-        self.version
+    fn bind_conn(&self, conn: ConnHandle) {
+        *self.conn.lock().unwrap() = conn;
     }
 
     fn conn_handle(&self) -> ConnHandle {
-        self.conn.clone()
+        self.conn.lock().unwrap().clone()
     }
-}
 
-impl UaView<'_> {
-    fn flush_request_headers(&mut self) {
-        if *self.req_headers_sent {
+    fn set_version(&self, version: HttpVersion) {
+        self.shared.lock().unwrap().version = version;
+    }
+
+    fn version(&self) -> HttpVersion {
+        self.shared.lock().unwrap().version
+    }
+
+    fn method_is_head(&self) -> bool {
+        self.shared.lock().unwrap().method.eq_ignore_ascii_case("HEAD")
+    }
+
+    fn push_small(&self, bytes: &[u8]) {
+        self.shared.lock().unwrap().out.push_small(bytes);
+    }
+
+    /// Nothing more will be written, so nothing is waiting for room.
+    fn drop_writable(&self) {
+        self.shared.lock().unwrap().writable = None;
+    }
+
+    /// Everything queued, as one buffer, for a caller with no endpoint to
+    /// hand it to: it is taken at once, so there is room again.
+    fn take_flat(&self) -> Vec<u8> {
+        let mut s = self.shared.lock().unwrap();
+        let mut out = Vec::with_capacity(s.out.len());
+        for part in s.out.take_parts() {
+            out.extend_from_slice(&part);
+        }
+        s.room = WRITE_HIGH_WATER;
+        out
+    }
+
+    fn set_headers(&self, mut headers: Headers, secure: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if s.headers_sent {
             return;
         }
-        let headers = self.req_headers.take().unwrap_or_default();
+        if let Some(m) = headers.method() {
+            s.method = m.to_string();
+        }
+        if !headers.contains(":scheme") {
+            headers.add(":scheme", if secure { "https" } else { "http" });
+        }
+        s.chunked = headers
+            .get("transfer-encoding")
+            .map(is_chunked_te)
+            .unwrap_or(false);
+        s.headers = Some(headers);
+    }
+
+    fn start_body(&self) {
+        Self::flush_request_headers(&mut self.shared.lock().unwrap());
+    }
+
+    fn body_content(&self, data: &mut Bytes) {
+        let mut s = self.shared.lock().unwrap();
+        if data.is_empty() {
+            return;
+        }
+        if s.ended {
+            // The request is over: nothing goes out and nothing waits.
+            data.clear();
+            return;
+        }
+        Self::flush_request_headers(&mut s);
+        let room = s.room.saturating_sub(s.out.len());
+        let n = data.len().min(room);
+        if n == 0 {
+            return;
+        }
+        let piece = data.split_to(n);
+        if s.chunked {
+            s.out.push_small(format!("{n:x}\r\n").as_bytes());
+            s.out.push_bytes(piece);
+            s.out.push_small(b"\r\n");
+        } else {
+            s.out.push_bytes(piece);
+        }
+    }
+
+    fn on_writable(&self, callback: ClientWritableCallback) {
+        self.shared.lock().unwrap().writable = Some(callback);
+    }
+
+    fn end_message(&self) {
+        let mut s = self.shared.lock().unwrap();
+        if s.ended {
+            return;
+        }
+        Self::flush_request_headers(&mut s);
+        if s.chunked {
+            s.out.push_small(b"0\r\n\r\n");
+            s.chunked = false;
+        }
+        s.ended = true;
+        s.writable = None;
+    }
+
+    fn flush_request_headers(s: &mut H1RequestShared) {
+        if s.headers_sent {
+            return;
+        }
+        let headers = s.headers.take().unwrap_or_default();
         let method = headers.method().unwrap_or("GET");
-        *self.req_method = method.to_string();
+        s.method = method.to_string();
         let path = headers.path().unwrap_or("/");
-        let ver = self.version.as_str();
+        let ver = s.version.as_str();
         let mut msg = format!("{method} {path} {ver}\r\n");
 
         let host = headers
@@ -669,8 +767,157 @@ impl UaView<'_> {
                 msg.push_str("Content-Length: 0\r\n");
             }
         msg.push_str("\r\n");
-        self.out.extend_from_slice(msg.as_bytes());
-        *self.req_headers_sent = true;
+        s.out.push_small(msg.as_bytes());
+        s.headers_sent = true;
+    }
+
+    /// Hand everything queued to `ep` without copying it, say how much it
+    /// can take now, and see that a writer waiting for room is told.
+    pub(crate) fn flush_to_endpoint(self: &Arc<Self>, ep: &mut dyn Endpoint) {
+        let parts = {
+            let mut s = self.shared.lock().unwrap();
+            s.out.take_parts()
+        };
+        for part in parts {
+            ep.send_bytes(part);
+        }
+        self.arm_writable(ep);
+    }
+
+    /// Publish the endpoint's room, and if a writer is waiting for more,
+    /// ask to be told when there is some: on the next turn of the loop if
+    /// there is already.
+    fn arm_writable(self: &Arc<Self>, ep: &mut dyn Endpoint) {
+        let mut s = self.shared.lock().unwrap();
+        s.room = ep.write_room();
+        if s.writable.is_none() || s.writable_armed {
+            return;
+        }
+        s.writable_armed = true;
+        drop(s);
+        let this = Arc::clone(self);
+        ep.on_write_ready(Some(Box::new(move |ep| {
+            {
+                // The room there is now, not what there was when it was asked for.
+                let mut s = this.shared.lock().unwrap();
+                s.writable_armed = false;
+                s.room = ep.write_room();
+            }
+            this.run_writable();
+            this.flush_to_endpoint(ep);
+        })));
+    }
+
+    /// Run the callback waiting for room, if there still is one.
+    fn run_writable(self: &Arc<Self>) {
+        let callback = self.shared.lock().unwrap().writable.take();
+        if let Some(callback) = callback {
+            let mut writer = DeferredRequestWriter { control: Arc::clone(self) };
+            callback(&mut writer);
+        }
+    }
+
+    /// The handle a handler uses to write after `start` returned, from any
+    /// thread: the task runs on the connection's thread.
+    fn handle(self: &Arc<Self>) -> ClientRequestHandle {
+        let control = Arc::clone(self);
+        ClientRequestHandle::from_runner(
+            self.conn_handle(),
+            Arc::new(move |task: ClientWriterTask| {
+                let control = Arc::clone(&control);
+                let conn = control.conn_handle();
+                conn.execute(Box::new(move || {
+                    let mut writer = DeferredRequestWriter { control: Arc::clone(&control) };
+                    task(&mut writer);
+                    let flush = Arc::clone(&control);
+                    control.conn_handle().with_endpoint(move |ep| flush.flush_to_endpoint(ep));
+                }));
+            }),
+        )
+    }
+}
+
+/// The writer a deferred request task gets: it feeds the shared request
+/// state, and the connection flushes it once the task returns.
+struct DeferredRequestWriter {
+    control: Arc<H1RequestControl>,
+}
+
+impl ClientWriter for DeferredRequestWriter {
+    fn headers(&mut self, _headers: Headers) {}
+
+    fn start_request_body(&mut self) {}
+
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.control.body_content(data);
+    }
+
+    fn on_writable(&mut self, callback: ClientWritableCallback) {
+        self.control.on_writable(callback);
+    }
+
+    fn end_message(&mut self) {
+        self.control.end_message();
+    }
+
+    fn version(&self) -> HttpVersion {
+        self.control.version()
+    }
+
+    fn conn_handle(&self) -> ConnHandle {
+        self.control.conn_handle()
+    }
+
+    fn request_handle(&self) -> ClientRequestHandle {
+        self.control.handle()
+    }
+}
+
+struct UaView<'a> {
+    control: &'a Arc<H1RequestControl>,
+    secure: bool,
+    pending_upgrade: &'a mut Option<Box<dyn ProtocolUpgradeHandler>>,
+}
+
+impl ClientWriter for UaView<'_> {
+    fn headers(&mut self, headers: Headers) {
+        self.control.set_headers(headers, self.secure);
+    }
+
+    fn start_request_body(&mut self) {
+        self.control.start_body();
+    }
+
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.control.body_content(data);
+    }
+
+    fn on_writable(&mut self, callback: ClientWritableCallback) {
+        self.control.on_writable(callback);
+    }
+
+    fn end_message(&mut self) {
+        self.control.end_message();
+    }
+
+    fn upgrade(&mut self, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
+        if self.pending_upgrade.is_some() {
+            return false;
+        }
+        *self.pending_upgrade = Some(handler);
+        true
+    }
+
+    fn version(&self) -> HttpVersion {
+        self.control.version()
+    }
+
+    fn conn_handle(&self) -> ConnHandle {
+        self.control.conn_handle()
+    }
+
+    fn request_handle(&self) -> ClientRequestHandle {
+        self.control.handle()
     }
 }
 
@@ -699,7 +946,7 @@ mod tests {
             h.set(":path", "/");
             h.set("host", &self.host);
             request.headers(h);
-            request.complete_request();
+            request.end_message();
         }
 
         fn informational_response(&mut self, _request: &mut dyn ClientWriter, headers: &Headers) {
@@ -871,7 +1118,7 @@ mod tests {
             h.set("upgrade", "example");
             h.set("connection", "Upgrade");
             request.headers(h);
-            request.complete_request();
+            request.end_message();
         }
 
         fn switching_protocols(&mut self, request: &mut dyn ClientWriter, _headers: &Headers) {

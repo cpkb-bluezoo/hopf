@@ -54,17 +54,18 @@ impl ClientWriter for InjectingWriter<'_> {
     fn start_request_body(&mut self) {
         self.inner.start_request_body();
     }
-    fn request_body_content(&mut self, data: &[u8]) {
-        self.inner.request_body_content(data);
+    fn body_content(&mut self, data: &mut hopf_core::Bytes) {
+        self.inner.body_content(data);
     }
-    fn end_request_body(&mut self) {
-        self.inner.end_request_body();
+    fn on_writable(&mut self, callback: crate::stream::ClientWritableCallback) {
+        // Headers have been given by now: what carries on needs no injecting.
+        self.inner.on_writable(callback);
+    }
+    fn end_message(&mut self) {
+        self.inner.end_message();
     }
     fn trailers(&mut self, headers: Headers) {
         self.inner.trailers(headers);
-    }
-    fn complete_request(&mut self) {
-        self.inner.complete_request();
     }
     fn version(&self) -> crate::version::HttpVersion {
         // Still genuinely H1 wire framing at this point, whatever the
@@ -336,7 +337,7 @@ mod tests {
             h.set(":path", "/");
             h.set("host", "example.test");
             request.headers(h);
-            request.complete_request();
+            request.end_message();
         }
         fn informational_response(&mut self, _request: &mut dyn ClientWriter, headers: &Headers) {
             self.rec.lock().unwrap().informational.push(headers.status_code());

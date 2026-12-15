@@ -56,7 +56,7 @@ impl OutQueue {
         }
     }
 
-    fn take_parts(&mut self) -> Vec<Bytes> {
+    pub(crate) fn take_parts(&mut self) -> Vec<Bytes> {
         self.seal();
         self.len = 0;
         self.parts.drain(..).collect()
@@ -325,7 +325,12 @@ impl H1ResponseControl {
         drop(s);
         let this = Arc::clone(self);
         ep.on_write_ready(Some(Box::new(move |ep| {
-            this.shared.lock().unwrap().writable_armed = false;
+            {
+                // The room there is now, not what there was when it was asked for.
+                let mut s = this.shared.lock().unwrap();
+                s.writable_armed = false;
+                s.room = ep.write_room();
+            }
             this.run_writable();
             this.flush_to_endpoint(ep);
         })));

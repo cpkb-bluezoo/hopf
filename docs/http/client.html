@@ -142,7 +142,7 @@
 <span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>        h<span class="op">.</span>set(<span class="st">&quot;host&quot;</span><span class="op">,</span> <span class="op">&amp;</span><span class="kw">self</span><span class="op">.</span>host)<span class="op">;</span></span>
 <span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>        h<span class="op">.</span>set(<span class="st">&quot;connection&quot;</span><span class="op">,</span> <span class="st">&quot;close&quot;</span>)<span class="op">;</span></span>
 <span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>        request<span class="op">.</span>headers(h)<span class="op">;</span></span>
-<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>        request<span class="op">.</span>complete_request()<span class="op">;</span></span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>        request<span class="op">.</span>end_message()<span class="op">;</span></span>
 <span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    <span class="op">}</span></span>
 <span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>    <span class="kw">fn</span> response_headers(<span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">self</span><span class="op">,</span> _request<span class="op">:</span> <span class="op">&amp;</span><span class="kw">mut</span> <span class="kw">dyn</span> ClientWriter<span class="op">,</span> headers<span class="op">:</span> <span class="op">&amp;</span>Headers) <span class="op">{</span></span>
@@ -177,20 +177,20 @@
 <td>Flush headers and begin the body (or end if empty)</td>
 </tr>
 <tr>
-<td><code>request_body_content(&amp;[u8])</code></td>
-<td>Write request body bytes</td>
+<td><code>body_content(&amp;mut Bytes)</code></td>
+<td>Write as much of the request body as there is room for. What is taken is split off the front of the buffer; what is left is the caller's, and the writer never queues it</td>
 </tr>
 <tr>
-<td><code>end_request_body()</code></td>
-<td>Finish the request body</td>
+<td><code>on_writable(callback)</code></td>
+<td>Run <code>callback</code> once, on the connection's thread, when there is room again. It never runs inside the call that registered it; a second registration replaces the first</td>
 </tr>
 <tr>
 <td><code>trailers(Headers)</code></td>
 <td>Buffer request trailers after the body (H3: second HEADERS before FIN; H1 ignores; H2 not wired yet)</td>
 </tr>
 <tr>
-<td><code>complete_request()</code></td>
-<td>Finish the request (flushes headers if no body was started)</td>
+<td><code>end_message()</code></td>
+<td>Finish the request (flushes headers if no body was started). Anything of the body still held by the caller must be written first</td>
 </tr>
 <tr>
 <td><code>upgrade(handler)</code></td>
@@ -211,6 +211,17 @@
 </tbody>
 </table>
 <p>For distributed tracing, wrap writers with <code>hopf_otel::with_traceparent</code> / <code>PropagatingClientWriter</code> when using <code>hopf-otel</code>.</p>
+<h3 id="request-backpressure">Writing a request body</h3>
+<p>A request body is written with the same three methods on every HTTP version, and the writer never holds more than the connection will take. <code>body_content</code> takes what fits and leaves the rest in the caller's <code>Bytes</code>; <code>on_writable</code> is how the caller learns there is room again; <code>end_message</code> ends the request. <code>write_request_body(writer, bytes)</code> does all three for a body that is already in memory.</p>
+<pre><code>fn pump(request: &amp;mut dyn ClientWriter, mut body: Bytes) {
+    request.body_content(&amp;mut body);
+    if body.is_empty() {
+        request.end_message();
+    } else {
+        request.on_writable(Box::new(move |request| pump(request, body)));
+    }
+}</code></pre>
+<p>What counts as room is what the connection can take now: the socket's room on HTTP/1.1, and on HTTP/2 the stream's and the connection's flow-control windows as well, and on HTTP/3 what the QUIC stream will take. The body is handed to the connection as the <code>Bytes</code> it was given, and on HTTP/1.1 and HTTP/3 it reaches the stream without being copied. A request that fails while it waits drops its callback without running it, and the handler is told through <code>request_failed</code>. From another thread the same three methods are used through a <code>ClientRequestHandle</code>, whose <code>execute</code> runs them on the connection's thread.</p>
 <h2 id="httpclient-session-api">HttpClient session API</h2>
 <p>A second, higher-level client face, the dial-side counterpart of <a href="server.html#httpserver-facade"><code>HttpServer</code></a>: <code>HttpClient</code> (builder + <code>connect</code> / <code>fetch</code>), <code>HttpConnectionHandler</code> (connection lifecycle: <code>on_security_established</code>, <code>on_connected</code>, <code>on_disconnected</code>, <code>on_error</code>), <code>HttpClientSessionHandle</code> (request factory: <code>get</code>/<code>post</code>/<code>put</code>/<code>delete</code>/<code>head</code>/<code>options</code>/<code>patch</code>/<code>method</code>), and <code>HttpRequest</code> (headers, deferred body). The negotiated version (HTTP/1.1, HTTP/2 via ALPN or prior knowledge, HTTP/3 when configured) is transparent to application code; <code>HttpClientSessionHandle::version()</code> reports it.</p>
 <table>
@@ -267,7 +278,7 @@ HttpClient::new("api.example.com", 443)
 <thead><tr><th>Method</th><th>Behaviour</th></tr></thead>
 <tbody>
 <tr><td><code>start_request_body(handler)</code></td><td>H1: flushes request headers and opens chunked encoding. H2: opens the stream and sends HEADERS immediately (no <code>END_STREAM</code>) - it does not wait for <code>end_request_body</code> the way a one-shot <code>ClientWriter::start</code> call does.</td></tr>
-<tr><td><code>request_body_content(data) -&gt; Result&lt;usize, HttpClientError&gt;</code></td><td>Queues <code>data</code> and returns the number of bytes actually accepted - a <em>short write</em> (less than <code>data.len()</code>, possibly <code>0</code>) when the connection's bounded outbound buffer (H1) or the H2 stream's flow-control backlog is currently full, rather than growing unboundedly. Never blocks.</td></tr>
+<tr><td><code>request_body_content(data) -&gt; Result&lt;usize, HttpClientError&gt;</code></td><td>Queues <code>data</code> and returns the number of bytes actually accepted - a <em>short write</em> (less than <code>data.len()</code>, possibly <code>0</code>) when the connection's bounded outbound buffer (H1), the H2 stream's flow-control backlog or the H3 session's staging buffer is currently full, rather than growing unboundedly. Never blocks.</td></tr>
 <tr><td><code>on_body_writable(callback)</code></td><td>One-shot resume signal, fired once more bytes can be accepted after a short write. Register it in response to a short write and retry the remainder from the callback instead of polling.</td></tr>
 <tr><td><code>end_request_body()</code></td><td>Marks the body complete; the final bytes (and <code>END_STREAM</code> on H2) go out once anything still queued has drained.</td></tr>
 </tbody>

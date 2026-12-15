@@ -54,7 +54,7 @@ impl ClientHandler for GetOnce {
             h.set("connection", "close");
         }
         request.headers(h);
-        request.complete_request();
+        request.end_message();
     }
 
     fn response_headers(&mut self, _request: &mut dyn ClientWriter, headers: &Headers) {

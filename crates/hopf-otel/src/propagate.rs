@@ -56,20 +56,20 @@ impl ClientWriter for PropagatingClientWriter<'_> {
         self.inner.start_request_body();
     }
 
-    fn request_body_content(&mut self, data: &[u8]) {
-        self.inner.request_body_content(data);
+    fn body_content(&mut self, data: &mut hopf_core::Bytes) {
+        self.inner.body_content(data);
     }
 
-    fn end_request_body(&mut self) {
-        self.inner.end_request_body();
+    fn on_writable(&mut self, callback: hopf_http::ClientWritableCallback) {
+        self.inner.on_writable(callback);
+    }
+
+    fn end_message(&mut self) {
+        self.inner.end_message();
     }
 
     fn trailers(&mut self, headers: Headers) {
         self.inner.trailers(headers);
-    }
-
-    fn complete_request(&mut self) {
-        self.inner.complete_request();
     }
 
     fn version(&self) -> hopf_http::HttpVersion {
@@ -115,20 +115,20 @@ impl ClientWriter for OwnedPropagatingClientWriter<'_> {
         self.inner.start_request_body();
     }
 
-    fn request_body_content(&mut self, data: &[u8]) {
-        self.inner.request_body_content(data);
+    fn body_content(&mut self, data: &mut hopf_core::Bytes) {
+        self.inner.body_content(data);
     }
 
-    fn end_request_body(&mut self) {
-        self.inner.end_request_body();
+    fn on_writable(&mut self, callback: hopf_http::ClientWritableCallback) {
+        self.inner.on_writable(callback);
+    }
+
+    fn end_message(&mut self) {
+        self.inner.end_message();
     }
 
     fn trailers(&mut self, headers: Headers) {
         self.inner.trailers(headers);
-    }
-
-    fn complete_request(&mut self) {
-        self.inner.complete_request();
     }
 
     fn version(&self) -> hopf_http::HttpVersion {
@@ -154,9 +154,11 @@ mod tests {
             self.headers = Some(headers);
         }
         fn start_request_body(&mut self) {}
-        fn request_body_content(&mut self, _: &[u8]) {}
-        fn end_request_body(&mut self) {}
-        fn complete_request(&mut self) {}
+        fn body_content(&mut self, data: &mut hopf_core::Bytes) {
+            data.clear();
+        }
+        fn on_writable(&mut self, _: hopf_http::ClientWritableCallback) {}
+        fn end_message(&mut self) {}
         fn version(&self) -> hopf_http::HttpVersion {
             hopf_http::HttpVersion::Http11
         }
@@ -221,17 +223,18 @@ mod tests {
         fn start_request_body(&mut self) {
             self.log.push("start".into());
         }
-        fn request_body_content(&mut self, data: &[u8]) {
+        fn body_content(&mut self, data: &mut hopf_core::Bytes) {
             self.log.push(format!("content:{}", data.len()));
+            data.clear();
         }
-        fn end_request_body(&mut self) {
-            self.log.push("end".into());
+        fn on_writable(&mut self, _callback: hopf_http::ClientWritableCallback) {
+            self.log.push("writable".into());
         }
         fn trailers(&mut self, _headers: Headers) {
             self.log.push("trailers".into());
         }
-        fn complete_request(&mut self) {
-            self.log.push("complete".into());
+        fn end_message(&mut self) {
+            self.log.push("end".into());
         }
         fn version(&self) -> hopf_http::HttpVersion {
             hopf_http::HttpVersion::Http2
@@ -242,15 +245,15 @@ mod tests {
     }
 
     const TP: &str = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
-    const WHOLE: [&str; 6] = ["headers", "start", "content:3", "end", "trailers", "complete"];
+    const WHOLE: [&str; 6] = ["headers", "start", "content:3", "writable", "trailers", "end"];
 
     fn drive(w: &mut dyn ClientWriter) -> hopf_http::HttpVersion {
         w.headers(Headers::new());
         w.start_request_body();
-        w.request_body_content(b"abc");
-        w.end_request_body();
+        w.body_content(&mut hopf_core::Bytes::from_static(b"abc"));
+        w.on_writable(Box::new(|_| {}));
         w.trailers(Headers::new());
-        w.complete_request();
+        w.end_message();
         let _ = w.conn_handle();
         w.version()
     }

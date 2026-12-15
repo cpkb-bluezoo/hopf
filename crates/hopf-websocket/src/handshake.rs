@@ -298,7 +298,7 @@ impl WebSocketOpening {
         h.set(":path", path);
         h.set("host", host);
         request.headers(h);
-        request.complete_request();
+        request.end_message();
     }
 
     /// Validate a `101` response for this opening (see [`validate_upgrade_response`]).

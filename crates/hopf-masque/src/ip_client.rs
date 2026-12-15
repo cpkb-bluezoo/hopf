@@ -272,7 +272,7 @@ impl ClientHandler for ConnectIpClientHandler {
         h.set("host", &self.proxy_host);
         h.set("Capsule-Protocol", "?1");
         request.headers(h);
-        request.complete_request();
+        request.end_message();
     }
 
     fn switching_protocols(&mut self, request: &mut dyn ClientWriter, headers: &Headers) {
@@ -404,9 +404,11 @@ mod tests {
             self.headers = Some(headers);
         }
         fn start_request_body(&mut self) {}
-        fn request_body_content(&mut self, _data: &[u8]) {}
-        fn end_request_body(&mut self) {}
-        fn complete_request(&mut self) {}
+        fn body_content(&mut self, data: &mut hopf_core::Bytes) {
+            data.clear();
+        }
+        fn on_writable(&mut self, _callback: hopf_http::ClientWritableCallback) {}
+        fn end_message(&mut self) {}
         fn version(&self) -> HttpVersion {
             self.version
         }

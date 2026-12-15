@@ -119,10 +119,7 @@ impl H1Endpoint {
 
     fn flush_client(&mut self, endpoint: &mut dyn Endpoint) {
         if let Some(codec) = self.client.as_mut() {
-            let out = codec.take_outbound();
-            if !out.is_empty() {
-                endpoint.send(&out);
-            }
+            codec.flush(endpoint);
             if codec.wants_close() {
                 endpoint.close();
             }
@@ -147,10 +144,7 @@ impl H1Endpoint {
     fn kickoff_client(&mut self, endpoint: &mut dyn Endpoint) {
         if let Some(codec) = self.client.as_mut() {
             codec.on_connected();
-            let out = codec.take_outbound();
-            if !out.is_empty() {
-                endpoint.send(&out);
-            }
+            codec.flush(endpoint);
         }
         if let Some(codec) = self.session.as_mut() {
             codec.on_connected(endpoint.handle());
@@ -232,6 +226,9 @@ impl ProtocolHandler for H1Endpoint {
     }
 
     fn error(&mut self, endpoint: &mut dyn Endpoint, err: &std::io::Error) {
+        if let Some(codec) = self.client.as_mut() {
+            codec.fail_transport(err);
+        }
         if let Some(codec) = self.session.as_mut() {
             codec.fail_transport(std::io::Error::new(err.kind(), err.to_string()));
         }
@@ -508,5 +505,122 @@ mod tests {
         let wire = peer.run("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(wire.ends_with("\r\n\r\n"), "{wire:?}");
         assert_eq!(*taken.lock().unwrap(), Some(0));
+    }
+
+    // -- client request backpressure -------------------------------------
+
+    use crate::stream::{write_request_body, ClientHandler, ClientHandlerFactory, ClientWriter};
+
+    /// What a [`Uploader`] saw of its request.
+    #[derive(Default)]
+    struct Fate {
+        failed: Vec<std::io::ErrorKind>,
+        completed: u32,
+        /// Dropped when the callback waiting for room is.
+        token: Option<std::sync::Weak<()>>,
+    }
+
+    /// Writes `len` bytes of body, all handed over at once, with the length
+    /// in `Content-Length`.
+    struct Uploader {
+        len: usize,
+        fate: Arc<Mutex<Fate>>,
+    }
+
+    impl ClientHandler for Uploader {
+        fn start(&mut self, request: &mut dyn ClientWriter) {
+            let mut h = Headers::new();
+            h.set(":method", "POST");
+            h.set(":path", "/up");
+            h.set("host", "localhost");
+            h.set("content-length", self.len.to_string());
+            request.headers(h);
+            request.start_request_body();
+            let token = Arc::new(());
+            self.fate.lock().unwrap().token = Some(Arc::downgrade(&token));
+            let mut body = Bytes::from(vec![b'u'; self.len]);
+            request.body_content(&mut body);
+            if body.is_empty() {
+                request.end_message();
+            } else {
+                request.on_writable(Box::new(move |request| {
+                    let _held = token;
+                    write_request_body(request, body);
+                }));
+            }
+        }
+        fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
+        fn response_complete(&mut self, _: &mut dyn ClientWriter) {
+            self.fate.lock().unwrap().completed += 1;
+        }
+        fn request_failed(&mut self, _: &mut dyn ClientWriter, err: &std::io::Error) {
+            self.fate.lock().unwrap().failed.push(err.kind());
+        }
+    }
+
+    struct UploaderFactory {
+        len: usize,
+        fate: Arc<Mutex<Fate>>,
+    }
+
+    impl ClientHandlerFactory for UploaderFactory {
+        fn create_handler(&self) -> Box<dyn ClientHandler> {
+            Box::new(Uploader { len: self.len, fate: Arc::clone(&self.fate) })
+        }
+    }
+
+    fn uploader(len: usize) -> (Peer<H1Endpoint>, Arc<Mutex<Fate>>) {
+        let fate = Arc::new(Mutex::new(Fate::default()));
+        let factory = Arc::new(UploaderFactory { len, fate: Arc::clone(&fate) });
+        let peer = Peer::connect(H1Endpoint::client(factory, HttpLimits::default(), false), |_| false);
+        (peer, fate)
+    }
+
+    /// A body larger than the connection will take is written as it takes
+    /// it, in pieces no larger than its room, and arrives whole.
+    #[test]
+    fn a_request_body_is_written_as_the_connection_takes_it() {
+        let len = 5 * WRITE_HIGH_WATER + 123;
+        let (mut peer, fate) = uploader(len);
+
+        let mut wire = peer.take_bytes();
+        let head_end = wire.windows(4).position(|w| w == b"\r\n\r\n").expect("headers") + 4;
+        let mut rounds = 1;
+        assert!(wire.len() <= WRITE_HIGH_WATER, "more than the room: {}", wire.len());
+        while wire.len() < head_end + len {
+            peer.drain();
+            let more = peer.take_bytes();
+            assert!(!more.is_empty(), "no progress after {} bytes", wire.len());
+            assert!(more.len() <= WRITE_HIGH_WATER, "more than the room: {}", more.len());
+            wire.extend(more);
+            rounds += 1;
+        }
+        assert!(rounds >= 5, "{rounds} rounds");
+        assert_eq!(wire.len(), head_end + len);
+        assert!(wire[head_end..].iter().all(|&b| b == b'u'));
+        assert!(fate.lock().unwrap().failed.is_empty());
+    }
+
+    /// A request that fails while it waits for room is reported once, and
+    /// what it was waiting to run is dropped without running.
+    #[test]
+    fn a_request_that_fails_waiting_for_room_drops_its_callback_and_is_reported() {
+        let (mut peer, fate) = uploader(4 * WRITE_HIGH_WATER);
+        let token = fate.lock().unwrap().token.clone().expect("the handler started");
+        assert!(token.upgrade().is_some(), "the callback holds it");
+
+        peer.fail(&std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+
+        assert_eq!(fate.lock().unwrap().failed, [std::io::ErrorKind::ConnectionReset]);
+        assert!(token.upgrade().is_none(), "the callback was dropped");
+    }
+
+    /// The same when the peer closes the connection under it.
+    #[test]
+    fn a_request_cut_off_by_the_peer_closing_is_reported_once() {
+        let (mut peer, fate) = uploader(4 * WRITE_HIGH_WATER);
+        peer.disconnect();
+        assert_eq!(fate.lock().unwrap().failed, [std::io::ErrorKind::UnexpectedEof]);
+        assert_eq!(fate.lock().unwrap().completed, 0);
     }
 }

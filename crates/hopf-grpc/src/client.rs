@@ -2,11 +2,12 @@
 
 //! Unary gRPC client helpers (pre-framed request body + response decode).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hopf_core::TimerHandle;
+use hopf_core::{Bytes, TimerHandle};
 use hopf_http::{ClientHandler, ClientHandlerFactory, ClientWriter, ContentCoding, Headers};
 use rjsonparser::Parser as JsonParser;
 use rprotobuf::Parser as ProtoParser;
@@ -56,11 +57,65 @@ pub struct GrpcClientCall {
 
 struct ClientCallInner {
     compression: Option<ContentCoding>,
-    /// Framed messages queued before the request started.
-    queued: Vec<Vec<u8>>,
+    /// Framed messages sent and not yet taken by the stream, in order.
+    outbox: VecDeque<Bytes>,
     half_closed: bool,
     cancelled: bool,
     handle: Option<hopf_http::ClientRequestHandle>,
+    /// A task to write the outbox is already on its way.
+    draining: bool,
+}
+
+/// Write what the call has queued as the stream takes it, and end the
+/// request once the call is half-closed and the queue is empty. Runs on the
+/// connection's thread: as a task of the request's handle or as the
+/// stream's own write-ready callback.
+fn drain_outbox(call: &Arc<Mutex<ClientCallInner>>, writer: &mut dyn ClientWriter) {
+    loop {
+        let mut next = {
+            let mut g = call.lock().unwrap();
+            g.draining = false;
+            if g.cancelled {
+                return;
+            }
+            match g.outbox.pop_front() {
+                Some(next) => next,
+                None => {
+                    if g.half_closed {
+                        drop(g);
+                        writer.end_message();
+                    }
+                    return;
+                }
+            }
+        };
+        writer.body_content(&mut next);
+        if !next.is_empty() {
+            // The stream is full: what it did not take goes first next time.
+            call.lock().unwrap().outbox.push_front(next);
+            let again = Arc::clone(call);
+            writer.on_writable(Box::new(move |writer| drain_outbox(&again, writer)));
+            return;
+        }
+    }
+}
+
+/// Have the stream's thread write what is queued, if the request has
+/// started and no task is on its way already.
+fn schedule_drain(call: &Arc<Mutex<ClientCallInner>>) {
+    let handle = {
+        let mut g = call.lock().unwrap();
+        if g.draining || g.cancelled {
+            return;
+        }
+        let Some(handle) = g.handle.clone() else {
+            return;
+        };
+        g.draining = true;
+        handle
+    };
+    let call = Arc::clone(call);
+    handle.execute(move |writer| drain_outbox(&call, writer));
 }
 
 impl GrpcClientCall {
@@ -68,10 +123,11 @@ impl GrpcClientCall {
         Self {
             inner: Arc::new(Mutex::new(ClientCallInner {
                 compression,
-                queued: Vec::new(),
+                outbox: VecDeque::new(),
                 half_closed: false,
                 cancelled: false,
                 handle: None,
+                draining: false,
             })),
         }
     }
@@ -79,13 +135,9 @@ impl GrpcClientCall {
     /// The request started: what was queued before is written now, and
     /// writes from now on go through `handle`. Returns whether the call
     /// was already half-closed.
-    fn started(&self, request: &mut dyn ClientWriter, handle: hopf_http::ClientRequestHandle) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        for framed in g.queued.drain(..) {
-            request.request_body_content(&framed);
-        }
-        g.handle = Some(handle);
-        g.half_closed
+    fn started(&self, request: &mut dyn ClientWriter, handle: hopf_http::ClientRequestHandle) {
+        self.inner.lock().unwrap().handle = Some(handle);
+        drain_outbox(&self.inner, request);
     }
 
     /// Send one request message (unframed, serialised for the call's
@@ -97,13 +149,9 @@ impl GrpcClientCall {
             return;
         }
         let framed = frame_request(g.compression, message);
-        match g.handle.clone() {
-            Some(handle) => {
-                drop(g);
-                handle.execute(move |w| w.request_body_content(&framed));
-            }
-            None => g.queued.push(framed),
-        }
+        g.outbox.push_back(Bytes::from(framed));
+        drop(g);
+        schedule_drain(&self.inner);
     }
 
     /// No more request messages: end the request body (the server sees
@@ -114,13 +162,8 @@ impl GrpcClientCall {
             return;
         }
         g.half_closed = true;
-        if let Some(handle) = g.handle.clone() {
-            drop(g);
-            handle.execute(|w| {
-                w.end_request_body();
-                w.complete_request();
-            });
-        }
+        drop(g);
+        schedule_drain(&self.inner);
     }
 
     /// Abandon the call: the stream is reset and no further response
@@ -131,7 +174,7 @@ impl GrpcClientCall {
             return;
         }
         g.cancelled = true;
-        g.queued.clear();
+        g.outbox.clear();
         if let Some(handle) = g.handle.clone() {
             drop(g);
             handle.execute(|w| w.cancel());
@@ -491,18 +534,11 @@ impl ClientHandler for GrpcClientHandler {
         request.start_request_body();
         let handle = self.request.as_ref().unwrap().clone();
         match &self.call {
-            None => {
-                request.request_body_content(&self.framed);
-                request.end_request_body();
-                request.complete_request();
-            }
+            None => hopf_http::write_request_body(request, Bytes::from(std::mem::take(&mut self.framed))),
             Some(call) => {
                 // Messages sent before the request started go out now;
                 // later ones reach the stream through the handle.
-                if call.started(request, handle) {
-                    request.end_request_body();
-                    request.complete_request();
-                }
+                call.started(request, handle);
             }
         }
     }
@@ -893,13 +929,12 @@ mod tests {
             self.sent.lock().unwrap().headers = Some(headers);
         }
         fn start_request_body(&mut self) {}
-        fn request_body_content(&mut self, data: &[u8]) {
+        fn body_content(&mut self, data: &mut Bytes) {
             self.sent.lock().unwrap().body.extend_from_slice(data);
+            data.clear();
         }
-        fn end_request_body(&mut self) {
-            self.sent.lock().unwrap().ended = true;
-        }
-        fn complete_request(&mut self) {
+        fn on_writable(&mut self, _callback: hopf_http::ClientWritableCallback) {}
+        fn end_message(&mut self) {
             self.sent.lock().unwrap().ended = true;
         }
         fn cancel(&mut self) {

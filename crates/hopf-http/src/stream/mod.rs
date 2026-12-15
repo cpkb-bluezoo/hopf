@@ -9,7 +9,7 @@
 mod client;
 mod server;
 
-pub use client::{ClientHandler, ClientHandlerFactory, ClientWriter, ClientRequestHandle, ClientWriterTask, DiscardingClientWriter};
+pub use client::{write_request_body, ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWritableCallback, ClientWriter, ClientWriterTask, DiscardingClientWriter};
 pub use server::{
     ConnectionInfo, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
     ServerResponseHandle, ServerWriter, DiscardingWriter, WritableCallback, write_body};

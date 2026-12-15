@@ -96,7 +96,8 @@ pub use priority::{
 };
 pub use status::reason_phrase;
 pub use stream::{
-    ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWriter, ClientWriterTask,
+    write_request_body, ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWritableCallback,
+    ClientWriter, ClientWriterTask,
     ConnectionInfo, DiscardingClientWriter, DiscardingWriter, HttpRole, HttpStream,
     write_body, ProtocolUpgradeHandler, ServerHandler, ServerHandlerFactory,
     ServerResponseHandle, ServerWriter, WritableCallback,

@@ -3348,7 +3348,7 @@ mod smoke {
             h.set(":path", "/");
             h.set("host", "localhost");
             request.headers(h);
-            request.complete_request();
+            request.end_message();
         }
         fn response_headers(&mut self, _: &mut dyn ClientWriter, headers: &Headers) {
             let mut out = self.out.lock().unwrap();

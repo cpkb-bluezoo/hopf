@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Chris Burdess <dog@gnu.org>
 
-//! A response many times the size of the buffers, sent to a peer slower than
-//! the source, holds no more heap for being longer. The test has this binary
+//! A message many times the size of the buffers, written to a peer slower
+//! than the source, holds no more heap for being longer: a response from a
+//! server and a request from a client, on each HTTP version. The test has this binary
 //! to itself, since it counts every allocation in it.
 //!
 //! Run with `cargo test -p hopf-http --features integration --test write_memory`.
@@ -15,9 +16,16 @@ use std::time::Duration;
 
 use hopf_core::{Bytes, ProtocolHandler, Runtime, RuntimeConfig, TcpListenerConfig};
 use hopf_http::{
-    CleartextHttpEndpoint, ClientHandler, ClientHandlerFactory, ClientWriter, ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
+    connect_http, ClientWritableCallback, CleartextHttpEndpoint, ClientHandler, DialSettings, HttpClientTimeouts, ClientHandlerFactory, ClientWriter, ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
     ServerHandler, ServerHandlerFactory, ServerWriter,
 };
+
+/// The tests count every allocation in the binary, so they take turns.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -158,6 +166,7 @@ fn slow_get(addr: std::net::SocketAddr, extra: &str) -> (u64, Vec<u8>, String) {
 
 #[test]
 fn http1_response_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
     let rt = Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap();
     for sized in [true, false] {
         let factory: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized, random: false });
@@ -194,6 +203,7 @@ fn http1_response_heap_does_not_grow_with_its_size() {
 /// about what is sent, and the coder has real work to hold back on.
 #[test]
 fn compressed_http1_response_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
     let rt = Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap();
     let limits = HttpLimits::default();
     let inner: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized: false, random: true });
@@ -307,6 +317,7 @@ fn slow_h2_get(addr: std::net::SocketAddr) -> (u64, usize) {
 
 #[test]
 fn http2_response_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
     let rt = Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap();
     let factory: Arc<dyn ServerHandlerFactory> = Arc::new(BigFactory { sized: true, random: false });
     let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
@@ -349,7 +360,7 @@ impl ClientHandler for SlowReader {
         h.set(":path", "/");
         h.set("host", "localhost");
         request.headers(h);
-        request.complete_request();
+        request.end_message();
     }
     fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
     fn response_body_content(&mut self, _: &mut dyn ClientWriter, data: &[u8]) {
@@ -375,6 +386,7 @@ impl ClientHandlerFactory for SlowReaderFactory {
 
 #[test]
 fn http3_response_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
     use hopf_http::{connect_h3, listen_h3};
     use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
 
@@ -423,3 +435,261 @@ fn http3_response_heap_does_not_grow_with_its_size() {
     server.shutdown();
 }
 
+
+// ---------------------------------------------------------------------------
+// Requests: a client writing a body to a slow server
+// ---------------------------------------------------------------------------
+
+/// What a server that reads its request slowly has seen of it.
+#[derive(Default)]
+struct Received {
+    bytes: u64,
+    status_sent: bool,
+}
+
+/// Reads the request body a little slower than the client can send it, and
+/// answers once it has all of it. The reactor's thread sleeps, so the
+/// transport's own flow control is what holds the client back.
+struct SlowSink {
+    seen: Arc<std::sync::Mutex<Received>>,
+    since_pause: usize,
+}
+
+impl ServerHandler for SlowSink {
+    fn headers(&mut self, _response: &mut dyn ServerWriter, _headers: &Headers) {}
+    fn request_body_content(&mut self, _response: &mut dyn ServerWriter, data: &[u8]) {
+        self.seen.lock().unwrap().bytes += data.len() as u64;
+        self.since_pause += data.len();
+        if self.since_pause >= PAUSE_EVERY {
+            self.since_pause = 0;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn request_complete(&mut self, response: &mut dyn ServerWriter) {
+        let mut h = Headers::new();
+        h.status(200);
+        h.set("content-length", "0");
+        response.headers(h);
+        response.end_message();
+        self.seen.lock().unwrap().status_sent = true;
+    }
+}
+
+struct SlowSinkFactory(Arc<std::sync::Mutex<Received>>);
+
+impl ServerHandlerFactory for SlowSinkFactory {
+    fn create_handler(&self) -> Box<dyn ServerHandler> {
+        Box::new(SlowSink { seen: Arc::clone(&self.0), since_pause: 0 })
+    }
+}
+
+/// Writes `left` more bytes of one shared block, waiting for room whenever
+/// the writer takes only part of one. The block is never copied, so the
+/// source holds no memory of its own.
+fn send_up(request: &mut dyn ClientWriter, mut left: u64, mut block: Bytes, pattern: Bytes) {
+    loop {
+        if block.is_empty() {
+            if left == 0 {
+                request.end_message();
+                return;
+            }
+            let n = left.min(pattern.len() as u64) as usize;
+            left -= n as u64;
+            block = pattern.slice(..n);
+        }
+        request.body_content(&mut block);
+        if !block.is_empty() {
+            let callback: ClientWritableCallback =
+                Box::new(move |request| send_up(request, left, block, pattern));
+            request.on_writable(callback);
+            return;
+        }
+    }
+}
+
+/// How a client upload ended.
+#[derive(Default)]
+struct Outcome {
+    status: u16,
+    done: bool,
+    failed: Option<String>,
+}
+
+struct Upload {
+    out: Arc<std::sync::Mutex<Outcome>>,
+    sized: bool,
+}
+
+impl ClientHandler for Upload {
+    fn start(&mut self, request: &mut dyn ClientWriter) {
+        let mut h = Headers::new();
+        h.set(":method", "POST");
+        h.set(":path", "/");
+        h.set("host", "localhost");
+        if self.sized {
+            h.set("content-length", total().to_string());
+        } else {
+            h.set("transfer-encoding", "chunked");
+        }
+        request.headers(h);
+        request.start_request_body();
+        send_up(request, total(), Bytes::new(), Bytes::from(vec![7u8; BLOCK as usize]));
+    }
+    fn response_headers(&mut self, _: &mut dyn ClientWriter, headers: &Headers) {
+        self.out.lock().unwrap().status = headers.status_code();
+    }
+    fn response_complete(&mut self, _: &mut dyn ClientWriter) {
+        self.out.lock().unwrap().done = true;
+    }
+    fn request_failed(&mut self, _: &mut dyn ClientWriter, err: &std::io::Error) {
+        let mut out = self.out.lock().unwrap();
+        out.failed = Some(err.to_string());
+        out.done = true;
+    }
+}
+
+struct UploadFactory {
+    out: Arc<std::sync::Mutex<Outcome>>,
+    sized: bool,
+}
+
+impl ClientHandlerFactory for UploadFactory {
+    fn create_handler(&self) -> Box<dyn ClientHandler> {
+        Box::new(Upload { out: Arc::clone(&self.out), sized: self.sized })
+    }
+}
+
+/// A server that takes a request of any size.
+fn upload_limits() -> HttpLimits {
+    HttpLimits { max_request_body: usize::MAX, ..HttpLimits::default() }
+}
+
+fn wait_for(out: &Arc<std::sync::Mutex<Outcome>>, seconds: u64) {
+    for _ in 0..seconds * 20 {
+        if out.lock().unwrap().done {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One upload over cleartext HTTP/1.1 or HTTP/2 to a server that reads it
+/// slowly. Returns the bytes the server saw and the heap the transfer grew.
+fn upload_over_tcp(http2: bool, sized: bool) -> (u64, u64, Outcome) {
+    let rt = Arc::new(Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Received::default()));
+    let server: Arc<dyn ServerHandlerFactory> = Arc::new(SlowSinkFactory(Arc::clone(&seen)));
+    let listener = TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), move || {
+        Box::new(CleartextHttpEndpoint::new(Arc::clone(&server), upload_limits()))
+            as Box<dyn ProtocolHandler>
+    });
+    let (addr, _) = rt.add_tcp_listener(listener).unwrap();
+
+    let out = Arc::new(std::sync::Mutex::new(Outcome::default()));
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    connect_http(
+        &rt,
+        &addr.ip().to_string(),
+        addr.port(),
+        Arc::new(UploadFactory { out: Arc::clone(&out), sized }),
+        http2,
+        DialSettings {
+            limits: HttpLimits::default(),
+            timeouts: HttpClientTimeouts::default(),
+            resolver: None,
+        },
+    )
+    .unwrap();
+    wait_for(&out, 60);
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    let bytes = seen.lock().unwrap().bytes;
+    let outcome = std::mem::take(&mut *out.lock().unwrap());
+    if let Ok(rt) = Arc::try_unwrap(rt) {
+        rt.shutdown();
+    }
+    (bytes, grown as u64, outcome)
+}
+
+#[test]
+fn http1_request_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
+    for sized in [true, false] {
+        let (bytes, grown, outcome) = upload_over_tcp(false, sized);
+        println!("h1 request sized={sized}: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
+        assert!(outcome.done && outcome.failed.is_none(), "sized={sized}: {:?}", outcome.failed);
+        assert_eq!(outcome.status, 200, "sized={sized}");
+        assert_eq!(bytes, total(), "sized={sized}");
+        assert!(
+            grown < 8 * 1024 * 1024,
+            "sized={sized}: {} KiB of heap for {} KiB sent",
+            grown / 1024,
+            total() / 1024
+        );
+    }
+}
+
+#[test]
+fn http2_request_heap_does_not_grow_with_its_size() {
+    let _alone = alone();
+    let (bytes, grown, outcome) = upload_over_tcp(true, false);
+    println!("h2 request: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
+    assert!(outcome.done && outcome.failed.is_none(), "{:?}", outcome.failed);
+    assert_eq!(outcome.status, 200);
+    assert_eq!(bytes, total());
+    assert!(
+        grown < 8 * 1024 * 1024,
+        "{} KiB of heap for {} KiB sent",
+        grown / 1024,
+        total() / 1024
+    );
+}
+
+#[test]
+fn http3_request_heap_does_not_grow_with_its_size() {
+    use hopf_http::{connect_h3, listen_h3};
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+    let _alone = alone();
+
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Received::default()));
+    let server = listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(SlowSinkFactory(Arc::clone(&seen))),
+        upload_limits(),
+    )
+    .unwrap();
+
+    let out = Arc::new(std::sync::Mutex::new(Outcome::default()));
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let _client = connect_h3(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        Arc::new(UploadFactory { out: Arc::clone(&out), sized: false }),
+        HttpLimits::default(),
+    )
+    .unwrap();
+    wait_for(&out, 60);
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    let bytes = seen.lock().unwrap().bytes;
+    println!("h3 request: {bytes} bytes, peak heap growth {} KiB", grown / 1024);
+
+    let o = out.lock().unwrap();
+    assert!(o.done && o.failed.is_none(), "after {bytes} bytes: {:?}", o.failed);
+    assert_eq!(o.status, 200);
+    assert_eq!(bytes, total());
+    // As for the response: what QUIC keeps for the packets in flight follows
+    // the connection's windows, not the size.
+    assert!(
+        grown < 24 * 1024 * 1024,
+        "{} KiB of heap for {} KiB sent",
+        grown / 1024,
+        total() / 1024
+    );
+    drop(o);
+    server.shutdown();
+}

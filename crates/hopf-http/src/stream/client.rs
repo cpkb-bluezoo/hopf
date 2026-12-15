@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use hopf_core::ConnHandle;
+use hopf_core::{Bytes, ConnHandle};
 
 use crate::headers::Headers;
 use crate::version::HttpVersion;
@@ -86,24 +86,34 @@ pub trait ClientWriter {
     /// Flush request headers and begin the body (or end if no body).
     fn start_request_body(&mut self);
 
-    /// Write request body bytes.
-    fn request_body_content(&mut self, data: &[u8]);
+    /// Take as much of `data` as there is room for, which may be none, and
+    /// split it off the front. What is not taken stays with the caller: the
+    /// writer never queues it. Carry on with the rest from
+    /// [`on_writable`](Self::on_writable).
+    fn body_content(&mut self, data: &mut Bytes);
 
-    /// Finish the request body.
-    fn end_request_body(&mut self);
+    /// Run `callback` once, on the connection's thread, when there is room
+    /// for more of the body. It never runs from inside this call: if there
+    /// is room already it runs on the next turn of the loop. A second
+    /// registration replaces the first. If the request fails the callback is
+    /// dropped and the handler is told through
+    /// [`ClientHandler::request_failed`].
+    fn on_writable(&mut self, callback: ClientWritableCallback);
+
+    /// End the request: its body, if any, and the message. Flushes the
+    /// headers if the body was never started. It knows nothing of what
+    /// [`body_content`](Self::body_content) did not take.
+    fn end_message(&mut self);
 
     /// Buffer trailer headers sent after the request body (H3; H2 when wired).
     ///
     /// On HTTP/3 this becomes a second HEADERS frame before stream FIN
     /// (RFC 9114 §4.1). HTTP/1.1 ignores outbound trailers (same gap as
     /// inbound H1 trailers). Call after body bytes (if any) and before or
-    /// with [`complete_request`](Self::complete_request).
+    /// with [`end_message`](Self::end_message).
     ///
     /// Default: ignore.
     fn trailers(&mut self, _headers: Headers) {}
-
-    /// Finish the request (flushes headers if body was never started).
-    fn complete_request(&mut self);
 
     /// Switch this connection (H1) or stream (H2/H3) to an upgraded byte
     /// protocol, once the server has accepted — a `101` on H1, or a `2xx`
@@ -165,6 +175,24 @@ pub trait ClientWriter {
     /// stream reset. No further callbacks reach the [`ClientHandler`].
     /// Default: no effect.
     fn cancel(&mut self) {}
+}
+
+/// What [`ClientWriter::on_writable`] runs: it owns its source and is handed
+/// the writer to carry on with.
+pub type ClientWritableCallback = Box<dyn FnOnce(&mut dyn ClientWriter) + Send>;
+
+/// Write a request body that is already in memory and end the request.
+///
+/// It gives the writer what it has room for, and carries on from
+/// [`ClientWriter::on_writable`] with the rest. The body stays in the one
+/// buffer it started in.
+pub fn write_request_body(writer: &mut dyn ClientWriter, mut body: Bytes) {
+    writer.body_content(&mut body);
+    if body.is_empty() {
+        writer.end_message();
+    } else {
+        writer.on_writable(Box::new(move |writer| write_request_body(writer, body)));
+    }
 }
 
 /// A deferred write to a request: what [`ClientRequestHandle::execute`]
@@ -230,9 +258,11 @@ impl DiscardingClientWriter {
 impl ClientWriter for DiscardingClientWriter {
     fn headers(&mut self, _headers: Headers) {}
     fn start_request_body(&mut self) {}
-    fn request_body_content(&mut self, _data: &[u8]) {}
-    fn end_request_body(&mut self) {}
-    fn complete_request(&mut self) {}
+    fn body_content(&mut self, data: &mut Bytes) {
+        data.clear();
+    }
+    fn on_writable(&mut self, _callback: ClientWritableCallback) {}
+    fn end_message(&mut self) {}
     fn version(&self) -> HttpVersion {
         self.version
     }

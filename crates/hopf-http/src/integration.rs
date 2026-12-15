@@ -132,7 +132,7 @@ impl ClientHandler for GetOnce {
         // actually running on.
         h.set("connection", "close");
         request.headers(h);
-        request.complete_request();
+        request.end_message();
     }
 
     fn response_headers(&mut self, _request: &mut dyn ClientWriter, headers: &Headers) {
@@ -2339,6 +2339,76 @@ fn gumdrop_h2_streamed_body_off_reactor_reaches_the_server_whole() {
     let cap = captured.lock().unwrap();
     assert!(cap.complete);
     assert_eq!(cap.chunks.iter().map(|c| c.len()).sum::<usize>(), TOTAL);
+}
+
+/// The HTTP/3 counterpart: a request body several times larger than the
+/// session's staging buffer, written with the short-write / writable-callback
+/// protocol, reaches the server whole, in the order it was written.
+#[test]
+fn gumdrop_h3_streamed_body_reaches_the_server_whole() {
+    use crate::client::h3_session::connect_h3_session;
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+
+    const TOTAL: usize = 900 * 1024;
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let captured = Arc::new(Mutex::new(CapturedRequest::default()));
+    let server = crate::h3::listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(CapturingServerFactory { captured: Arc::clone(&captured), respond: true }),
+        HttpLimits::default(),
+    )
+    .unwrap();
+
+    let slot = Arc::new(Mutex::new(None));
+    connect_h3_session(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        "localhost",
+        server.local_addr.port(),
+        HttpLimits::default(),
+        Box::new(HandOff { slot: Arc::clone(&slot) }),
+    )
+    .unwrap();
+    let mut session = wait_session(&slot);
+
+    let out = Arc::new(Mutex::new(GumdropOutcome::default()));
+    let mut req = session.put("/big");
+    req.start_request_body(Box::new(RecordingResponseHandler { out: Arc::clone(&out) }))
+        .unwrap();
+    let body: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+    let mut offset = 0;
+    let mut short_writes = 0;
+    while offset < body.len() {
+        let n = req.request_body_content(&body[offset..]).unwrap();
+        offset += n;
+        if offset < body.len() {
+            short_writes += 1;
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            req.on_body_writable(Box::new(move || {
+                let _ = tx.send(());
+            }))
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).expect("writable callback never fired");
+        }
+    }
+    req.end_request_body().unwrap();
+
+    assert!(wait_gumdrop_done(&out, Duration::from_secs(20)), "request never completed");
+    assert!(short_writes > 0, "the body should not fit the staging buffer");
+    let g = out.lock().unwrap();
+    assert_eq!(g.failed, None);
+    assert_eq!(g.status, 200);
+    let cap = captured.lock().unwrap();
+    assert!(cap.complete);
+    let got: Vec<u8> = cap.chunks.iter().flatten().copied().collect();
+    assert_eq!(got.len(), TOTAL);
+    assert!(got == body, "the body arrived out of order");
+    drop(cap);
+    drop(g);
+    server.shutdown();
 }
 
 /// The HTTP/1.1 counterpart of the streamed-body test.

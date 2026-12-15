@@ -6,7 +6,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 
-use hopf_core::{Endpoint, LoopBuf, ProtocolHandler};
+use std::collections::VecDeque;
+
+use hopf_core::{Bytes, Endpoint, LoopBuf, ProtocolHandler, WRITE_HIGH_WATER};
 use hopf_quic::{
     connect_quic_hooks, DatagramDecode, QuicClientConfig, QuicConnApi, QuicConnection,
     QuicDriverHandle, StreamId, StreamKey,
@@ -14,8 +16,8 @@ use hopf_quic::{
 
 use crate::tunnel::{stream_handle, TunnelSink};
 use crate::{
-    ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWriter, ClientWriterTask,
-    Headers, HttpLimits, ProtocolUpgradeHandler,
+    ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWritableCallback, ClientWriter,
+    ClientWriterTask, Headers, HttpLimits, ProtocolUpgradeHandler,
 };
 
 use super::endpoint::{decode_h3_datagram, H3PeerState, H3UniStream};
@@ -214,10 +216,11 @@ pub(crate) fn connect_h3_session(
     Ok((handle, pending_opens))
 }
 
-/// Buffered outbound request during [`ClientHandler::start`].
+/// The request as written during [`ClientHandler::start`]: its headers and
+/// trailers are held until it is sent, its body goes into the request's
+/// shared state like any other write.
 struct H3ClientWriter {
     request_headers: Option<Headers>,
-    body: Vec<u8>,
     trailers: Option<Headers>,
     done: bool,
     /// Request side for writes after `start` (see [`ClientRequestHandle`]).
@@ -228,7 +231,6 @@ struct H3ClientWriter {
 /// CONNECT can consult [`H3PeerState::peer_enable_connect_protocol`].
 struct PendingOutbound {
     headers: Headers,
-    body: Vec<u8>,
     trailers: Option<Headers>,
     done: bool,
 }
@@ -252,13 +254,59 @@ struct H3ClientRequestControl {
     shared: Mutex<H3ClientRequestShared>,
 }
 
-#[derive(Default)]
 struct H3ClientRequestShared {
-    body: Vec<u8>,
+    /// Written and not yet sent, by reference as it was given.
+    body: VecDeque<Bytes>,
+    body_len: usize,
+    /// How much the stream could take at its last pass, before what is in
+    /// `body`.
+    room: usize,
+    /// Run once there is room to write more body.
+    writable: Option<ClientWritableCallback>,
+    /// Sent after the body, once the request ends.
+    trailers: Option<Headers>,
     end: bool,
     cancel: bool,
     /// Set once the stream has switched to an upgraded tunnel.
     tunnel: bool,
+    /// A tunnel's write-ready callback and the handle it runs through.
+    tunnel_ready: Option<(hopf_core::WriteReadyCallback, hopf_core::ConnHandle)>,
+}
+
+impl Default for H3ClientRequestShared {
+    fn default() -> Self {
+        Self {
+            body: VecDeque::new(),
+            body_len: 0,
+            room: WRITE_HIGH_WATER,
+            writable: None,
+            trailers: None,
+            end: false,
+            cancel: false,
+            tunnel: false,
+            tunnel_ready: None,
+        }
+    }
+}
+
+impl H3ClientRequestShared {
+    /// Take what fits of `data` into the queue.
+    fn take_body(&mut self, data: &mut Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        if self.end || self.cancel {
+            // The request is over: nothing goes out and nothing waits.
+            data.clear();
+            return;
+        }
+        let n = data.len().min(self.room.saturating_sub(self.body_len));
+        if n == 0 {
+            return;
+        }
+        self.body_len += n;
+        self.body.push_back(data.split_to(n));
+    }
 }
 
 /// The tunnel side of a client stream's [`hopf_core::ConnHandle`].
@@ -292,7 +340,31 @@ impl TunnelSink for H3ClientSink {
     }
 
     fn write(&self, data: &[u8]) {
-        self.update(|shared| shared.body.extend_from_slice(data));
+        self.update(|shared| {
+            shared.body_len += data.len();
+            shared.body.push_back(Bytes::copy_from_slice(data));
+        });
+    }
+
+    fn write_room(&self, connection_room: usize) -> usize {
+        self.control.upgrade().map_or(0, |c| {
+            let shared = c.shared.lock().unwrap();
+            shared.room.saturating_sub(shared.body_len).min(connection_room)
+        })
+    }
+
+    fn on_write_ready(
+        &self,
+        handle: &hopf_core::ConnHandle,
+        callback: Option<hopf_core::WriteReadyCallback>,
+        _connection: &mut dyn Endpoint,
+    ) {
+        let Some(control) = self.control.upgrade() else {
+            return;
+        };
+        control.shared.lock().unwrap().tunnel_ready = callback.map(|cb| (cb, handle.clone()));
+        // The pass that runs it is the stream's own.
+        self.stream.poke();
     }
 
     fn finish(&self) {
@@ -347,17 +419,21 @@ struct H3ClientSessionWriter {
 impl ClientWriter for H3ClientSessionWriter {
     fn headers(&mut self, _: Headers) {}
     fn start_request_body(&mut self) {}
-    fn request_body_content(&mut self, data: &[u8]) {
-        self.control.shared.lock().unwrap().body.extend_from_slice(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.control.shared.lock().unwrap().take_body(data);
     }
-    fn end_request_body(&mut self) {
-        self.control.shared.lock().unwrap().end = true;
+    fn on_writable(&mut self, callback: ClientWritableCallback) {
+        self.control.shared.lock().unwrap().writable = Some(callback);
     }
-    fn complete_request(&mut self) {
-        self.control.shared.lock().unwrap().end = true;
+    fn end_message(&mut self) {
+        let mut shared = self.control.shared.lock().unwrap();
+        shared.end = true;
+        shared.writable = None;
     }
     fn cancel(&mut self) {
-        self.control.shared.lock().unwrap().cancel = true;
+        let mut shared = self.control.shared.lock().unwrap();
+        shared.cancel = true;
+        shared.writable = None;
     }
     fn version(&self) -> crate::version::HttpVersion {
         crate::version::HttpVersion::Http3
@@ -374,7 +450,6 @@ impl H3ClientWriter {
     fn new(control: Arc<H3ClientRequestControl>) -> Self {
         Self {
             request_headers: None,
-            body: Vec::new(),
             trailers: None,
             done: false,
             control,
@@ -403,12 +478,12 @@ impl ClientWriter for H3ClientWriter {
 
     fn start_request_body(&mut self) {}
 
-    fn request_body_content(&mut self, data: &[u8]) {
-        self.body.extend_from_slice(data);
+    fn body_content(&mut self, data: &mut Bytes) {
+        self.control.shared.lock().unwrap().take_body(data);
     }
 
-    fn end_request_body(&mut self) {
-        self.done = true;
+    fn on_writable(&mut self, callback: ClientWritableCallback) {
+        self.control.shared.lock().unwrap().writable = Some(callback);
     }
 
     fn trailers(&mut self, headers: Headers) {
@@ -416,8 +491,9 @@ impl ClientWriter for H3ClientWriter {
         self.done = true;
     }
 
-    fn complete_request(&mut self) {
+    fn end_message(&mut self) {
         self.done = true;
+        self.control.shared.lock().unwrap().writable = None;
     }
 
     fn version(&self) -> crate::version::HttpVersion {
@@ -438,9 +514,11 @@ struct NullClientWriter;
 impl ClientWriter for NullClientWriter {
     fn headers(&mut self, _: Headers) {}
     fn start_request_body(&mut self) {}
-    fn request_body_content(&mut self, _: &[u8]) {}
-    fn end_request_body(&mut self) {}
-    fn complete_request(&mut self) {}
+    fn body_content(&mut self, data: &mut Bytes) {
+        data.clear();
+    }
+    fn on_writable(&mut self, _: ClientWritableCallback) {}
+    fn end_message(&mut self) {}
 
     fn version(&self) -> crate::version::HttpVersion {
         crate::version::HttpVersion::Http3
@@ -466,9 +544,11 @@ struct H3ClientUpgradeWriter<'a> {
 impl ClientWriter for H3ClientUpgradeWriter<'_> {
     fn headers(&mut self, _: Headers) {}
     fn start_request_body(&mut self) {}
-    fn request_body_content(&mut self, _: &[u8]) {}
-    fn end_request_body(&mut self) {}
-    fn complete_request(&mut self) {}
+    fn body_content(&mut self, data: &mut Bytes) {
+        data.clear();
+    }
+    fn on_writable(&mut self, _: ClientWritableCallback) {}
+    fn end_message(&mut self) {}
 
     fn upgrade(&mut self, handler: Box<dyn ProtocolUpgradeHandler>) -> bool {
         if self.pending.is_some() {
@@ -572,6 +652,23 @@ struct H3ClientStream {
     conn: hopf_core::ConnHandle,
     /// Request side for writes after `start`, once the request started.
     request_control: Option<Arc<H3ClientRequestControl>>,
+    /// The request's HEADERS have gone out, so its body may follow.
+    request_sent: bool,
+    /// The request has been ended on the stream.
+    request_ended: bool,
+}
+
+impl Drop for H3ClientStream {
+    /// A stream that is gone is not waiting for room, and writes to it from
+    /// then on go nowhere.
+    fn drop(&mut self) {
+        if let Some(control) = &self.request_control {
+            let mut shared = control.shared.lock().unwrap();
+            shared.writable = None;
+            shared.tunnel_ready = None;
+            shared.end = true;
+        }
+    }
 }
 
 impl H3ClientStream {
@@ -607,33 +704,134 @@ impl H3ClientStream {
             capsule_parser: crate::capsule::CapsuleParser::new(),
             conn: hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
             request_control: None,
+            request_sent: false,
+            request_ended: false,
         }
     }
 
-    /// Apply what a deferred task wrote to the request through its
-    /// [`ClientRequestHandle`]: send the body, end the stream, or reset it.
+    /// Apply what has been written to the request, by `start` or by a
+    /// deferred task through its [`ClientRequestHandle`]: send the body as
+    /// the stream will take it, then the trailers and the end, or reset the
+    /// stream. Returns whether the stream was reset.
     fn flush_deferred_request_writes(&mut self, endpoint: &mut dyn Endpoint) -> bool {
-        let Some(control) = self.request_control.as_ref() else {
+        let Some(control) = self.request_control.clone() else {
             return false;
         };
-        let (body, end, cancel) = {
-            let mut shared = control.shared.lock().unwrap();
-            (std::mem::take(&mut shared.body), std::mem::take(&mut shared.end), shared.cancel)
-        };
-        if cancel {
+        if control.shared.lock().unwrap().cancel {
             self.request_control = None;
             endpoint.abort(frame::H3_REQUEST_CANCELLED);
             return true;
         }
-        if !body.is_empty() {
-            let mut framed = Vec::with_capacity(body.len() + 8);
-            frame::write_data(&mut framed, &body);
-            endpoint.send(&framed);
-        }
-        if end {
-            endpoint.close();
+        if self.request_sent {
+            self.pump_request(&control, endpoint, true);
         }
         false
+    }
+
+    /// Send what the request has queued as far as the stream will take it,
+    /// tell the handler how much more it may write, let it write if there
+    /// is room, and ask to be woken when there is none and it is waiting.
+    /// A callback that registers another leaves it for the next turn, so
+    /// one that never fills its room cannot hold the stream here.
+    fn pump_request(
+        &mut self,
+        control: &Arc<H3ClientRequestControl>,
+        endpoint: &mut dyn Endpoint,
+        may_run: bool,
+    ) {
+        if self.request_ended {
+            return;
+        }
+        self.send_request(control, endpoint);
+        if self.request_ended {
+            return;
+        }
+        let stream_room = endpoint.write_room();
+        let (ready, tunnel, room, waiting) = {
+            let mut shared = control.shared.lock().unwrap();
+            shared.room = stream_room.saturating_sub(shared.body_len);
+            let room = shared.room;
+            let ready = if room > 0 && may_run { shared.writable.take() } else { None };
+            let tunnel = if room > 0 && may_run { shared.tunnel_ready.take() } else { None };
+            let waiting =
+                shared.body_len > 0 || shared.writable.is_some() || shared.tunnel_ready.is_some();
+            (ready, tunnel, room, waiting)
+        };
+        if let Some((callback, handle)) = tunnel {
+            // On a turn of its own, through the stream's endpoint.
+            handle.with_endpoint(move |endpoint| callback(endpoint));
+        }
+        if let Some(callback) = ready {
+            callback(&mut H3ClientSessionWriter { control: Arc::clone(control) });
+            // What it wrote goes out now; it is not run again in this pass.
+            self.pump_request(control, endpoint, false);
+            return;
+        }
+        if !waiting {
+            return;
+        }
+        if room > 0 {
+            // Room there is already, for a callback registered during this
+            // pass.
+            let registered = {
+                let shared = control.shared.lock().unwrap();
+                shared.writable.is_some() || shared.tunnel_ready.is_some()
+            };
+            if registered && !may_run {
+                endpoint.handle().poke();
+            }
+        } else if stream_room == 0 {
+            endpoint.on_write_ready(Some(Box::new(|endpoint| endpoint.poke_handler())));
+        }
+    }
+
+    /// Send as much of the queued body as the stream will take, as one DATA
+    /// frame whose payload is the queued buffers themselves, then the
+    /// trailers and the end once none is left.
+    fn send_request(&mut self, control: &Arc<H3ClientRequestControl>, endpoint: &mut dyn Endpoint) {
+        let (trailers, end) = {
+            let mut shared = control.shared.lock().unwrap();
+            let n = shared.body_len.min(endpoint.write_room());
+            if n > 0 {
+                let mut header = Vec::with_capacity(9);
+                frame::write_data_header(&mut header, n);
+                endpoint.send(&header);
+                let mut left = n;
+                while left > 0 {
+                    let Some(front) = shared.body.front_mut() else {
+                        break;
+                    };
+                    let piece = if front.len() <= left {
+                        shared.body.pop_front().unwrap_or_default()
+                    } else {
+                        front.split_to(left)
+                    };
+                    left -= piece.len();
+                    shared.body_len -= piece.len();
+                    endpoint.send_bytes(piece);
+                }
+            }
+            let end = shared.body_len == 0 && shared.end;
+            let trailers = if end { shared.trailers.take() } else { None };
+            if end {
+                shared.writable = None;
+                shared.tunnel_ready = None;
+            }
+            (trailers, end)
+        };
+        if let Some(trailers) = trailers {
+            let mut out = Vec::new();
+            let block = self.qpack.encode_field_section(
+                self.stream_id,
+                trailers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
+            );
+            frame::write_headers(&mut out, &block);
+            endpoint.send(&out);
+        }
+        if end {
+            self.request_ended = true;
+            endpoint.close();
+        }
     }
 
     fn emit_request(&mut self, endpoint: &mut dyn Endpoint, pending: &PendingOutbound) {
@@ -692,26 +890,23 @@ impl H3ClientStream {
                 .map(|h| (h.name.as_str(), h.value.as_str())),
         );
         frame::write_headers(&mut out, &block);
-        if !pending.body.is_empty() {
-            frame::write_data(&mut out, &pending.body);
-        }
-        if let Some(trailers) = &pending.trailers {
-            let block = self.qpack.encode_field_section(
-                self.stream_id,
-                trailers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
-            );
-            frame::write_headers(&mut out, &block);
-        }
-        if !out.is_empty() {
-            endpoint.send(&out);
-        }
+        endpoint.send(&out);
+        self.request_sent = true;
         // Extended CONNECT has no traditional body — the tunnel data that
         // follows (Capsules, HTTP Datagrams) is written later via
         // `upgrade()`, not through the ordinary body API — so "done, no
         // body was ever streamed" must not be read as "request complete,
         // close the stream": that would FIN the tunnel before it's used.
-        if pending.done && !self.is_extended_connect {
-            endpoint.close();
+        if let Some(control) = &self.request_control {
+            let mut shared = control.shared.lock().unwrap();
+            shared.trailers = pending.trailers.clone();
+            if pending.done && !self.is_extended_connect {
+                shared.end = true;
+            }
+        }
+        // What was written during `start` goes out with the headers.
+        if let Some(control) = self.request_control.clone() {
+            self.pump_request(&control, endpoint, true);
         }
     }
 
@@ -755,7 +950,6 @@ impl H3ClientStream {
 
         let pending = PendingOutbound {
             headers: writer.request_headers.take().unwrap_or_default(),
-            body: writer.body,
             trailers: writer.trailers,
             done: writer.done,
         };
@@ -1178,13 +1372,21 @@ mod status_validation_tests {
         abort_code: Option<u32>,
         close_connection_code: Option<u32>,
         sent: Vec<u8>,
+        /// How much the stream can take until a test says more; `None` is
+        /// all there could be.
+        room: Option<usize>,
+        /// A write-ready callback is registered.
+        armed: bool,
     }
     impl Endpoint for RecordingEndpoint {
         fn write_room(&self) -> usize {
-            hopf_core::WRITE_HIGH_WATER
+            self.room.unwrap_or(hopf_core::WRITE_HIGH_WATER)
         }
         fn send(&mut self, data: &[u8]) {
             self.sent.extend_from_slice(data);
+            if let Some(room) = self.room.as_mut() {
+                *room = room.saturating_sub(data.len());
+            }
         }
         fn is_open(&self) -> bool {
             !self.closed
@@ -1217,7 +1419,9 @@ mod status_validation_tests {
         }
         fn pause_read(&mut self) {}
         fn resume_read(&mut self) {}
-        fn on_write_ready(&mut self, _callback: Option<hopf_core::WriteReadyCallback>) {}
+        fn on_write_ready(&mut self, callback: Option<hopf_core::WriteReadyCallback>) {
+            self.armed = callback.is_some();
+        }
         fn execute(&self, _task: Box<dyn FnOnce() + Send>) {
             unimplemented!("not exercised by these unit tests")
         }
@@ -1708,8 +1912,8 @@ mod status_validation_tests {
             h.set("host", "example.com");
             request.headers(h);
             request.start_request_body();
-            request.request_body_content(b"ping");
-            request.end_request_body();
+            request.body_content(&mut Bytes::from_static(b"ping"));
+            request.end_message();
             let mut t = Headers::new();
             t.set("grpc-status", "0");
             t.set("grpc-message", "ok");
@@ -1786,7 +1990,7 @@ mod status_validation_tests {
             h.set(":authority", "example.com");
             h.set(":path", "/chat");
             request.headers(h);
-            request.complete_request();
+            request.end_message();
         }
         fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
         fn response_complete(&mut self, _: &mut dyn ClientWriter) {}
@@ -1927,9 +2131,8 @@ mod status_validation_tests {
         let (mut stream, mut ep, handle) = started_stream();
 
         handle.execute(|w| {
-            w.request_body_content(b"hello");
-            w.end_request_body();
-            w.complete_request();
+            w.body_content(&mut Bytes::from_static(b"hello"));
+            w.end_message();
         });
         assert!(ep.sent.is_empty(), "nothing goes out until the stream runs");
 
@@ -1942,12 +2145,125 @@ mod status_validation_tests {
         assert_eq!(ep.abort_code, None);
     }
 
+    /// The DATA payload bytes in `sent`, and how many frames carried them.
+    fn data_payload(sent: &[u8]) -> (usize, usize) {
+        let (mut at, mut bytes, mut frames) = (0, 0, 0);
+        while at < sent.len() {
+            let (ty, n) = crate::varint::decode(&sent[at..]).expect("frame type");
+            at += n;
+            let (len, n) = crate::varint::decode(&sent[at..]).expect("frame length");
+            at += n + len as usize;
+            if ty == 0 {
+                bytes += len as usize;
+                frames += 1;
+            }
+        }
+        (bytes, frames)
+    }
+
+    /// A body larger than the stream will take, written through the handle,
+    /// is written as the stream takes it: the writer is told what did not
+    /// fit, the stream asks to be woken when it has room, and the request
+    /// ends exactly once, after all of it.
+    #[test]
+    fn a_body_through_the_handle_is_written_as_the_stream_takes_it() {
+        let (mut stream, mut ep, handle) = started_stream();
+        let total = 3 * hopf_core::WRITE_HIGH_WATER + 11;
+        let first = Arc::new(Mutex::new(None));
+        let taken = Arc::clone(&first);
+        handle.execute(move |w| {
+            let mut body = Bytes::from(vec![5u8; total]);
+            w.body_content(&mut body);
+            *taken.lock().unwrap() = Some(total - body.len());
+            w.on_writable(Box::new(move |w| crate::write_request_body(w, body)));
+        });
+        assert_eq!(*first.lock().unwrap(), Some(hopf_core::WRITE_HIGH_WATER), "no more than the room");
+
+        let mut sent = 0;
+        let mut rounds = 0;
+        ep.room = Some(1000);
+        while !ep.closed {
+            hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+            let (bytes, _) = data_payload(&ep.sent);
+            assert!(bytes - sent <= 20_000, "more than the stream had room for: {}", bytes - sent);
+            sent = bytes;
+            let queued = stream.request_control.as_ref().map_or(0, |c| c.shared.lock().unwrap().body_len);
+            assert!(queued <= hopf_core::WRITE_HIGH_WATER, "{queued} queued");
+            if !ep.closed {
+                assert!(ep.armed, "waiting for room, so asks to be woken");
+                ep.armed = false;
+            }
+            ep.room = Some(20_000);
+            rounds += 1;
+            assert!(rounds < 100, "no progress after {sent} bytes");
+        }
+        assert_eq!(sent, total);
+        assert_eq!(ep.abort_code, None);
+    }
+
+    /// The tunnel on a client stream has the room its stream has, less what
+    /// it already has queued, and its write-ready callback is held back
+    /// until there is some.
+    #[test]
+    fn a_client_tunnel_has_the_room_of_its_stream_less_what_is_queued() {
+        let (mut stream, mut ep, _handle) = started_stream();
+        let control = stream.request_control.clone().expect("a control");
+        control.shared.lock().unwrap().tunnel = true;
+        let sink = H3ClientSink {
+            control: Arc::downgrade(&control),
+            stream: hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
+        };
+        ep.room = Some(40_000);
+
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        assert_eq!(sink.write_room(hopf_core::WRITE_HIGH_WATER), 40_000);
+        sink.write(&vec![3u8; 10_000]);
+        assert_eq!(sink.write_room(hopf_core::WRITE_HIGH_WATER), 30_000);
+        assert_eq!(sink.write_room(1000), 1000, "never more than the connection has");
+
+        // What the stream cannot take now waits, and so does the callback.
+        ep.room = Some(0);
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        assert_eq!(sink.write_room(hopf_core::WRITE_HIGH_WATER), 0);
+        control.shared.lock().unwrap().tunnel_ready = Some((
+            Box::new(|_| {}),
+            hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
+        ));
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        assert!(control.shared.lock().unwrap().tunnel_ready.is_some(), "no room, so it waits");
+        assert!(ep.armed, "and the stream asks to be woken");
+
+        ep.room = Some(40_000);
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        assert!(control.shared.lock().unwrap().tunnel_ready.is_none(), "room, so it was run");
+    }
+
+    /// A callback waiting for room is dropped with the stream, unrun.
+    #[test]
+    fn a_stream_that_goes_drops_the_callback_waiting_for_room() {
+        let (mut stream, mut ep, handle) = started_stream();
+        ep.room = Some(0);
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        handle.execute(move |w| {
+            let mut body = Bytes::from(vec![1u8; 4 * hopf_core::WRITE_HIGH_WATER]);
+            w.body_content(&mut body);
+            w.on_writable(Box::new(move |_| drop(token)));
+        });
+        hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
+        assert!(weak.upgrade().is_some(), "waiting");
+
+        drop(stream);
+
+        assert!(weak.upgrade().is_none(), "dropped without running");
+    }
+
     #[test]
     fn cancel_through_the_handle_aborts_the_stream() {
         let (mut stream, mut ep, handle) = started_stream();
 
         handle.execute(|w| {
-            w.request_body_content(b"never sent");
+            w.body_content(&mut Bytes::from_static(b"never sent"));
             w.cancel();
         });
         hopf_core::forward_slice(&mut stream, &mut ep, &mut &[][..]);
@@ -2132,7 +2448,7 @@ mod client_upgrade_tests {
             h.set(":authority", "example.com");
             h.set(":path", "/.well-known/masque/udp/target.example/443/");
             request.headers(h);
-            request.complete_request();
+            request.end_message();
         }
         fn switching_protocols(&mut self, request: &mut dyn ClientWriter, _headers: &Headers) {
             self.rec.lock().unwrap().switched = true;

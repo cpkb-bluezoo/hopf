@@ -5,20 +5,18 @@
 //! `HttpClient` connection issue many sequential Gumdrop-style requests over
 //! HTTP/3, not just the one eager stream [`crate::h3::connect_h3`] opens.
 //!
-//! Unlike H2 (and H1), a request's body is buffered here in full before the
-//! stream opens, rather than streamed incrementally: `H3ClientWriter`
-//! (`crate::h3::client`) hands the whole request — headers, body, trailers
-//! — to the wire in one shot from inside [`crate::ClientHandler::start`],
-//! with no later opportunity to feed it more bytes. Genuine incremental/
-//! backpressured H3 request bodies would need changes to that writer's
-//! model; out of scope here. [`SessionRequestOps::on_body_writable`] is
-//! therefore never actually needed (`body_content` never short-writes), so
-//! it's left at the trait's default no-op.
+//! A request that has a body opens its stream as soon as it starts, and the
+//! body goes through the stream's request handle as the stream takes it:
+//! [`SessionRequestOps::body_content`] holds a little (a bounded staging
+//! buffer) and short-writes beyond that, and
+//! [`SessionRequestOps::on_body_writable`] runs once the stream has taken
+//! enough to make room again.
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use hopf_core::Bytes;
 use hopf_quic::QuicClientConfig;
 
 use crate::client::api::{
@@ -28,24 +26,91 @@ use crate::client::api::{
 use crate::h3::client::PendingOpens;
 use crate::headers::Headers;
 use crate::limits::HttpLimits;
-use crate::stream::{ClientHandler, ClientHandlerFactory, ClientWriter};
+use crate::stream::{ClientHandler, ClientHandlerFactory, ClientRequestHandle, ClientWriter};
 use crate::version::HttpVersion;
 
-struct H3Job {
-    method: String,
-    path: String,
-    headers: Headers,
-    handler: Option<Box<dyn HttpResponseHandler>>,
-    pending_body: Vec<u8>,
-    body_complete: bool,
+/// The most body held for a stream that has not taken it yet.
+const MAX_STAGED: usize = 64 * 1024;
+
+/// The body of the request in flight: what has been accepted and not yet
+/// handed to the stream, and the way to hand it over once there is one.
+#[derive(Default)]
+struct SessionBody {
+    /// The request has a body that is still being written.
+    active: bool,
+    staged: Vec<u8>,
+    ended: bool,
+    /// The stream's request handle, once the stream has started.
+    handle: Option<ClientRequestHandle>,
+    /// Run once there is room in `staged` again.
+    writable: Option<Box<dyn FnOnce() + Send>>,
+    /// A task to hand `staged` over is already on its way.
+    drain_scheduled: bool,
+    cancelled: bool,
 }
 
 struct H3SessionShared {
     driver: Arc<hopf_quic::QuicDriverHandle>,
     pending_opens: PendingOpens,
     authority: String,
-    job: Option<H3Job>,
+    body: SessionBody,
     in_flight: bool,
+}
+
+/// Hand what the session has staged to the stream, as far as it takes it,
+/// and end the request once all of it has gone. Runs on the connection's
+/// thread, as a task of the request's handle or as the stream's own
+/// write-ready callback.
+fn drain(shared: &Arc<Mutex<H3SessionShared>>, writer: &mut dyn ClientWriter) {
+    let mut bytes = {
+        let mut g = shared.lock().unwrap();
+        g.body.drain_scheduled = false;
+        if g.body.cancelled {
+            return;
+        }
+        Bytes::from(std::mem::take(&mut g.body.staged))
+    };
+    if !bytes.is_empty() {
+        writer.body_content(&mut bytes);
+    }
+    let mut g = shared.lock().unwrap();
+    let left = !bytes.is_empty();
+    if left {
+        // The stream is full: what it did not take goes first next time.
+        let mut rest = bytes.to_vec();
+        rest.extend_from_slice(&g.body.staged);
+        g.body.staged = rest;
+    }
+    let ended = g.body.ended && g.body.staged.is_empty();
+    let callback = if g.body.staged.len() < MAX_STAGED { g.body.writable.take() } else { None };
+    drop(g);
+    if left {
+        let again = Arc::clone(shared);
+        writer.on_writable(Box::new(move |writer| drain(&again, writer)));
+    } else if ended {
+        writer.end_message();
+    }
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
+/// Have the stream's thread hand over what is staged, if the stream has
+/// started and no task is on its way already.
+fn schedule_drain(shared: &Arc<Mutex<H3SessionShared>>) {
+    let handle = {
+        let mut g = shared.lock().unwrap();
+        if g.body.drain_scheduled || g.body.cancelled {
+            return;
+        }
+        let Some(handle) = g.body.handle.clone() else {
+            return;
+        };
+        g.body.drain_scheduled = true;
+        handle
+    };
+    let shared = Arc::clone(shared);
+    handle.execute(move |writer| drain(&shared, writer));
 }
 
 /// Everything one queued stream needs, handed from [`OpsBridge`] to the
@@ -58,7 +123,7 @@ struct H3JobData {
     path: String,
     authority: String,
     headers: Headers,
-    body: Vec<u8>,
+    has_body: bool,
     handler: Box<dyn HttpResponseHandler>,
     shared: Arc<Mutex<H3SessionShared>>,
 }
@@ -80,7 +145,7 @@ impl ClientHandlerFactory for H3JobFactory {
             path: data.path,
             authority: data.authority,
             headers: Some(data.headers),
-            body: data.body,
+            has_body: data.has_body,
             response: Some(data.handler),
             shared: data.shared,
         })
@@ -92,7 +157,7 @@ struct H3StreamHandler {
     path: String,
     authority: String,
     headers: Option<Headers>,
-    body: Vec<u8>,
+    has_body: bool,
     response: Option<Box<dyn HttpResponseHandler>>,
     shared: Arc<Mutex<H3SessionShared>>,
 }
@@ -120,11 +185,22 @@ impl ClientHandler for H3StreamHandler {
             h.add(field.name.clone(), field.value.clone());
         }
         request.headers(h);
-        if !self.body.is_empty() {
-            request.start_request_body();
-            request.request_body_content(&self.body);
+        if !self.has_body {
+            request.end_message();
+            return;
         }
-        request.complete_request();
+        request.start_request_body();
+        let cancelled = {
+            let mut g = self.shared.lock().unwrap();
+            g.body.handle = Some(request.request_handle());
+            g.body.cancelled
+        };
+        if cancelled {
+            request.cancel();
+            return;
+        }
+        // Whatever was written before the stream started goes now.
+        schedule_drain(&self.shared);
     }
 
     fn response_headers(&mut self, _request: &mut dyn ClientWriter, headers: &Headers) {
@@ -166,12 +242,21 @@ impl ClientHandler for H3StreamHandler {
         // `close()` (a completely ordinary pattern for sequential session
         // use) must see the session as already idle by then, not still
         // "in flight" against the very request that just finished.
-        self.shared.lock().unwrap().in_flight = false;
+        {
+            let mut g = self.shared.lock().unwrap();
+            g.in_flight = false;
+            g.body = SessionBody::default();
+        }
         self.with_response(|h| h.close());
     }
 
     fn request_failed(&mut self, _request: &mut dyn ClientWriter, err: &io::Error) {
-        self.shared.lock().unwrap().in_flight = false;
+        {
+            // What was waiting for room is dropped with the request.
+            let mut g = self.shared.lock().unwrap();
+            g.in_flight = false;
+            g.body = SessionBody::default();
+        }
         if let Some(mut h) = self.response.take() {
             h.failed(io::Error::new(err.kind(), err.to_string()));
         }
@@ -206,38 +291,56 @@ impl SessionRequestOps for OpsBridge {
     }
 
     fn body_content(&mut self, data: &[u8]) -> Result<usize, HttpClientError> {
-        let mut g = self.0.lock().unwrap();
-        let Some(job) = g.job.as_mut() else {
-            return Err(HttpClientError::new("must call start_request_body first"));
+        let accepted = {
+            let mut g = self.0.lock().unwrap();
+            if !g.body.active {
+                return Err(HttpClientError::new("must call start_request_body first"));
+            }
+            if g.body.ended {
+                return Err(HttpClientError::new("request body already ended"));
+            }
+            let n = data.len().min(MAX_STAGED.saturating_sub(g.body.staged.len()));
+            g.body.staged.extend_from_slice(&data[..n]);
+            n
         };
-        if job.body_complete {
-            return Err(HttpClientError::new("request body already ended"));
+        if accepted > 0 {
+            schedule_drain(&self.0);
         }
-        job.pending_body.extend_from_slice(data);
-        Ok(data.len())
+        Ok(accepted)
     }
 
     fn end_body(&mut self) -> Result<(), HttpClientError> {
-        let mut g = self.0.lock().unwrap();
         {
-            let Some(job) = g.job.as_mut() else {
+            let mut g = self.0.lock().unwrap();
+            if !g.body.active {
                 return Err(HttpClientError::new("must call start_request_body first"));
-            };
-            job.body_complete = true;
+            }
+            g.body.ended = true;
         }
-        self.open_queued_stream(&mut g);
+        schedule_drain(&self.0);
         Ok(())
     }
 
     fn cancel_request(&mut self) -> Result<(), HttpClientError> {
-        let mut g = self.0.lock().unwrap();
-        if let Some(job) = g.job.take() {
-            if let Some(mut h) = job.handler {
-                h.failed(io::Error::new(io::ErrorKind::Interrupted, "request cancelled"));
-            }
+        let handle = {
+            let mut g = self.0.lock().unwrap();
+            g.body.cancelled = true;
+            g.body.writable = None;
+            g.in_flight = false;
+            g.body.handle.take()
+        };
+        // A stream already started is reset; one still to start is reset as
+        // it starts.
+        if let Some(handle) = handle {
+            handle.execute(|writer| writer.cancel());
         }
-        g.in_flight = false;
         Ok(())
+    }
+
+    fn on_body_writable(&mut self, cb: Box<dyn FnOnce() + Send>) {
+        self.0.lock().unwrap().body.writable = Some(cb);
+        // There may be room already: a pass of the stream's thread says so.
+        schedule_drain(&self.0);
     }
 }
 
@@ -255,40 +358,21 @@ impl OpsBridge {
             return Err(HttpClientError::new("request already in flight"));
         }
         g.in_flight = true;
-        g.job = Some(H3Job {
-            method: method.to_string(),
-            path: path.to_string(),
-            headers,
-            handler: Some(handler),
-            pending_body: Vec::new(),
-            body_complete,
-        });
-        if body_complete {
-            self.open_queued_stream(&mut g);
-        }
-        Ok(())
-    }
-
-    /// Move the current job into a fresh [`H3JobFactory`], push it onto the
-    /// connection's pending-opens queue, and wake the driver — the H3
-    /// counterpart of H2's `flush_session` opening a stream, just without
-    /// the incremental-body/flow-control bookkeeping that needs (see this
-    /// module's doc comment).
-    fn open_queued_stream(&self, g: &mut H3SessionShared) {
-        let Some(job) = g.job.take() else { return };
+        g.body = SessionBody { active: !body_complete, ..SessionBody::default() };
         let factory: Arc<dyn ClientHandlerFactory> = Arc::new(H3JobFactory {
             data: Mutex::new(Some(H3JobData {
-                method: job.method,
-                path: job.path,
+                method: method.to_string(),
+                path: path.to_string(),
                 authority: g.authority.clone(),
-                headers: job.headers,
-                body: job.pending_body,
-                handler: job.handler.expect("job always carries a handler until opened"),
+                headers,
+                has_body: !body_complete,
+                handler,
                 shared: Arc::clone(&self.0),
             })),
         });
         g.pending_opens.lock().unwrap().push_back(factory);
         let _ = g.driver.poke_hooks();
+        Ok(())
     }
 }
 
@@ -357,7 +441,7 @@ pub(crate) fn connect_h3_session(
         driver: Arc::new(driver),
         pending_opens,
         authority,
-        job: None,
+        body: SessionBody::default(),
         in_flight: false,
     }));
     *cell.lock().unwrap() = Some(shared);
