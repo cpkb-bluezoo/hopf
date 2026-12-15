@@ -1765,7 +1765,7 @@ impl ImapControlHandler {
     /// write once the previous one's callback confirms completion (writes
     /// to the same file must be ordered, and `StorageExecutor::submit_on`
     /// doesn't guarantee that across separate calls).
-    fn handle_append_chunk(&mut self, chunk: &[u8]) {
+    fn handle_append_chunk(&mut self, endpoint: &mut dyn Endpoint, chunk: &[u8]) {
         // The body of an APPEND arrives (and is spooled) before the command is
         // dispatched. Until the client has logged in it is read and dropped,
         // so an unauthenticated connection cannot make the server write to
@@ -1780,7 +1780,16 @@ impl ImapControlHandler {
         if g.error.is_some() {
             return;
         }
+        g.queued += chunk.len();
         g.queue.push_back(chunk.to_vec());
+        // A client that sends faster than the disk writes is held back by
+        // flow control, not by memory: the connection is not read while more
+        // than APPEND_BACKLOG_HIGH waits to be written, and is read again
+        // when the writes have caught up to APPEND_BACKLOG_LOW.
+        if g.queued > APPEND_BACKLOG_HIGH {
+            g.paused = true;
+            endpoint.pause_read();
+        }
         let should_start = !g.draining;
         if should_start {
             g.draining = true;
@@ -1791,7 +1800,12 @@ impl ImapControlHandler {
                 self.append_spool.lock().unwrap().error = Some("no control handle".into());
                 return;
             };
-            drain_next_append_chunk(Arc::clone(&self.append_spool), Arc::clone(&self.runtime), handle);
+            drain_next_append_chunk(
+                Arc::clone(&self.append_spool),
+                Arc::clone(&self.runtime),
+                handle,
+                Arc::clone(&self.busy),
+            );
         }
     }
 
@@ -1945,7 +1959,7 @@ impl ImapControlHandler {
                     self.send(endpoint, tagged_bad(&tag, &message));
                 }
                 LexEvent::AppendChunk(chunk) => {
-                    self.handle_append_chunk(&chunk);
+                    self.handle_append_chunk(endpoint, &chunk);
                 }
                 LexEvent::Command(cmd) => {
                     // An APPEND literal (if any) always finishes immediately
@@ -1985,6 +1999,11 @@ struct QueuedCommand {
     spool: Option<Arc<Mutex<AppendSpoolState>>>,
 }
 
+/// How much of an APPEND literal may wait to be written before the client is
+/// held back, and how little must wait before it is let go on.
+const APPEND_BACKLOG_HIGH: usize = 256 * 1024;
+const APPEND_BACKLOG_LOW: usize = 64 * 1024;
+
 /// Shared, mutex-guarded APPEND literal spool state (issue #185) — see
 /// `ImapControlHandler::append_spool`.
 #[derive(Default)]
@@ -1993,6 +2012,11 @@ struct AppendSpoolState {
     path: Option<std::path::PathBuf>,
     error: Option<String>,
     queue: VecDeque<Vec<u8>>,
+    /// Bytes waiting in `queue`.
+    queued: usize,
+    /// The connection is not being read because more than
+    /// `APPEND_BACKLOG_HIGH` was waiting to be written.
+    paused: bool,
     /// One write in flight at a time — set while a chunk is submitted to
     /// the storage pool, cleared once its callback lands and the queue is
     /// empty.
@@ -2005,11 +2029,19 @@ struct AppendSpoolState {
 /// it needs to re-invoke itself from inside a `'static` storage callback,
 /// which only has cloned `Arc`s/`ConnHandle`, not `&mut Self`. Mirrors
 /// `hopf_smtp::server::spool::drain_next` (issue #184).
-fn drain_next_append_chunk(state: Arc<Mutex<AppendSpoolState>>, runtime: Arc<Runtime>, handle: ConnHandle) {
+fn drain_next_append_chunk(
+    state: Arc<Mutex<AppendSpoolState>>,
+    runtime: Arc<Runtime>,
+    handle: ConnHandle,
+    busy: Arc<AtomicBool>,
+) {
     let chunk = {
         let mut g = state.lock().unwrap();
         match g.queue.pop_front() {
-            Some(c) => c,
+            Some(c) => {
+                g.queued -= c.len();
+                c
+            }
             None => {
                 g.draining = false;
                 return;
@@ -2018,6 +2050,7 @@ fn drain_next_append_chunk(state: Arc<Mutex<AppendSpoolState>>, runtime: Arc<Run
     };
     let op_state = Arc::clone(&state);
     let cb_state = Arc::clone(&state);
+    let cb_busy = Arc::clone(&busy);
     let cb_runtime = Arc::clone(&runtime);
     let cb_handle = handle.clone();
     runtime.storage().submit_on(
@@ -2041,7 +2074,17 @@ fn drain_next_append_chunk(state: Arc<Mutex<AppendSpoolState>>, runtime: Arc<Run
                 if let Err(e) = &result {
                     g.error = Some(e.to_string());
                     g.queue.clear();
+                    g.queued = 0;
                     g.draining = false;
+                }
+                // The disk has caught up: the client goes on, unless a
+                // command in progress is holding the connection, which
+                // goes on when it is done.
+                if g.paused && g.queued <= APPEND_BACKLOG_LOW {
+                    g.paused = false;
+                    if !cb_busy.load(Ordering::Relaxed) {
+                        cb_handle.with_endpoint(|ep| ep.resume_read());
+                    }
                 }
             }
             let poke_handle = cb_handle.clone();
@@ -2049,7 +2092,7 @@ fn drain_next_append_chunk(state: Arc<Mutex<AppendSpoolState>>, runtime: Arc<Run
             // poke, so that when the handler looks at the spool in answer to
             // it, a spool with nothing left to write is seen to be done.
             if ok {
-                drain_next_append_chunk(cb_state, cb_runtime, cb_handle);
+                drain_next_append_chunk(cb_state, cb_runtime, cb_handle, cb_busy);
             }
             poke_handle.with_endpoint(|ep| {
                 // Lets `ImapControlHandler::drain_queue` (issue #185) run an
@@ -2208,7 +2251,7 @@ mod append_offload_tests {
         for i in 0..20 {
             let chunk = format!("chunk{i:02}-");
             expected.extend_from_slice(chunk.as_bytes());
-            h.handle_append_chunk(chunk.as_bytes());
+            h.handle_append_chunk(&mut NoopEndpoint, chunk.as_bytes());
         }
 
         let spool = h.seal_append_spool();
@@ -2250,7 +2293,7 @@ mod append_offload_tests {
         let mut h = test_handler();
         let mut ep = NoopEndpoint;
 
-        h.handle_append_chunk(b"hello world");
+        h.handle_append_chunk(&mut NoopEndpoint, b"hello world");
         let append_cmd = ImapCommand::new(
             "a1",
             "APPEND",

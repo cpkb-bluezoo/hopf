@@ -1097,3 +1097,56 @@ fn a_mechanism_where_the_server_speaks_first_is_unaffected() {
     let out = s.run(&format!("{}\r\n", b64(b"p")));
     assert!(status(&out, "a").starts_with("a OK [CAPABILITY "), "{out}");
 }
+
+#[test]
+fn an_append_that_the_disk_cannot_keep_up_with_holds_the_client_back() {
+    use hopf_core::Endpoint;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    s.login();
+
+    // Every storage thread is kept busy, so that nothing of the literal can be
+    // written.
+    let rt = Arc::clone(&s.handler.runtime);
+    let gate = Arc::new(AtomicBool::new(false));
+    let handle = s.endpoint().handle();
+    for _ in 0..hopf_core::StorageConfig::default().threads {
+        let gate = Arc::clone(&gate);
+        rt.storage().submit_on(
+            handle.clone(),
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                while !gate.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+    }
+
+    let body = format!("Subject: big\r\n\r\n{}\r\n", "x".repeat(1024 * 1024));
+    let head = format!("ap APPEND INBOX {{{}}}\r\n", body.len());
+    let _ = s.peer.run(&head);
+    assert!(!s.is_read_paused());
+    let _ = s.peer.run(&body[..100 * 1024]);
+    assert!(!s.is_read_paused(), "100 KiB waiting is not yet a backlog");
+    let _ = s.peer.run(&body[100 * 1024..600 * 1024]);
+    assert!(s.is_read_paused(), "more than 256 KiB waiting must hold the client back");
+
+    // The disk catches up, the client goes on, and the message arrives whole.
+    gate.store(true, Ordering::Relaxed);
+    let mut out = String::new();
+    let started = std::time::Instant::now();
+    while s.is_read_paused() {
+        s.peer.drain();
+        out.push_str(&s.peer.take());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the client was never let go on: {out:?}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let out = s.run(&body[600 * 1024..]);
+    assert!(out.contains("ap OK"), "{out}");
+    let out = s.run("b SELECT INBOX\r\n");
+    assert!(out.contains("* 1 EXISTS"), "{out}");
+}
