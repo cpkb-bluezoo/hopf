@@ -3,8 +3,9 @@
 //! IMAP FETCH response formatting helpers.
 
 use std::collections::BTreeSet;
+use std::io::{self, Read};
 
-use hopf_mailbox::{Flag, Mailbox, MailboxResult, MessageReadCallback};
+use hopf_mailbox::{Flag, Mailbox, MailboxResult, MessageReadCallback, MessageStream};
 
 use crate::server::bodystructure::{build_structure, build_structure_for_whole_message, format_bodystructure};
 use crate::server::envelope::{format_envelope, parse_envelope};
@@ -640,47 +641,87 @@ fn scan_header(mb: &mut dyn Mailbox, seq: u32) -> MailboxResult<(Vec<u8>, u64)> 
     Ok((cb.buf, boundary as u64))
 }
 
-struct SkipCapPush<'a> {
+/// A window onto a message being read: the first `skip` bytes are read and
+/// dropped, then at most `remaining` are given. Used for RFC822.TEXT,
+/// BODY[TEXT] and partial `BODY[section]<start.count>` fetches, so that the
+/// (potentially large) body is skipped and capped as it is read, never held.
+struct Window {
+    inner: MessageStream,
     skip: u64,
     remaining: u64,
-    push: &'a mut dyn FnMut(&[u8]),
 }
 
-impl MessageReadCallback for SkipCapPush<'_> {
-    fn message_content(&mut self, chunk: &[u8]) -> bool {
-        let mut chunk = chunk;
-        if self.skip > 0 {
-            let n = (self.skip as usize).min(chunk.len());
-            chunk = &chunk[n..];
+impl Read for Window {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.skip > 0 {
+            let want = (buf.len() as u64).min(self.skip) as usize;
+            if want == 0 {
+                return Ok(0);
+            }
+            let n = self.inner.read(&mut buf[..want])?;
+            if n == 0 {
+                return Ok(0);
+            }
             self.skip -= n as u64;
         }
-        if !chunk.is_empty() && self.remaining > 0 {
-            let take = (chunk.len() as u64).min(self.remaining) as usize;
-            (self.push)(&chunk[..take]);
-            self.remaining -= take as u64;
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
         }
-        self.skip > 0 || self.remaining > 0
+        let want = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..want])?;
+        self.remaining -= n as u64;
+        Ok(n)
     }
 }
 
-/// Stream everything from `mb.read_message` after the first `skip_len`
-/// bytes straight to `push`, capped at `limit` pushed bytes (`u64::MAX` for
-/// unbounded) — used for RFC822.TEXT/BODY[TEXT] (unbounded) and partial
-/// `BODY[section]<start.count>` fetches (capped), so the (potentially
-/// large) body content is never buffered, only skipped/capped in flight.
-fn stream_window(
-    mb: &mut dyn Mailbox,
-    seq: u32,
-    skip_len: u64,
-    limit: u64,
-    push: &mut dyn FnMut(&[u8]),
-) -> MailboxResult<()> {
-    let mut cb = SkipCapPush {
-        skip: skip_len,
-        remaining: limit,
-        push,
-    };
-    mb.read_message(seq, &mut cb)
+/// Part of a message's content, which is read as it is sent and not before:
+/// `declared` bytes, which the literal that precedes it promised.
+pub(crate) struct FetchStream {
+    reader: Window,
+    pub(crate) declared: u64,
+}
+
+impl Read for FetchStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+/// One piece of the response to a FETCH for one message.
+pub(crate) enum FetchPiece {
+    /// Text, written as it is.
+    Bytes(Vec<u8>),
+    /// Message content, to be read as there is room for it.
+    Stream(FetchStream),
+}
+
+/// What [`plan_fetch_attrs`] gives: the response for one message, as pieces
+/// in order.
+struct Plan {
+    pieces: Vec<FetchPiece>,
+}
+
+impl Plan {
+    fn push(&mut self, data: &[u8]) {
+        if let Some(FetchPiece::Bytes(last)) = self.pieces.last_mut() {
+            last.extend_from_slice(data);
+        } else {
+            self.pieces.push(FetchPiece::Bytes(data.to_vec()));
+        }
+    }
+
+    /// `len` bytes of message content, after the first `skip`.
+    fn stream(&mut self, mb: &mut dyn Mailbox, seq: u32, skip: u64, len: u64) -> MailboxResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let inner = mb.open_reader(seq)?;
+        self.pieces.push(FetchPiece::Stream(FetchStream {
+            reader: Window { inner, skip, remaining: len },
+            declared: len,
+        }));
+        Ok(())
+    }
 }
 
 /// Clamp a `<start.count>` partial-fetch range against the actual
@@ -705,34 +746,25 @@ fn slice_partial(data: &[u8], partial: Option<(u64, u64)>) -> Vec<u8> {
     data[start as usize..(start + len) as usize].to_vec()
 }
 
-struct JustPush<'a>(&'a mut dyn FnMut(&[u8]));
-
-impl MessageReadCallback for JustPush<'_> {
-    fn message_content(&mut self, chunk: &[u8]) -> bool {
-        (self.0)(chunk);
-        true
-    }
-}
-
 /// Streaming counterpart to [`format_fetch_attrs`] — same wire shape
-/// (`(NAME value NAME value ...)`), but pushes it to `push` piece by piece
-/// instead of returning it as one `Vec<u8>`, and never buffers message
-/// content beyond what's structurally required:
+/// (`(NAME value NAME value ...)`), but as pieces of text and of message
+/// content that is read only when it is to be sent, never buffered beyond
+/// what's structurally required:
 ///
 /// - `RFC822` / `BODY[]` (whole message): the exact length is already
-///   known from mailbox metadata (`size`), so the literal header and
-///   content stream straight from [`Mailbox::read_message`] with zero
-///   buffering.
+///   known from mailbox metadata (`size`), so the literal header is
+///   written and the content streams from [`Mailbox::open_reader`] with
+///   zero buffering.
 /// - `RFC822.HEADER` / `BODY[HEADER]` / `BODY[HEADER.FIELDS...]`: one read
 ///   pass captures just the header block, capped (see [`MAX_HEADER_CAP`])
 ///   — headers are inherently small, this is the one place a real (if
 ///   generous) internal buffer remains.
 /// - `RFC822.TEXT` / `BODY[TEXT]`: the header length from the same scan
 ///   gives an exact text length (`size - header_len`) without needing the
-///   header *content*; the text itself streams via a second read pass that
-///   skips those bytes rather than buffering them.
+///   header *content*; the text itself streams from a reader that skips
+///   those bytes rather than buffering them.
 #[allow(clippy::too_many_arguments)]
-pub fn push_fetch_attrs(
+pub(crate) fn plan_fetch_attrs(
     mb: &mut dyn Mailbox,
     items: &[FetchItem],
     seq: u32,
@@ -743,8 +775,9 @@ pub fn push_fetch_attrs(
     by_uid: bool,
     modseq: Option<u64>,
     email_id: Option<&str>,
-    push: &mut dyn FnMut(&[u8]),
-) -> MailboxResult<()> {
+    ) -> MailboxResult<Vec<FetchPiece>> {
+    let mut plan = Plan { pieces: Vec::new() };
+    let plan = &mut plan;
     let needs_header_scan = items.iter().any(|it| {
         matches!(
             it,
@@ -779,29 +812,29 @@ pub fn push_fetch_attrs(
         None
     };
 
-    push(b"(");
+    plan.push(b"(");
     let mut first = true;
     let mut wrote_uid = false;
 
     for item in items {
         if !first {
-            push(b" ");
+            plan.push(b" ");
         }
         first = false;
         match item {
             FetchItem::Flags => {
-                push(b"FLAGS ");
-                push(format_flags(flags, keywords).as_bytes());
+                plan.push(b"FLAGS ");
+                plan.push(format_flags(flags, keywords).as_bytes());
             }
             FetchItem::Uid => {
-                push(b"UID ");
-                push(uid.to_string().as_bytes());
+                plan.push(b"UID ");
+                plan.push(uid.to_string().as_bytes());
                 wrote_uid = true;
             }
             FetchItem::ModSeq => {
                 if let Some(m) = modseq {
-                    push(b"MODSEQ ");
-                    push(format!("({m})").as_bytes());
+                    plan.push(b"MODSEQ ");
+                    plan.push(format!("({m})").as_bytes());
                 } else {
                     // Nothing written for this item — undo the separator
                     // we just pushed so we don't leave a dangling space.
@@ -809,27 +842,26 @@ pub fn push_fetch_attrs(
                 }
             }
             FetchItem::Rfc822Size => {
-                push(b"RFC822.SIZE ");
-                push(size.to_string().as_bytes());
+                plan.push(b"RFC822.SIZE ");
+                plan.push(size.to_string().as_bytes());
             }
             FetchItem::Rfc822 => {
-                push(b"RFC822 ");
-                push(format!("{{{size}}}\r\n").as_bytes());
-                let mut cb = JustPush(push);
-                mb.read_message(seq, &mut cb)?;
+                plan.push(b"RFC822 ");
+                plan.push(format!("{{{size}}}\r\n").as_bytes());
+                plan.stream(mb, seq, 0, size)?;
             }
             FetchItem::Rfc822Header => {
                 let (header, _) = header_scan.as_ref().expect("scanned above");
-                push(b"RFC822.HEADER ");
-                push(format!("{{{}}}\r\n", header.len()).as_bytes());
-                push(header);
+                plan.push(b"RFC822.HEADER ");
+                plan.push(format!("{{{}}}\r\n", header.len()).as_bytes());
+                plan.push(header);
             }
             FetchItem::Rfc822Text => {
                 let (_, header_len) = *header_scan.as_ref().expect("scanned above");
                 let text_len = size.saturating_sub(header_len);
-                push(b"RFC822.TEXT ");
-                push(format!("{{{text_len}}}\r\n").as_bytes());
-                stream_window(mb, seq, header_len, u64::MAX, push)?;
+                plan.push(b"RFC822.TEXT ");
+                plan.push(format!("{{{text_len}}}\r\n").as_bytes());
+                plan.stream(mb, seq, header_len, text_len)?;
             }
             FetchItem::Body {
                 peek: _,
@@ -838,30 +870,26 @@ pub fn push_fetch_attrs(
                 partial,
             } => {
                 let name = body_item_name(section, header_fields.as_deref(), *partial);
-                push(name.as_bytes());
-                push(b" ");
+                plan.push(name.as_bytes());
+                plan.push(b" ");
                 match section {
                     BodySection::Full => {
                         let (skip, len) = clamp_partial(*partial, size);
-                        push(format!("{{{len}}}\r\n").as_bytes());
-                        if len > 0 {
-                            stream_window(mb, seq, skip, len, push)?;
-                        }
+                        plan.push(format!("{{{len}}}\r\n").as_bytes());
+                        plan.stream(mb, seq, skip, len)?;
                     }
                     BodySection::Header => {
                         let (header, _) = header_scan.as_ref().expect("scanned above");
                         let sliced = slice_partial(header, *partial);
-                        push(format!("{{{}}}\r\n", sliced.len()).as_bytes());
-                        push(&sliced);
+                        plan.push(format!("{{{}}}\r\n", sliced.len()).as_bytes());
+                        plan.push(&sliced);
                     }
                     BodySection::Text => {
                         let (_, header_len) = *header_scan.as_ref().expect("scanned above");
                         let text_len = size.saturating_sub(header_len);
                         let (extra_skip, len) = clamp_partial(*partial, text_len);
-                        push(format!("{{{len}}}\r\n").as_bytes());
-                        if len > 0 {
-                            stream_window(mb, seq, header_len + extra_skip, len, push)?;
-                        }
+                        plan.push(format!("{{{len}}}\r\n").as_bytes());
+                        plan.stream(mb, seq, header_len + extra_skip, len)?;
                     }
                     BodySection::HeaderFields => {
                         let (header, _) = header_scan.as_ref().expect("scanned above");
@@ -870,45 +898,85 @@ pub fn push_fetch_attrs(
                             header_fields.as_deref().unwrap_or(&[]),
                         );
                         let sliced = slice_partial(&selected, *partial);
-                        push(format!("{{{}}}\r\n", sliced.len()).as_bytes());
-                        push(&sliced);
+                        plan.push(format!("{{{}}}\r\n", sliced.len()).as_bytes());
+                        plan.push(&sliced);
                     }
                 }
             }
             FetchItem::Envelope => {
                 let (header, _) = header_scan.as_ref().expect("scanned above");
                 let env = parse_envelope(header);
-                push(b"ENVELOPE ");
-                push(&format_envelope(&env));
+                plan.push(b"ENVELOPE ");
+                plan.push(&format_envelope(&env));
             }
             FetchItem::BodyStructure => {
                 let (_, node) = structure.as_ref().expect("scanned above");
-                push(b"BODYSTRUCTURE ");
-                push(&format_bodystructure(node));
+                plan.push(b"BODYSTRUCTURE ");
+                plan.push(&format_bodystructure(node));
             }
             FetchItem::EmailId => {
-                push(b"EMAILID (");
-                push(email_id.unwrap_or("").as_bytes());
-                push(b")");
+                plan.push(b"EMAILID (");
+                plan.push(email_id.unwrap_or("").as_bytes());
+                plan.push(b")");
             }
             FetchItem::ThreadId => {
-                push(b"THREADID NIL");
+                plan.push(b"THREADID NIL");
             }
             FetchItem::Other(name) => {
-                push(name.as_bytes());
-                push(b" NIL");
+                plan.push(name.as_bytes());
+                plan.push(b" NIL");
             }
         }
     }
 
     if by_uid && !wrote_uid {
         if !first {
-            push(b" ");
+            plan.push(b" ");
         }
-        push(b"UID ");
-        push(uid.to_string().as_bytes());
+        plan.push(b"UID ");
+        plan.push(uid.to_string().as_bytes());
     }
-    push(b")");
+    plan.push(b")");
+    Ok(std::mem::take(&mut plan.pieces))
+}
+
+/// [`plan_fetch_attrs`], run to the end: what a connection with all the room in
+/// the world would be given. For tests, which compare it with the whole-buffer
+/// formatting.
+#[cfg(all(test, feature = "integration"))]
+#[allow(clippy::too_many_arguments)]
+pub fn push_fetch_attrs(
+    mb: &mut dyn Mailbox,
+    items: &[FetchItem],
+    seq: u32,
+    uid: u64,
+    size: u64,
+    flags: &BTreeSet<Flag>,
+    keywords: &BTreeSet<String>,
+    by_uid: bool,
+    modseq: Option<u64>,
+    email_id: Option<&str>,
+    push: &mut dyn FnMut(&[u8]),
+) -> MailboxResult<()> {
+    let pieces = plan_fetch_attrs(mb, items, seq, uid, size, flags, keywords, by_uid, modseq, email_id)?;
+    for piece in pieces {
+        match piece {
+            FetchPiece::Bytes(bytes) => push(&bytes),
+            FetchPiece::Stream(mut stream) => {
+                let mut buf = vec![0u8; 8192];
+                let mut sent = 0u64;
+                loop {
+                    let n = stream.read(&mut buf).expect("the message can be read");
+                    if n == 0 {
+                        break;
+                    }
+                    push(&buf[..n]);
+                    sent += n as u64;
+                }
+                assert_eq!(sent, stream.declared, "the literal's length is what follows it");
+            }
+        }
+    }
     Ok(())
 }
 

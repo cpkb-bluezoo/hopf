@@ -8,6 +8,7 @@ mod codec;
 mod control;
 mod envelope;
 mod fetch_format;
+mod fetch_stream;
 mod grammar;
 mod grammar_ext;
 mod grammar_search;

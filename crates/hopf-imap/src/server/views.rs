@@ -14,8 +14,9 @@ use hopf_mailbox::{
 
 use crate::server::control::{MailboxBundle, PendingOpen};
 use crate::server::fetch_format::{
-    fetch_sets_seen, format_fetch_attrs, format_nstring, push_fetch_attrs, FetchItem,
+    fetch_sets_seen, format_fetch_attrs, format_nstring, FetchItem,
 };
+use crate::server::fetch_stream::{FetchRequest, FetchSource};
 use crate::server::handler::{
     AppendState, AuthenticateState, AuthenticatedHandler, CloseState, ConnectedState, CopyState,
     CreateState, DeleteState, ExpungeState, FetchState, GetMetadataState, ListState, MoveState,
@@ -838,19 +839,11 @@ pub(crate) struct FetchView<'a> {
     pub bundle: &'a Arc<Mutex<MailboxBundle>>,
     pub runtime: &'a Arc<Runtime>,
     pub busy: &'a Arc<AtomicBool>,
-    pub control_handle: &'a Option<ConnHandle>,
     pub pending_open: &'a Arc<Mutex<Option<PendingOpen>>>,
 }
 
 impl FetchState for FetchView<'_> {
     fn proceed(&mut self, items: Vec<FetchItem>, by_uid: bool, handler: Box<dyn SelectedHandler>) {
-        let Some(handle) = self.control_handle.clone() else {
-            self.endpoint.send(&tagged_no(self.tag, "Internal error"));
-            return;
-        };
-        let bundle = Arc::clone(self.bundle);
-        let set = self.set.clone();
-        let changed_since = self.changed_since;
         let tag = self.tag.to_string();
         let busy = Arc::clone(self.busy);
         let pending = Arc::clone(self.pending_open);
@@ -865,109 +858,49 @@ impl FetchState for FetchView<'_> {
             },
         });
         begin_busy(self.endpoint, self.busy);
-        // Pushed straight to the wire as each message is formatted — see
-        // `push_fetch_attrs` — instead of assembling every matched
-        // message's response into one buffer first. `pending`'s own
-        // `outcome` payload is always empty for FETCH: the untagged lines
-        // have already gone out by the time it resolves, so the existing
-        // `PendingKind::Data` completion path (shared with STORE) just
-        // sends the tagged `OK` with nothing left to append.
-        self.runtime.storage().submit_streamed(
-            handle.clone(),
-            move |conn| {
-                let mut g = bundle.lock().unwrap();
-                let read_only = g.read_only;
-                let mb = g.mailbox.as_mut().ok_or_else(|| "no mailbox".to_string())?;
-                let count = mb.message_count().map_err(|e| e.to_string())?;
-                let last = count as u64;
-                let mut buf = Vec::with_capacity(8192);
-                for seq in 1..=count {
-                    let uid = mb.uid(seq).map_err(|e| e.to_string())?;
-                    let matched = if by_uid {
-                        set.contains(uid, last.max(uid))
-                    } else {
-                        set.contains(seq as u64, last)
-                    };
-                    if !matched {
-                        continue;
-                    }
-                    let mut modseq = mb.modseq(seq).unwrap_or(0);
-                    if let Some(since) = changed_since {
-                        // Only include messages the backend reports as changed.
-                        // If modseq is unsupported (0), skip rather than lie.
-                        if modseq == 0 || modseq <= since {
-                            continue;
-                        }
-                    }
-                    let mut flags = mb.flags(seq).map_err(|e| e.to_string())?;
-                    let keywords = mb.keywords(seq).unwrap_or_default();
-                    let size = mb
-                        .messages()
-                        .ok()
-                        .and_then(|m| {
-                            m.into_iter()
-                                .find(|d| d.message_number == seq)
-                                .map(|d| d.size)
-                        })
-                        .unwrap_or(0);
-                    // Fetching a body without PEEK marks the message seen, and
-                    // the client is told (RFC 9051 §6.4.5): the reply carries the
-                    // flags and modification sequence as they are after the change.
-                    let mut seen_just_now = false;
-                    if set_seen && !read_only && !flags.contains(&Flag::Seen) {
-                        let mut seen = BTreeSet::new();
-                        seen.insert(Flag::Seen);
-                        if mb.set_flags(seq, &seen, true).is_ok() {
-                            seen_just_now = true;
-                            flags = mb.flags(seq).unwrap_or(flags);
-                            modseq = mb.modseq(seq).unwrap_or(modseq);
-                        }
-                    }
-                    let announce_flags: Vec<FetchItem>;
-                    let wanted: &[FetchItem] = if seen_just_now && !items.iter().any(|i| matches!(i, FetchItem::Flags)) {
-                        announce_flags = items.iter().cloned().chain(std::iter::once(FetchItem::Flags)).collect();
-                        &announce_flags
-                    } else {
-                        &items
-                    };
-                    let modseq_opt = if modseq > 0 { Some(modseq) } else { None };
-                    let email_id = mb.email_id(seq).ok().flatten();
-
-                    buf.clear();
-                    buf.extend_from_slice(format!("* {seq} FETCH ").as_bytes());
-                    let push_result = push_fetch_attrs(
-                        mb.as_mut(),
-                        wanted,
-                        seq,
-                        uid,
-                        size,
-                        &flags,
-                        &keywords,
-                        by_uid,
-                        modseq_opt,
-                        email_id.as_deref(),
-                        &mut |chunk: &[u8]| {
-                            buf.extend_from_slice(chunk);
-                            if buf.len() >= 8192 {
-                                conn.send(std::mem::take(&mut buf));
-                            }
-                        },
-                    );
-                    buf.extend_from_slice(b"\r\n");
-                    conn.send(std::mem::take(&mut buf));
-                    push_result.map_err(|e| e.to_string())?;
-                }
-                Ok(())
+        // Sent as the connection has room for it: each message is formatted
+        // when the one before it has gone, and the content of a message is
+        // read a block at a time, only once the block before has been
+        // queued. `pending`'s own `outcome` payload is always empty for
+        // FETCH: the untagged lines have already gone out by the time it
+        // resolves, so the existing `PendingKind::Data` completion path
+        // (shared with STORE) just sends the tagged `OK` with nothing left
+        // to append.
+        let broken = Arc::new(AtomicBool::new(false));
+        let source = FetchSource::new(
+            Arc::clone(self.bundle),
+            FetchRequest {
+                items,
+                set: self.set.clone(),
+                by_uid,
+                changed_since: self.changed_since,
+                set_seen,
             },
-            move |result: Result<(), StorageError>| {
-                handle.with_endpoint(move |ep| {
-                    if let Some(p) = pending.lock().unwrap().as_mut() {
-                        p.outcome = Some(result.map(|_| Vec::new()).map_err(|e| e.to_string()));
-                    }
-                    end_busy(ep, &busy);
-                });
-            },
+            Arc::clone(&broken),
         );
+        self.runtime.storage().send_from(self.endpoint, source, move |ep, result| {
+            let outcome = match result {
+                Ok(_) => Ok(Vec::new()),
+                Err(e) => {
+                    if broken.load(Ordering::Relaxed) {
+                        // A literal has been promised and not kept: nothing
+                        // that follows could be told from its content.
+                        hopf_core::subsystem_log(
+                            hopf_core::LogLevel::Error,
+                            "hopf-imap",
+                            "imap.fetch.failed",
+                            format!("FETCH failed mid-message: {e}"),
+                        );
+                        ep.close();
+                    }
+                    Err(e.to_string())
+                }
+            };
+            if let Some(p) = pending.lock().unwrap().as_mut() {
+                p.outcome = Some(outcome);
+            }
+            end_busy(ep, &busy);
+        });
     }
 
     fn no(&mut self, message: &str, handler: Box<dyn SelectedHandler>) {

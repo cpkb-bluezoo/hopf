@@ -1442,7 +1442,6 @@ impl ImapControlHandler {
             bundle: &self.bundle,
             runtime: &self.runtime,
             busy: &self.busy,
-            control_handle: &self.control_handle,
             pending_open: &self.pending_open,
         };
         let g = self.bundle.lock().unwrap();

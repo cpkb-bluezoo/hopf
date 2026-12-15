@@ -110,7 +110,7 @@
 </tr>
 <tr>
 <td>FETCH data items</td>
-<td>FLAGS, UID, MODSEQ, RFC822[.SIZE/.HEADER/.TEXT], <code>BODY[section]</code> / <code>BODY.PEEK[section]</code> with <code>&lt;start.count&gt;</code> partial-fetch ranges, ENVELOPE, and BODYSTRUCTURE (recursive MIME structure via <code>rmimeparser</code>'s streaming parser - see <a href="conformance.html">Conformance</a> for the exact scope of what BODYSTRUCTURE's extension data omits)</td>
+<td>FLAGS, UID, MODSEQ, RFC822[.SIZE/.HEADER/.TEXT], <code>BODY[section]</code> / <code>BODY.PEEK[section]</code> with <code>&lt;start.count&gt;</code> partial-fetch ranges, ENVELOPE, and BODYSTRUCTURE (recursive MIME structure via <code>rmimeparser</code>'s streaming parser - see <a href="conformance.html">Conformance</a> for the exact scope of what BODYSTRUCTURE's extension data omits). A FETCH is sent at the pace the connection takes it: each message is formatted when the one before it has gone, and its content is read a block at a time, only once the block before has been queued, so a 61 MiB message to a client reading at 16 MB/s holds about 150 KiB of heap, and no storage thread waits for the client. A message that cannot be read once its literal has begun closes the connection, since nothing that followed could be told from its content.</td>
 </tr>
 <tr>
 <td><code>IDLE</code></td>

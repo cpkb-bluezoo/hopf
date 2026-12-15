@@ -65,6 +65,38 @@ impl Session {
         Self { peer, greeting, _root: root }
     }
 
+    /// Writes `wire` and returns everything the server answers, the client
+    /// taking what it is given as soon as it is given.
+    pub(super) fn run(&mut self, wire: &str) -> String {
+        let mut out = self.peer.run(wire);
+        self.settle(&mut out);
+        out
+    }
+
+    /// As [`Self::run`], the wire arriving `chunk` bytes at a time.
+    pub(super) fn run_chunked(&mut self, wire: &str, chunk: usize) -> String {
+        let mut out = String::new();
+        for piece in wire.as_bytes().chunks(chunk) {
+            out.push_str(&self.peer.run(std::str::from_utf8(piece).unwrap()));
+            self.settle(&mut out);
+        }
+        out
+    }
+
+    /// The client reads what is queued, until the command in progress has
+    /// been answered.
+    fn settle(&mut self, out: &mut String) {
+        let started = std::time::Instant::now();
+        while self.peer.handler.busy.load(Ordering::Relaxed) {
+            self.peer.drain();
+            out.push_str(&self.peer.take());
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "a command never finished: {out:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.peer.drain();
+        out.push_str(&self.peer.take());
+    }
+
     /// Logs in as the test user.
     pub(super) fn login(&mut self) {
         let out = self.run("l LOGIN u p\r\n");
