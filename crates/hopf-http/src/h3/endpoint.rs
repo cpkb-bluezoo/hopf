@@ -410,7 +410,10 @@ impl H3Writer {
             let room = shared.room;
             let ready = if room > 0 && may_run { shared.writable.take() } else { None };
             let tunnel = if room > 0 && may_run { shared.tunnel_ready.take() } else { None };
-            let waiting = shared.body_len > 0 || shared.writable.is_some() || shared.tunnel_ready.is_some();
+            let waiting = shared.body_len > 0
+                || shared.writable.is_some()
+                || shared.tunnel_ready.is_some()
+                || shared.upgrade_waiting;
             (ready, tunnel, room, waiting)
         };
         if let Some((callback, handle)) = tunnel {
@@ -433,7 +436,7 @@ impl H3Writer {
             // pass, or a body held back by another stream's slot.
             let ready_callback = {
                 let shared = self.control.shared.lock().unwrap();
-                shared.writable.is_some() || shared.tunnel_ready.is_some()
+                shared.writable.is_some() || shared.tunnel_ready.is_some() || shared.upgrade_waiting
             };
             if ready_callback && !may_run {
                 endpoint.handle().poke();
@@ -452,6 +455,7 @@ impl H3Writer {
                 || (shared.headers_sent && shared.body_len > 0)
                 || shared.writable.is_some()
                 || shared.tunnel_ready.is_some()
+                || shared.upgrade_waiting
         };
         if ready {
             self.flush(endpoint);
@@ -639,19 +643,7 @@ impl H3RequestStream {
             self.finish_request(endpoint);
             return;
         }
-        if let Some(up) = self.upgraded.as_mut() {
-            let wants_close = up.wants_close();
-            let out = up.take_outbound();
-            let mut shared = self.writer.control.shared.lock().unwrap();
-            if !out.is_empty() {
-                shared.body_len += out.len();
-                shared.body.push_back(Bytes::from(out));
-            }
-            if wants_close {
-                shared.complete = true;
-                shared.upgrade_fin = true;
-            }
-        }
+        self.drain_upgrade();
         self.writer.flush_if_ready(endpoint);
     }
 
@@ -700,36 +692,17 @@ impl H3RequestStream {
                     return;
                 }
             }
-            if let Some(up) = self.upgraded.as_mut() {
-                let wants_close = up.wants_close();
-                let out = up.take_outbound();
-                let mut shared = self.writer.control.shared.lock().unwrap();
-                if !out.is_empty() {
-                    shared.body_len += out.len();
-                    shared.body.push_back(Bytes::from(out));
-                }
-                if wants_close {
-                    shared.complete = true;
-                    shared.upgrade_fin = true;
-                }
-            }
+            self.drain_upgrade();
             return;
         }
-        if let Some(up) = self.upgraded.as_mut() {
+        if self.upgraded.is_some() {
             if !payload.is_empty() {
-                up.receive(payload);
+                self.offer_room();
+                if let Some(up) = self.upgraded.as_mut() {
+                    up.receive(payload);
+                }
             }
-            let wants_close = up.wants_close();
-            let out = up.take_outbound();
-            let mut shared = self.writer.control.shared.lock().unwrap();
-            if !out.is_empty() {
-                shared.body_len += out.len();
-                shared.body.push_back(Bytes::from(out));
-            }
-            if wants_close {
-                shared.complete = true;
-                shared.upgrade_fin = true;
-            }
+            self.drain_upgrade();
             return;
         }
         if self.writer.control.body_paused() || !self.paused_body.is_empty() {
@@ -746,6 +719,37 @@ impl H3RequestStream {
                 self.body_started = true;
             }
             handler.request_body_content(&mut self.writer, payload);
+        }
+    }
+
+    /// Tell an upgraded handler how much the stream can take now.
+    fn offer_room(&mut self) {
+        let room = self.writer.control.shared.lock().unwrap().room;
+        if let Some(up) = self.upgraded.as_mut() {
+            up.writable(room);
+        }
+    }
+
+    /// Collect what an upgraded handler has to send, within the room the
+    /// stream has, into the response body.
+    fn drain_upgrade(&mut self) {
+        self.offer_room();
+        let Some(up) = self.upgraded.as_mut() else {
+            return;
+        };
+        let wants_close = up.wants_close();
+        let out = up.take_outbound();
+        let waiting = up.wants_writable();
+        let mut shared = self.writer.control.shared.lock().unwrap();
+        shared.upgrade_waiting = waiting;
+        if !out.is_empty() {
+            shared.room = shared.room.saturating_sub(out.len());
+            shared.body_len += out.len();
+            shared.body.push_back(Bytes::from(out));
+        }
+        if wants_close {
+            shared.complete = true;
+            shared.upgrade_fin = true;
         }
     }
 
@@ -2563,6 +2567,62 @@ mod request_validation_tests {
 
         stream.data_frame(b" world");
         assert_eq!(tunnel.lock().unwrap().received, b"hello world");
+    }
+
+    /// An upgraded handler with a long message to send, a part at a time, as
+    /// the stream's room allows.
+    struct Sender {
+        left: usize,
+        rooms: Arc<Mutex<Vec<usize>>>,
+        out: Vec<u8>,
+    }
+    impl ProtocolUpgradeHandler for Sender {
+        fn receive(&mut self, _data: &[u8]) {}
+        fn take_outbound(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.out)
+        }
+        fn writable(&mut self, room: usize) {
+            self.rooms.lock().unwrap().push(room);
+            let n = room.min(self.left);
+            self.left -= n;
+            self.out.extend(std::iter::repeat(7u8).take(n));
+        }
+        fn wants_writable(&self) -> bool {
+            self.left > 0
+        }
+    }
+
+    /// An upgraded stream offers its handler the room it has, which is never
+    /// more than the usual ceiling, and keeps offering it while the handler
+    /// has more to send.
+    #[test]
+    fn an_upgraded_handler_is_offered_the_streams_room() {
+        const TOTAL: usize = 1 << 20;
+        let (mut stream, _rec) = stream_with_recorder();
+        stream.headers_frame(&encode(&[
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "https"),
+            (":path", "/chat"),
+            (":authority", "x"),
+        ]));
+        let rooms = Arc::new(Mutex::new(Vec::new()));
+        let mut h = Headers::new();
+        h.status(200);
+        let up = Sender { left: TOTAL, rooms: Arc::clone(&rooms), out: Vec::new() };
+        assert!(stream.writer.upgrade(h, Box::new(up)));
+        let mut ep = RecordingEndpoint::default();
+        for _ in 0..64 {
+            let mut empty: &[u8] = &[];
+            hopf_core::forward_slice(&mut stream, &mut ep, &mut empty);
+            if stream.upgraded.as_ref().is_some_and(|u| !u.wants_writable()) {
+                break;
+            }
+        }
+        let rooms = rooms.lock().unwrap();
+        assert!(rooms.len() > 4, "offered {} times", rooms.len());
+        assert!(rooms.iter().all(|r| *r <= hopf_core::WRITE_HIGH_WATER), "{rooms:?}");
+        assert!(stream.upgraded.as_ref().is_some_and(|u| !u.wants_writable()), "it never finished");
     }
 
     #[test]

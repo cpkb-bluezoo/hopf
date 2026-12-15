@@ -41,6 +41,9 @@ enum ParseState {
 pub struct H1ServerCodec<H: ServerHandler> {
     scanner: H1Scanner,
     driver: Driver<H>,
+    /// What the connection can take now, as the endpoint last said, for an
+    /// upgraded handler.
+    room: usize,
 }
 
 impl<H: ServerHandler> H1ServerCodec<H> {
@@ -50,7 +53,14 @@ impl<H: ServerHandler> H1ServerCodec<H> {
         Self {
             scanner: H1Scanner::new(FirstLineKind::Request, max_line),
             driver: Driver::new(handler, limits, secure),
+            room: 0,
         }
+    }
+
+    /// Say how much the connection can take now, for a handler that took
+    /// the connection over.
+    pub fn set_write_room(&mut self, room: usize) {
+        self.room = room;
     }
 
     /// Feed inbound bytes. Advances `data` past consumed input.
@@ -130,9 +140,11 @@ impl<H: ServerHandler> H1ServerCodec<H> {
                 }
             } else if let Some(up) = self.driver.upgraded.as_mut() {
                 // Empty poke — still let the upgrade handler drain outbound.
+                up.writable(self.room);
                 up.receive(data);
             }
         } else if let Some(up) = self.driver.upgraded.as_mut() {
+            up.writable(self.room);
             up.receive(data);
         }
         *data = &[];
@@ -167,13 +179,20 @@ impl<H: ServerHandler> H1ServerCodec<H> {
     /// the body, and have a response waiting for room told when there is
     /// some.
     pub fn flush(&mut self, endpoint: &mut dyn hopf_core::Endpoint) {
+        let mut waiting = false;
         if let Some(up) = self.driver.upgraded.as_mut() {
+            up.writable(endpoint.write_room());
             let out = up.take_outbound();
             if !out.is_empty() {
                 self.driver.response.extend_out_bytes(hopf_core::Bytes::from(out));
             }
+            waiting = up.wants_writable();
         }
         self.driver.response.flush_to_endpoint(endpoint);
+        if waiting {
+            // Woken as soon as the connection has room, to run the handler again.
+            endpoint.on_write_ready(Some(Box::new(|endpoint| endpoint.poke_handler())));
+        }
     }
 
     /// Whether the peer should be closed after flushing outbound data.

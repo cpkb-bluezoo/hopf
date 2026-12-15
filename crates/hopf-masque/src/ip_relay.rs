@@ -18,6 +18,7 @@ use hopf_http::context_id;
 use hopf_http::ProtocolUpgradeHandler;
 
 use crate::ip_capsule::{self, AddressEntry, RouteEntry};
+use crate::queue::DatagramQueue;
 
 /// Builds one [`ConnectIpHandler`] per accepted CONNECT-IP request.
 pub trait ConnectIpHandlerFactory: Send + Sync {
@@ -58,8 +59,11 @@ pub trait ConnectIpHandler: Send {
 /// [`ConnectIpHandler::opened`]. Safe to hold and call from any thread,
 /// not just the one `opened` itself ran on.
 pub trait ConnectIpSession: Send + Sync {
-    /// Queue a full IP packet to send to the client.
-    fn send_packet(&self, packet: &[u8]);
+    /// Queue a full IP packet to send to the client. Returns `false`, and
+    /// drops the packet, if the client is not taking them as fast as they
+    /// are made: packets are unreliable, and no more than 256 KiB of them
+    /// wait.
+    fn send_packet(&self, packet: &[u8]) -> bool;
 
     /// Assign `address`/`prefix_length` to the client, in reply to a
     /// `request_id` from [`ConnectIpHandler::address_requested`] (or
@@ -80,7 +84,7 @@ pub trait ConnectIpSession: Send + Sync {
 }
 
 struct IpRelayShared {
-    outbound_packets: Mutex<VecDeque<Vec<u8>>>,
+    outbound_packets: Mutex<DatagramQueue>,
     outbound_assign: Mutex<VecDeque<AddressEntry>>,
     outbound_routes: Mutex<VecDeque<RouteEntry>>,
     closing: AtomicBool,
@@ -98,9 +102,10 @@ struct IpSessionHandle {
 }
 
 impl ConnectIpSession for IpSessionHandle {
-    fn send_packet(&self, packet: &[u8]) {
-        self.shared.outbound_packets.lock().unwrap().push_back(packet.to_vec());
+    fn send_packet(&self, packet: &[u8]) -> bool {
+        let queued = self.shared.outbound_packets.lock().unwrap().push(packet.to_vec());
         self.shared.conn.poke();
+        queued
     }
 
     fn assign_address(&self, request_id: u64, address: IpAddr, prefix_length: u8) {
@@ -130,6 +135,8 @@ impl ConnectIpSession for IpSessionHandle {
 pub(crate) struct ConnectIpRelay {
     shared: Arc<IpRelayShared>,
     handler: Box<dyn ConnectIpHandler>,
+    /// What the tunnel can take now.
+    room: usize,
 }
 
 impl ConnectIpRelay {
@@ -141,7 +148,7 @@ impl ConnectIpRelay {
     /// this crate itself owns — is also ready).
     pub(crate) fn accept(conn: ConnHandle, mut handler: Box<dyn ConnectIpHandler>) -> Self {
         let shared = Arc::new(IpRelayShared {
-            outbound_packets: Mutex::new(VecDeque::new()),
+            outbound_packets: Mutex::new(DatagramQueue::default()),
             outbound_assign: Mutex::new(VecDeque::new()),
             outbound_routes: Mutex::new(VecDeque::new()),
             closing: AtomicBool::new(false),
@@ -149,7 +156,7 @@ impl ConnectIpRelay {
         });
         let session: Arc<dyn ConnectIpSession> = Arc::new(IpSessionHandle { shared: Arc::clone(&shared) });
         handler.opened(session);
-        Self { shared, handler }
+        Self { shared, handler, room: usize::MAX }
     }
 }
 
@@ -167,7 +174,11 @@ impl ProtocolUpgradeHandler for ConnectIpRelay {
         let mut out = Vec::new();
         {
             let mut q = self.shared.outbound_packets.lock().unwrap();
-            while let Some(packet) = q.pop_front() {
+            // As many as the tunnel has room for; the rest wait.
+            while out.len() < self.room {
+                let Some(packet) = q.pop() else {
+                    break;
+                };
                 let with_context = context_id::encode(context_id::REGISTERED_CONTEXT_ID, &packet);
                 Capsule::datagram(with_context).encode(&mut out);
             }
@@ -186,7 +197,16 @@ impl ProtocolUpgradeHandler for ConnectIpRelay {
                 Capsule { ty: ip_capsule::CAPSULE_ROUTE_ADVERTISEMENT, value }.encode(&mut out);
             }
         }
+        self.room = self.room.saturating_sub(out.len());
         out
+    }
+
+    fn writable(&mut self, room: usize) {
+        self.room = room;
+    }
+
+    fn wants_writable(&self) -> bool {
+        !self.shared.outbound_packets.lock().unwrap().is_empty()
     }
 
     fn closed(&mut self) {
@@ -224,5 +244,69 @@ impl ProtocolUpgradeHandler for ConnectIpRelay {
         // Every other type (including ROUTE_ADVERTISEMENT and
         // ADDRESS_ASSIGN, which only ever flow server-to-client on this
         // side) is ignored, per this trait's own default behaviour.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Keeps(Arc<Mutex<Option<Arc<dyn ConnectIpSession>>>>);
+
+    impl ConnectIpHandler for Keeps {
+        fn opened(&mut self, session: Arc<dyn ConnectIpSession>) {
+            *self.0.lock().unwrap() = Some(session);
+        }
+        fn packet_received(&mut self, _packet: &[u8]) {}
+    }
+
+    fn relay() -> (ConnectIpRelay, Arc<dyn ConnectIpSession>) {
+        let kept = Arc::new(Mutex::new(None));
+        let conn = ConnHandle::from_execute(Arc::new(|task| task()));
+        let relay = ConnectIpRelay::accept(conn, Box::new(Keeps(Arc::clone(&kept))));
+        let session = kept.lock().unwrap().take().expect("opened");
+        (relay, session)
+    }
+
+    /// Packets go out as the tunnel has room for them, and the rest wait.
+    #[test]
+    fn packets_are_written_within_the_rooms_offered() {
+        let (mut relay, session) = relay();
+        for _ in 0..100 {
+            assert!(session.send_packet(&[9u8; 1000]));
+        }
+        relay.writable(5_000);
+        let first = relay.take_outbound();
+        assert!(first.len() >= 5_000 && first.len() < 7_000, "{} bytes", first.len());
+        assert!(relay.wants_writable(), "the rest waits");
+        let mut total = first.len();
+        for _ in 0..100 {
+            relay.writable(5_000);
+            let out = relay.take_outbound();
+            assert!(out.len() < 7_000);
+            total += out.len();
+            if !relay.wants_writable() {
+                break;
+            }
+        }
+        assert!(!relay.wants_writable());
+        assert!(total >= 100 * 1000, "{total} bytes for 100 packets");
+    }
+
+    /// A tunnel that takes nothing does not make the queue grow without
+    /// limit: the newest packets are dropped.
+    #[test]
+    fn a_tunnel_that_takes_nothing_drops_the_newest() {
+        let (mut relay, session) = relay();
+        relay.writable(0);
+        let mut kept = 0usize;
+        for _ in 0..10_000 {
+            if session.send_packet(&[9u8; 1000]) {
+                kept += 1;
+            }
+        }
+        assert!(kept * 1000 <= crate::queue::QUEUE_LIMIT, "{kept} packets queued");
+        assert!(kept > 100, "{kept} packets queued");
+        assert!(relay.take_outbound().is_empty(), "no room, so nothing written");
     }
 }

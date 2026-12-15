@@ -4,7 +4,6 @@
 //! (as HTTP Datagrams / Capsule Protocol DATAGRAM capsules) and the
 //! resolved target (as real UDP), for the life of the request.
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +14,8 @@ use hopf_http::capsule::Capsule;
 use hopf_http::context_id;
 use hopf_http::ProtocolUpgradeHandler;
 use mio::Token;
+
+use crate::queue::DatagramQueue;
 
 /// State shared between the [`ProtocolUpgradeHandler`] (driven by the HTTP
 /// connection's own reactor) and the [`UdpDatagramHandler`] (driven by
@@ -28,7 +29,7 @@ use mio::Token;
 pub(crate) struct RelayShared {
     /// Datagrams received from the target, awaiting delivery to the HTTP
     /// peer via [`ProtocolUpgradeHandler::take_outbound`].
-    inbound_from_target: Mutex<VecDeque<Vec<u8>>>,
+    inbound_from_target: Mutex<DatagramQueue>,
     /// Re-enters the HTTP connection's handler once attached (so a
     /// datagram arriving on the *UDP socket's* thread gets flushed out to
     /// the HTTP peer promptly, not just whenever the connection happens to
@@ -49,7 +50,7 @@ pub(crate) struct RelayShared {
 impl RelayShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            inbound_from_target: Mutex::new(VecDeque::new()),
+            inbound_from_target: Mutex::new(DatagramQueue::default()),
             conn: Mutex::new(None),
             activity: AtomicBool::new(false),
             expired: AtomicBool::new(false),
@@ -73,11 +74,14 @@ impl UdpDatagramHandler for RelayUdpHandler {
         // to (RFC 9298 scopes one CONNECT-UDP request to one target) — no
         // further filtering needed.
         self.shared.activity.store(true, Ordering::Release);
-        self.shared
+        // A peer that does not take them as fast as the target sends them
+        // loses the newest: UDP is unreliable, and the queue is bounded.
+        let _ = self
+            .shared
             .inbound_from_target
             .lock()
             .unwrap()
-            .push_back(data.to_vec());
+            .push(data.to_vec());
         self.shared.poke();
     }
 }
@@ -122,6 +126,8 @@ pub(crate) struct ConnectUdpRelay {
     udp_token: Token,
     target: SocketAddr,
     shared: Arc<RelayShared>,
+    /// What the tunnel can take now.
+    room: usize,
 }
 
 impl ConnectUdpRelay {
@@ -158,6 +164,7 @@ impl ConnectUdpRelay {
             udp_token,
             target,
             shared,
+            room: usize::MAX,
         }
     }
 }
@@ -176,11 +183,25 @@ impl ProtocolUpgradeHandler for ConnectUdpRelay {
     fn take_outbound(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut queue = self.shared.inbound_from_target.lock().unwrap();
-        while let Some(payload) = queue.pop_front() {
+        // As many as the tunnel has room for; the rest wait for the next
+        // turn, up to the queue's bound.
+        while out.len() < self.room {
+            let Some(payload) = queue.pop() else {
+                break;
+            };
             let with_context = context_id::encode(context_id::REGISTERED_CONTEXT_ID, &payload);
             Capsule::datagram(with_context).encode(&mut out);
         }
+        self.room = self.room.saturating_sub(out.len());
         out
+    }
+
+    fn writable(&mut self, room: usize) {
+        self.room = room;
+    }
+
+    fn wants_writable(&self) -> bool {
+        !self.shared.inbound_from_target.lock().unwrap().is_empty()
     }
 
     fn closed(&mut self) {

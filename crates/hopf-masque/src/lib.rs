@@ -23,6 +23,7 @@ mod ip_relay;
 mod ip_target;
 mod percent;
 mod policy;
+mod queue;
 mod relay;
 mod target;
 

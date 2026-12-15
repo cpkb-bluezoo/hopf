@@ -306,6 +306,26 @@ pub trait ProtocolUpgradeHandler: Send {
     /// Drain bytes queued for the peer since the last flush.
     fn take_outbound(&mut self) -> Vec<u8>;
 
+    /// What the transport can take now, in bytes, with the handler's chance
+    /// to write it. The transport calls this before it delivers input or
+    /// collects output, and again when there is room that
+    /// [`wants_writable`](Self::wants_writable) asked for. A handler that
+    /// has more to send than `room` keeps the rest and says so through
+    /// `wants_writable`; it never queues it for the transport.
+    ///
+    /// The default ignores the room, for a handler that only answers what
+    /// it receives.
+    fn writable(&mut self, room: usize) {
+        let _ = room;
+    }
+
+    /// Whether the handler has output waiting for room. While it does the
+    /// transport calls [`writable`](Self::writable) as soon as there is
+    /// some, even with no input.
+    fn wants_writable(&self) -> bool {
+        false
+    }
+
     /// Peer closed the transport / stream.
     fn closed(&mut self) {}
 

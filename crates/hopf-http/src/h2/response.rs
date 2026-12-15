@@ -32,6 +32,8 @@ pub(crate) struct H2WriterShared {
     /// A tunnel's callback for room, with the handle it runs through: the
     /// stream's own, as the `Endpoint` it was registered on is.
     pub tunnel_ready: Option<(WriteReadyCallback, ConnHandle)>,
+    /// An upgraded handler has output waiting for room.
+    pub upgrade_waiting: bool,
     pub done: bool,
     pub headers_sent: bool,
     /// Stream-scoped: withhold request DATA from the handler while true.
@@ -59,6 +61,7 @@ impl H2WriterShared {
             room: WRITE_HIGH_WATER,
             writable: None,
             tunnel_ready: None,
+            upgrade_waiting: false,
             done: false,
             headers_sent: false,
             body_paused: false,

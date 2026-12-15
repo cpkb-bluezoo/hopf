@@ -23,6 +23,7 @@ use hopf_http::{
 
 use crate::ip_capsule::{self, AddressEntry};
 use crate::ip_target::{self, IpProto, IpTarget};
+use crate::queue::DatagramQueue;
 
 /// One address this client is requesting from the proxy, for
 /// [`ConnectIpClientSession::send_address_request`] — RFC 9484 §4.2's
@@ -83,8 +84,11 @@ pub trait ConnectIpEventHandler: Send {
 /// [`ConnectIpEventHandler::opened`]. Safe to hold and call from any
 /// thread, not just the one `opened` itself ran on.
 pub trait ConnectIpClientSession: Send + Sync {
-    /// Queue a full IP packet to send to the proxy.
-    fn send_packet(&self, packet: &[u8]);
+    /// Queue a full IP packet to send to the proxy. Returns `false`, and
+    /// drops the packet, if the proxy is not taking them as fast as they
+    /// are made: packets are unreliable, and no more than 256 KiB of them
+    /// wait.
+    fn send_packet(&self, packet: &[u8]) -> bool;
 
     /// Request one or more addresses from the proxy — RFC 9484 §4.2
     /// `ADDRESS_REQUEST`. Every entry passed in one call is encoded into
@@ -99,7 +103,7 @@ pub trait ConnectIpClientSession: Send + Sync {
 
 struct ClientShared {
     /// Packets queued by [`ConnectIpClientSession::send_packet`].
-    outbound_packets: Mutex<VecDeque<Vec<u8>>>,
+    outbound_packets: Mutex<DatagramQueue>,
     /// One entry per [`ConnectIpClientSession::send_address_request`] call — kept
     /// as separate batches (rather than flattened into one queue of
     /// entries) so each call's entries land in their own capsule, matching
@@ -116,9 +120,10 @@ struct ClientSessionHandle {
 }
 
 impl ConnectIpClientSession for ClientSessionHandle {
-    fn send_packet(&self, packet: &[u8]) {
-        self.shared.outbound_packets.lock().unwrap().push_back(packet.to_vec());
+    fn send_packet(&self, packet: &[u8]) -> bool {
+        let queued = self.shared.outbound_packets.lock().unwrap().push(packet.to_vec());
         self.shared.conn.poke();
+        queued
     }
 
     fn send_address_request(&self, requests: &[RequestedAddress]) {
@@ -146,6 +151,8 @@ struct ConnectIpClientUpgrade {
     event: Box<dyn ConnectIpEventHandler>,
     shared: Arc<ClientShared>,
     opened: bool,
+    /// What the tunnel can take now.
+    room: usize,
 }
 
 impl ConnectIpClientUpgrade {
@@ -176,7 +183,11 @@ impl ProtocolUpgradeHandler for ConnectIpClientUpgrade {
         let mut out = Vec::new();
         {
             let mut q = self.shared.outbound_packets.lock().unwrap();
-            while let Some(packet) = q.pop_front() {
+            // As many as the tunnel has room for; the rest wait.
+            while out.len() < self.room {
+                let Some(packet) = q.pop() else {
+                    break;
+                };
                 let with_context = context_id::encode(context_id::REGISTERED_CONTEXT_ID, &packet);
                 Capsule::datagram(with_context).encode(&mut out);
             }
@@ -188,7 +199,16 @@ impl ProtocolUpgradeHandler for ConnectIpClientUpgrade {
                 Capsule { ty: ip_capsule::CAPSULE_ADDRESS_REQUEST, value }.encode(&mut out);
             }
         }
+        self.room = self.room.saturating_sub(out.len());
         out
+    }
+
+    fn writable(&mut self, room: usize) {
+        self.room = room;
+    }
+
+    fn wants_writable(&self) -> bool {
+        !self.shared.outbound_packets.lock().unwrap().is_empty()
     }
 
     fn closed(&mut self) {
@@ -293,7 +313,7 @@ impl ClientHandler for ConnectIpClientHandler {
             return;
         };
         let shared = Arc::new(ClientShared {
-            outbound_packets: Mutex::new(VecDeque::new()),
+            outbound_packets: Mutex::new(DatagramQueue::default()),
             outbound_address_requests: Mutex::new(VecDeque::new()),
             closing: AtomicBool::new(false),
             conn: request.conn_handle(),
@@ -302,6 +322,7 @@ impl ClientHandler for ConnectIpClientHandler {
             event,
             shared,
             opened: false,
+            room: usize::MAX,
         };
         request.upgrade(Box::new(handler));
     }

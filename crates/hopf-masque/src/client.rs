@@ -5,7 +5,6 @@
 //! shared, transport-negotiating dial path ends up using — see
 //! [`connect_udp`].
 
-use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +17,7 @@ use hopf_http::{
     HttpClientTimeouts, HttpFallback, HttpLimits, HttpVersion, ProtocolUpgradeHandler,
 };
 
+use crate::queue::DatagramQueue;
 use crate::target;
 
 /// App callbacks for an outbound CONNECT-UDP tunnel — kept deliberately
@@ -52,7 +52,10 @@ pub trait ConnectUdpEventHandler: Send {
 /// thread, not just the one `opened` itself ran on.
 pub trait ConnectUdpSession: Send + Sync {
     /// Queue a UDP payload to send to the target, through the proxy.
-    fn send_datagram(&self, payload: &[u8]);
+    /// Returns `false`, and drops it, if the proxy is not taking them as
+    /// fast as they are made: datagrams are unreliable, and no more than
+    /// 256 KiB of them wait.
+    fn send_datagram(&self, payload: &[u8]) -> bool;
 
     /// Ask the proxy to close this tunnel.
     fn close(&self);
@@ -61,7 +64,7 @@ pub trait ConnectUdpSession: Send + Sync {
 struct ClientShared {
     /// Payloads queued by [`ConnectUdpSession::send_datagram`], drained by
     /// [`ProtocolUpgradeHandler::take_outbound`].
-    outbound: Mutex<VecDeque<Vec<u8>>>,
+    outbound: Mutex<DatagramQueue>,
     closing: AtomicBool,
     /// Re-enters the HTTP connection's own handler on send/close, so a
     /// datagram queued from the app's own thread — not necessarily the
@@ -80,9 +83,10 @@ struct ClientSessionHandle {
 }
 
 impl ConnectUdpSession for ClientSessionHandle {
-    fn send_datagram(&self, payload: &[u8]) {
-        self.shared.outbound.lock().unwrap().push_back(payload.to_vec());
+    fn send_datagram(&self, payload: &[u8]) -> bool {
+        let queued = self.shared.outbound.lock().unwrap().push(payload.to_vec());
         self.shared.conn.poke();
+        queued
     }
 
     fn close(&self) {
@@ -101,6 +105,8 @@ struct ConnectUdpClientUpgrade {
     event: Box<dyn ConnectUdpEventHandler>,
     shared: Arc<ClientShared>,
     opened: bool,
+    /// What the tunnel can take now.
+    room: usize,
 }
 
 impl ConnectUdpClientUpgrade {
@@ -133,11 +139,24 @@ impl ProtocolUpgradeHandler for ConnectUdpClientUpgrade {
         self.ensure_opened();
         let mut out = Vec::new();
         let mut queue = self.shared.outbound.lock().unwrap();
-        while let Some(payload) = queue.pop_front() {
+        // As many as the tunnel has room for; the rest wait.
+        while out.len() < self.room {
+            let Some(payload) = queue.pop() else {
+                break;
+            };
             let with_context = context_id::encode(context_id::REGISTERED_CONTEXT_ID, &payload);
             Capsule::datagram(with_context).encode(&mut out);
         }
+        self.room = self.room.saturating_sub(out.len());
         out
+    }
+
+    fn writable(&mut self, room: usize) {
+        self.room = room;
+    }
+
+    fn wants_writable(&self) -> bool {
+        !self.shared.outbound.lock().unwrap().is_empty()
     }
 
     fn closed(&mut self) {
@@ -232,7 +251,7 @@ impl ClientHandler for ConnectUdpClientHandler {
             return;
         };
         let shared = Arc::new(ClientShared {
-            outbound: Mutex::new(VecDeque::new()),
+            outbound: Mutex::new(DatagramQueue::default()),
             closing: AtomicBool::new(false),
             conn: request.conn_handle(),
         });
@@ -240,6 +259,7 @@ impl ClientHandler for ConnectUdpClientHandler {
             event,
             shared,
             opened: false,
+            room: usize::MAX,
         };
         request.upgrade(Box::new(handler));
     }

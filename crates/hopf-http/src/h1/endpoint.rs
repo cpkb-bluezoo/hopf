@@ -189,12 +189,14 @@ impl ProtocolHandler for H1Endpoint {
         match self.role {
             HttpRole::Server => {
                 if let Some(codec) = self.server.as_mut() {
+                    codec.set_write_room(endpoint.write_room());
                     let _ = over_ring(buf, |data| codec.receive_bytes(data));
                 }
                 self.flush_server(endpoint);
             }
             HttpRole::Client => {
                 if let Some(codec) = self.client.as_mut() {
+                    codec.set_write_room(endpoint.write_room());
                     let _ = over_ring(buf, |data| codec.receive_bytes(data));
                 }
                 if let Some(codec) = self.session.as_mut() {

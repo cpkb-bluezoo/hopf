@@ -687,6 +687,9 @@ struct H3ClientStream {
     /// `switching_protocols` — subsequent DATA frames (and native QUIC
     /// datagrams) on this stream go to it instead of `handler`.
     upgraded: Option<Box<dyn ProtocolUpgradeHandler>>,
+    /// What the stream could take when it was last offered input, for an
+    /// upgraded handler.
+    upgrade_room: usize,
     /// Whether the upgraded stream carries Capsule Protocol framing (RFC
     /// 9297 §3.4) rather than raw DATA-frame bytes.
     capsule_mode: bool,
@@ -750,6 +753,7 @@ impl H3ClientStream {
             message_phase: stream_phase::StreamMessagePhase::default(),
             is_extended_connect: false,
             upgraded: None,
+            upgrade_room: 0,
             capsule_mode: false,
             capsule_parser: crate::capsule::CapsuleParser::new(),
             conn: hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
@@ -1156,6 +1160,7 @@ impl H3FrameHandler for H3ClientStream {
                 }
             } else if let Some(up) = self.upgraded.as_mut() {
                 if !payload.is_empty() {
+                    up.writable(self.upgrade_room);
                     up.receive(payload);
                 }
             }
@@ -1349,17 +1354,23 @@ impl ProtocolHandler for H3ClientStream {
         if !self.paused_body.is_empty() && !self.body_paused() {
             self.deliver_response_body(&[]);
         }
+        self.upgrade_room = endpoint.write_room();
         let mut parser = std::mem::take(&mut self.parser);
         parser.receive(buf, self);
         self.parser = parser;
         self.hold_reading(endpoint);
         if let Some(up) = self.upgraded.as_mut() {
+            up.writable(endpoint.write_room());
             let wants_close = up.wants_close();
             let out = up.take_outbound();
             if !out.is_empty() {
                 let mut framed = Vec::with_capacity(out.len() + 8);
                 frame::write_data(&mut framed, &out);
                 endpoint.send(&framed);
+            }
+            if up.wants_writable() {
+                // Woken as soon as the stream has room, to run the handler again.
+                endpoint.on_write_ready(Some(Box::new(|endpoint| endpoint.poke_handler())));
             }
             if wants_close {
                 endpoint.close();

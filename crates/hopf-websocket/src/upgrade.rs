@@ -6,7 +6,7 @@ use hopf_core::ConnHandle;
 use hopf_http::ProtocolUpgradeHandler;
 
 use crate::frame::{Opcode, WsFrameError, WsFrameHandler, WsFrameParser, WsRole};
-use crate::session::WsSession;
+use crate::session::{WsFlow, WsSession};
 
 /// Application callbacks after the WebSocket is open.
 pub trait WsEventHandler: Send {
@@ -71,6 +71,15 @@ pub trait WsEventHandler: Send {
         let _ = (session, chunk, is_final);
     }
 
+    /// There is room to send what was left. Called once the transport can
+    /// take more after [`WsSession::on_writable`] was called, or a part
+    /// given to [`WsSession::send_text_part`] or
+    /// [`WsSession::send_binary_part`] was not wholly taken. Carry on
+    /// sending from where it stopped.
+    fn writable(&mut self, session: &mut WsSession<'_>) {
+        let _ = session;
+    }
+
     /// Ping received (default: auto-pong).
     fn ping(&mut self, session: &mut WsSession<'_>, payload: &[u8]) {
         session.send_pong(payload);
@@ -108,6 +117,7 @@ pub struct WsUpgradeHandler {
     parser: WsFrameParser,
     event: Box<dyn WsEventHandler>,
     out: Vec<u8>,
+    flow: WsFlow,
     role: WsRole,
     conn: ConnHandle,
     max_payload: usize,
@@ -133,6 +143,7 @@ impl WsUpgradeHandler {
             parser: WsFrameParser::new(WsRole::Server, max_payload),
             event,
             out: Vec::new(),
+            flow: WsFlow::new(),
             role: WsRole::Server,
             conn,
             max_payload,
@@ -151,6 +162,7 @@ impl WsUpgradeHandler {
             parser: WsFrameParser::new(WsRole::Client, max_payload),
             event,
             out: Vec::new(),
+            flow: WsFlow::new(),
             role: WsRole::Client,
             conn,
             max_payload,
@@ -167,7 +179,7 @@ impl WsUpgradeHandler {
             return;
         }
         self.opened = true;
-        let mut session = WsSession::new(&mut self.out, self.role);
+        let mut session = WsSession::new(&mut self.out, self.role, &mut self.flow);
         self.event.opened(&mut session, &self.conn);
     }
 }
@@ -184,13 +196,14 @@ impl ProtocolUpgradeHandler for WsUpgradeHandler {
             // happens to race with real inbound bytes in the same
             // `receive()` call still gets serviced, same as `receive`
             // itself always would.
-            let mut session = WsSession::new(&mut self.out, self.role);
+            let mut session = WsSession::new(&mut self.out, self.role, &mut self.flow);
             self.event.poke(&mut session);
         }
         let streaming = self.event.wants_streaming();
         let mut bridge = FrameBridge {
             event: &mut *self.event,
             out: &mut self.out,
+            flow: &mut self.flow,
             role: self.role,
             max_payload: self.max_payload,
             dead: &mut self.dead,
@@ -207,12 +220,28 @@ impl ProtocolUpgradeHandler for WsUpgradeHandler {
         std::mem::take(&mut self.out)
     }
 
+    fn writable(&mut self, room: usize) {
+        self.flow.set_room(room);
+        if self.dead {
+            return;
+        }
+        self.ensure_opened();
+        if self.flow.take_wanted(self.out.len()) {
+            let mut session = WsSession::new(&mut self.out, self.role, &mut self.flow);
+            self.event.writable(&mut session);
+        }
+    }
+
+    fn wants_writable(&self) -> bool {
+        !self.dead && self.flow.wanted()
+    }
+
     fn closed(&mut self) {
         if self.dead {
             return;
         }
         self.dead = true;
-        let mut session = WsSession::new(&mut self.out, self.role);
+        let mut session = WsSession::new(&mut self.out, self.role, &mut self.flow);
         self.event.closed(&mut session, 1006, "abnormal closure");
     }
 
@@ -224,6 +253,7 @@ impl ProtocolUpgradeHandler for WsUpgradeHandler {
 struct FrameBridge<'a> {
     event: &'a mut dyn WsEventHandler,
     out: &'a mut Vec<u8>,
+    flow: &'a mut WsFlow,
     role: WsRole,
     max_payload: usize,
     dead: &'a mut bool,
@@ -239,7 +269,7 @@ impl FrameBridge<'_> {
             return;
         }
         {
-            let mut session = WsSession::new(self.out, self.role);
+            let mut session = WsSession::new(self.out, self.role, self.flow);
             session.send_close(close_code, "");
         }
         self.event.error(err);
@@ -249,7 +279,7 @@ impl FrameBridge<'_> {
     }
 
     fn deliver_complete(&mut self, opcode: Opcode, payload: &[u8]) {
-        let mut session = WsSession::new(self.out, self.role);
+        let mut session = WsSession::new(self.out, self.role, self.flow);
         match opcode {
             Opcode::Text => {
                 if let Ok(s) = std::str::from_utf8(payload) {
@@ -374,7 +404,7 @@ impl FrameBridge<'_> {
 
         match msg_opcode {
             Opcode::Binary => {
-                let mut session = WsSession::new(self.out, self.role);
+                let mut session = WsSession::new(self.out, self.role, self.flow);
                 self.event.binary_chunk(&mut session, chunk, is_final);
                 if is_final {
                     self.stream.take();
@@ -386,7 +416,7 @@ impl FrameBridge<'_> {
                 match validate_utf8_prefix(&carry, is_final) {
                     Ok((valid_len, tail)) => {
                         let text = std::str::from_utf8(&carry[..valid_len]).unwrap();
-                        let mut session = WsSession::new(self.out, self.role);
+                        let mut session = WsSession::new(self.out, self.role, self.flow);
                         self.event.text_chunk(&mut session, text, is_final);
                         if is_final {
                             self.stream.take();
@@ -422,7 +452,7 @@ impl WsFrameHandler for FrameBridge<'_> {
         if *self.dead {
             return;
         }
-        let mut session = WsSession::new(self.out, self.role);
+        let mut session = WsSession::new(self.out, self.role, self.flow);
         self.event.ping(&mut session, payload);
     }
 
@@ -430,7 +460,7 @@ impl WsFrameHandler for FrameBridge<'_> {
         if *self.dead {
             return;
         }
-        let mut session = WsSession::new(self.out, self.role);
+        let mut session = WsSession::new(self.out, self.role, self.flow);
         self.event.pong(&mut session, payload);
     }
 
@@ -456,7 +486,7 @@ impl WsFrameHandler for FrameBridge<'_> {
         }
         let (code, reason) = parse_close(payload);
         {
-            let mut session = WsSession::new(self.out, self.role);
+            let mut session = WsSession::new(self.out, self.role, self.flow);
             if payload.len() < 2 {
                 session.send_close_empty();
             } else {
@@ -524,6 +554,7 @@ fn validate_utf8_prefix(bytes: &[u8], is_final: bool) -> Result<(usize, Vec<u8>)
 mod tests {
     use super::*;
     use crate::frame::write_frame;
+    use hopf_core::Bytes;
     use std::sync::{Arc, Mutex};
 
     struct Collect {
@@ -560,6 +591,91 @@ mod tests {
     fn server_handler(collect: Arc<Mutex<Collect>>) -> WsUpgradeHandler {
         let conn = ConnHandle::from_execute(std::sync::Arc::new(|t| t()));
         WsUpgradeHandler::server(Box::new(CollectHandler(collect)), 1024, conn)
+    }
+
+    /// Sends one binary message of `data` in parts, as room allows.
+    struct Sender {
+        data: Bytes,
+    }
+
+    impl WsEventHandler for Sender {
+        fn opened(&mut self, session: &mut WsSession<'_>, _conn: &ConnHandle) {
+            session.send_binary_part(&mut self.data, true);
+        }
+        fn writable(&mut self, session: &mut WsSession<'_>) {
+            session.send_binary_part(&mut self.data, true);
+        }
+    }
+
+    /// The frames in `bytes`, as (fin, opcode, payload length), for unmasked
+    /// server frames.
+    fn frames(mut bytes: &[u8]) -> Vec<(bool, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let (fin, op) = (bytes[0] & 0x80 != 0, bytes[0] & 0x0f);
+            let (len, head) = match bytes[1] & 0x7f {
+                126 => (u16::from_be_bytes([bytes[2], bytes[3]]) as usize, 4),
+                127 => (u64::from_be_bytes(bytes[2..10].try_into().unwrap()) as usize, 10),
+                n => (n as usize, 2),
+            };
+            out.push((fin, op, bytes[head..head + len].to_vec()));
+            bytes = &bytes[head + len..];
+        }
+        out
+    }
+
+    #[test]
+    fn a_message_is_sent_in_parts_as_room_allows() {
+        let data: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let conn = ConnHandle::from_execute(std::sync::Arc::new(|t| t()));
+        let mut h = WsUpgradeHandler::server(
+            Box::new(Sender { data: Bytes::from(data.clone()) }),
+            1 << 20,
+            conn,
+        );
+        let mut wire = Vec::new();
+        // The transport has room for 1000 bytes at a time.
+        h.writable(1000);
+        let mut turns = 0;
+        loop {
+            wire.extend(h.take_outbound());
+            if !h.wants_writable() {
+                break;
+            }
+            turns += 1;
+            assert!(turns < 20, "the message never finished");
+            h.writable(1000);
+        }
+        let parts = frames(&wire);
+        assert!(parts.len() >= 5, "{} parts", parts.len());
+        for (i, (fin, op, payload)) in parts.iter().enumerate() {
+            assert!(payload.len() + 14 <= 1000, "a part overran the room");
+            assert_eq!(*op, if i == 0 { 2 } else { 0 }, "part {i}");
+            assert_eq!(*fin, i == parts.len() - 1, "part {i}");
+        }
+        let all: Vec<u8> = parts.into_iter().flat_map(|p| p.2).collect();
+        assert_eq!(all, data);
+    }
+
+    #[test]
+    fn control_frames_are_written_whatever_the_room() {
+        let conn = ConnHandle::from_execute(std::sync::Arc::new(|t| t()));
+        let mut h = WsUpgradeHandler::server(
+            Box::new(Sender { data: Bytes::from_static(&[1u8; 100]) }),
+            1 << 20,
+            conn,
+        );
+        h.writable(0);
+        // Ping the handler: it answers with a pong although there is no room,
+        // and the part it could not send waits.
+        h.receive(&masked_frame(true, Opcode::Ping, b"hi"));
+        assert!(h.wants_writable());
+        let wire = h.take_outbound();
+        assert_eq!(frames(&wire), vec![(true, 0xa, b"hi".to_vec())]);
+        h.writable(1000);
+        let wire = h.take_outbound();
+        assert_eq!(frames(&wire), vec![(true, 2, vec![1u8; 100])]);
+        assert!(!h.wants_writable());
     }
 
     #[test]

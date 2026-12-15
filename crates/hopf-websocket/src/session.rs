@@ -4,20 +4,126 @@
 
 use std::sync::Arc;
 
-use hopf_core::ConnHandle;
+use hopf_core::{Bytes, ConnHandle};
 
 use crate::frame::{write_frame, Opcode, WsRole};
 
+/// The longest frame header: 2 bytes, an 8-byte length and a 4-byte mask.
+const MAX_HEADER: usize = 14;
+
+/// What a connection's sending side has to remember between calls: how much
+/// the transport can take, whether a fragmented message is open, and whether
+/// the handler is waiting for room.
+#[derive(Debug)]
+pub(crate) struct WsFlow {
+    /// What the transport can take now. Unbounded until it says.
+    room: usize,
+    /// The opcode of the message being sent in fragments, if one is open.
+    open: Option<Opcode>,
+    /// The handler has more to send than there was room for.
+    wanted: bool,
+}
+
+impl WsFlow {
+    pub(crate) fn new() -> Self {
+        Self { room: usize::MAX, open: None, wanted: false }
+    }
+
+    pub(crate) fn set_room(&mut self, room: usize) {
+        self.room = room;
+    }
+
+    pub(crate) fn wanted(&self) -> bool {
+        self.wanted
+    }
+
+    /// Whether the handler is waiting and there is room for it now, to
+    /// clear the wait if so. `queued` is what has been written already.
+    pub(crate) fn take_wanted(&mut self, queued: usize) -> bool {
+        if self.wanted && self.room.saturating_sub(queued) > MAX_HEADER {
+            self.wanted = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Mutable session for sending frames on an established WebSocket.
+///
+/// A message is sent whole with [`send_text`](Self::send_text) or
+/// [`send_binary`](Self::send_binary), which take no notice of the room, or
+/// in fragments, at the peer's pace, with
+/// [`send_text_part`](Self::send_text_part) and
+/// [`send_binary_part`](Self::send_binary_part).
 pub struct WsSession<'a> {
     out: &'a mut Vec<u8>,
     role: WsRole,
+    flow: &'a mut WsFlow,
 }
 
 impl<'a> WsSession<'a> {
-    /// Borrow an outbound buffer for the given role.
-    pub fn new(out: &'a mut Vec<u8>, role: WsRole) -> Self {
-        Self { out, role }
+    pub(crate) fn new(out: &'a mut Vec<u8>, role: WsRole, flow: &'a mut WsFlow) -> Self {
+        Self { out, role, flow }
+    }
+
+    /// How many bytes the transport can still take now, counting what this
+    /// session has already written. It says nothing about control frames,
+    /// which are always written.
+    pub fn write_room(&self) -> usize {
+        self.flow.room.saturating_sub(self.out.len())
+    }
+
+    /// Ask for [`WsEventHandler::writable`](crate::WsEventHandler::writable)
+    /// to be called once there is room. A part that was not wholly taken
+    /// asks for it already.
+    pub fn on_writable(&mut self) {
+        self.flow.wanted = true;
+    }
+
+    /// Send as much of `data` as there is room for as the next fragment of
+    /// a text message, and leave the rest in `data`. `fin` says that this
+    /// is the end of the message once `data` has all been sent. A part
+    /// that was not wholly taken asks to be called again through
+    /// [`WsEventHandler::writable`](crate::WsEventHandler::writable).
+    ///
+    /// Only control frames may be sent between the parts of a message. A
+    /// split between two parts may fall inside a UTF-8 sequence; the
+    /// message is what must be valid.
+    pub fn send_text_part(&mut self, data: &mut Bytes, fin: bool) {
+        self.send_part(Opcode::Text, data, fin);
+    }
+
+    /// Like [`send_text_part`](Self::send_text_part), for a binary message.
+    pub fn send_binary_part(&mut self, data: &mut Bytes, fin: bool) {
+        self.send_part(Opcode::Binary, data, fin);
+    }
+
+    fn send_part(&mut self, kind: Opcode, data: &mut Bytes, fin: bool) {
+        if let Some(open) = self.flow.open {
+            debug_assert_eq!(open, kind, "a fragmented message of the other kind is open");
+        }
+        let room = self.write_room();
+        if room <= MAX_HEADER {
+            // Not even a header fits. Nothing is taken, and an empty final
+            // part waits as well.
+            if !data.is_empty() || fin {
+                self.flow.wanted = true;
+            }
+            return;
+        }
+        let n = data.len().min(room - MAX_HEADER);
+        let last = fin && n == data.len();
+        if n == 0 && !last {
+            return;
+        }
+        let part = data.split_to(n);
+        let opcode = self.flow.open.map_or(kind, |_| Opcode::Continuation);
+        write_frame(self.out, last, opcode, client_mask(self.role), &part);
+        self.flow.open = if last { None } else { Some(kind) };
+        if !data.is_empty() {
+            self.flow.wanted = true;
+        }
     }
 
     /// Send a text message (single frame, FIN set).

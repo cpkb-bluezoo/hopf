@@ -30,6 +30,8 @@ pub(crate) struct H3WriterShared {
     pub writable: Option<WritableCallback>,
     /// A tunnel's callback for room, with the handle it runs through.
     pub tunnel_ready: Option<(WriteReadyCallback, ConnHandle)>,
+    /// An upgraded handler has output waiting for room.
+    pub upgrade_waiting: bool,
     pub complete: bool,
     pub body_paused: bool,
     pub needs_flush: bool,
@@ -51,6 +53,7 @@ impl H3WriterShared {
             room: WRITE_HIGH_WATER,
             writable: None,
             tunnel_ready: None,
+            upgrade_waiting: false,
             complete: false,
             body_paused: false,
             needs_flush: false,

@@ -2142,26 +2142,11 @@ impl H2Endpoint {
                     }
                 } else if let Some(up) = stream.upgraded.as_mut() {
                     if !data.is_empty() {
+                        up.writable(stream.writer.control.shared.lock().unwrap().room);
                         up.receive(data);
                     }
                 }
-                if let Some(up) = stream.upgraded.as_mut() {
-                    if end_stream {
-                        up.closed();
-                    }
-                    let wants_close = up.wants_close();
-                    let out = up.take_outbound();
-                    {
-                        let mut shared = stream.writer.control.shared.lock().unwrap();
-                        if !out.is_empty() {
-                            shared.body_len += out.len();
-                            shared.body.push_back(Bytes::from(out));
-                        }
-                        if wants_close {
-                            shared.done = true;
-                        }
-                    }
-                }
+                Self::drain_upgrade(stream, end_stream);
                 if end_stream {
                     stream.half_closed_remote = true;
                     if stream.writer.control.shared.lock().unwrap().end_sent {
@@ -2209,6 +2194,7 @@ impl H2Endpoint {
         }
 
         let end_stream = flags & FLAG_END_STREAM != 0;
+        let room = self.client_upgrade_room(stream_id);
         if let Some(stream) = self.client_streams.get_mut(&stream_id) {
             if stream.upgraded.is_some() {
                 if stream.capsule_mode {
@@ -2235,6 +2221,7 @@ impl H2Endpoint {
                     }
                 } else if let Some(up) = stream.upgraded.as_mut() {
                     if !data.is_empty() {
+                        up.writable(room);
                         up.receive(data);
                     }
                 }
@@ -2559,7 +2546,12 @@ impl H2Endpoint {
                 tunnels.extend(shared.tunnel_ready.take());
             }
         }
-        let any = !ready.is_empty() || !tunnels.is_empty() || !client_ready.is_empty();
+        // An upgraded handler waiting for room is run by the flush that follows.
+        let upgrades = self.server_streams.values().any(|s| {
+            let shared = s.writer.control.shared.lock().unwrap();
+            shared.upgrade_waiting && shared.room > 0 && !shared.end_sent
+        });
+        let any = !ready.is_empty() || !tunnels.is_empty() || !client_ready.is_empty() || upgrades;
         for (control, callback) in ready {
             callback(&mut control.writer());
         }
@@ -2579,7 +2571,7 @@ impl H2Endpoint {
             let shared = s.writer.control.shared.lock().unwrap();
             shared.room > 0
                 && !shared.end_sent
-                && (shared.writable.is_some() || shared.tunnel_ready.is_some())
+                && (shared.writable.is_some() || shared.tunnel_ready.is_some() || shared.upgrade_waiting)
         }) || self.client_streams.values().any(|s| {
             s.control.as_ref().is_some_and(|c| {
                 let shared = c.shared.lock().unwrap();
@@ -2744,10 +2736,15 @@ impl H2Endpoint {
         // use — DATA frames on an upgraded H2 stream are still subject to
         // flow control, so there's no shortcut around it here the way H1's
         // raw byte stream or H3's per-request budget allow.
-        for stream in self.client_streams.values_mut() {
+        for id in ids.iter().copied() {
+            let room = self.client_upgrade_room(id);
+            let Some(stream) = self.client_streams.get_mut(&id) else {
+                continue;
+            };
             let Some(up) = stream.upgraded.as_mut() else {
                 continue;
             };
+            up.writable(room);
             let out = up.take_outbound();
             let closing = up.wants_close();
             if !stream.end_sent {
@@ -2773,6 +2770,13 @@ impl H2Endpoint {
                 self.send_client_body(id);
             }
         }
+    }
+
+    /// What an upgraded client stream can take now: its window and the
+    /// connection's, up to the usual ceiling, less what it has queued.
+    fn client_upgrade_room(&self, id: u32) -> usize {
+        let pending = self.client_streams.get(&id).map_or(0, |s| s.pending_len);
+        self.flow.available_send(id).min(WRITE_HIGH_WATER).saturating_sub(pending)
     }
 
     /// Send what a client stream has queued, as far as its window, the
@@ -2821,23 +2825,37 @@ impl H2Endpoint {
         }
     }
 
+    /// Collect what an upgraded handler has to send, within the room the
+    /// stream has, into the stream's body.
+    fn drain_upgrade(stream: &mut H2ServerStream, closed: bool) {
+        let Some(up) = stream.upgraded.as_mut() else {
+            return;
+        };
+        up.writable(stream.writer.control.shared.lock().unwrap().room);
+        if closed {
+            up.closed();
+        }
+        let wants_close = up.wants_close();
+        let out = up.take_outbound();
+        let waiting = up.wants_writable();
+        let mut shared = stream.writer.control.shared.lock().unwrap();
+        shared.upgrade_waiting = waiting;
+        if !out.is_empty() {
+            shared.room = shared.room.saturating_sub(out.len());
+            shared.body_len += out.len();
+            shared.body.push_back(Bytes::from(out));
+        }
+        if wants_close {
+            shared.done = true;
+        }
+    }
+
     fn flush_one_server_stream(&mut self, stream_id: u32) {
         // Install an upgrade requested from a deferred task, then pull the
         // upgrade's outbound into the body buffer.
         if let Some(stream) = self.server_streams.get_mut(&stream_id) {
             Self::install_deferred_upgrade(stream);
-            if let Some(up) = stream.upgraded.as_mut() {
-                let wants_close = up.wants_close();
-                let out = up.take_outbound();
-                let mut shared = stream.writer.control.shared.lock().unwrap();
-                if !out.is_empty() {
-                    shared.body_len += out.len();
-                    shared.body.push_back(Bytes::from(out));
-                }
-                if wants_close {
-                    shared.done = true;
-                }
-            }
+            Self::drain_upgrade(stream, false);
         }
 
         let (headers, done, already_sent, upgraded, has_trailers, body_was_empty) = {
@@ -3577,6 +3595,82 @@ mod deferred_upgrade_tests {
         fn take_outbound(&mut self) -> Vec<u8> {
             Vec::new()
         }
+    }
+
+    /// An upgraded handler with a long message to send, a part at a time, as
+    /// the stream's room allows.
+    struct Sender {
+        left: usize,
+        rooms: Arc<std::sync::Mutex<Vec<usize>>>,
+        sent: Arc<std::sync::atomic::AtomicUsize>,
+        out: Vec<u8>,
+    }
+    impl ProtocolUpgradeHandler for Sender {
+        fn receive(&mut self, _data: &[u8]) {}
+        fn take_outbound(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.out)
+        }
+        fn writable(&mut self, room: usize) {
+            self.rooms.lock().unwrap().push(room);
+            let n = room.min(self.left);
+            self.left -= n;
+            self.sent.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            self.out.extend(std::iter::repeat(7u8).take(n));
+        }
+        fn wants_writable(&self) -> bool {
+            self.left > 0
+        }
+    }
+
+    /// An upgraded stream offers its handler the room the stream has, and
+    /// the handler writes only that: a message far larger than the window
+    /// goes out as the peer opens it, never queued whole.
+    #[test]
+    fn an_upgraded_handler_is_offered_the_streams_room() {
+        const TOTAL: usize = 1 << 20;
+        let body = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut ep = H2Endpoint::server(Arc::new(DeferringFactory { body }), HttpLimits::default(), false);
+        let block = encode_headers(&[
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "https"),
+            (":path", "/chat"),
+            (":authority", "example.test"),
+        ]);
+        ep.process_server_headers_block(1, &block, false);
+        let rooms = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let stream = ep.server_streams.get_mut(&1).expect("stream");
+            let mut h = Headers::new();
+            h.status(200);
+            let up = Sender { left: TOTAL, rooms: Arc::clone(&rooms), sent: Arc::clone(&sent), out: Vec::new() };
+            assert!(stream.writer.upgrade(h, Box::new(up)));
+        }
+        ep.pump_streams();
+        ep.pump_streams();
+        ep.pump_streams();
+        let first = sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(first > 0, "the handler was never offered room");
+        assert!(
+            first <= 2 * crate::h2::flow::INITIAL_WINDOW_SIZE as usize,
+            "{first} bytes written into a window of {}",
+            crate::h2::flow::INITIAL_WINDOW_SIZE
+        );
+        // The peer opens its windows, a part at a time, and the rest follows.
+        for _ in 0..64 {
+            if sent.load(std::sync::atomic::Ordering::SeqCst) == TOTAL {
+                break;
+            }
+            ep.on_window_update(1, &(65_535u32).to_be_bytes());
+            ep.on_window_update(0, &(65_535u32).to_be_bytes());
+            // The socket has taken what was written.
+            ep.out.clear();
+            ep.socket_room = WRITE_HIGH_WATER;
+            ep.pump_streams();
+        }
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), TOTAL);
+        assert!(rooms.lock().unwrap().iter().all(|r| *r <= 64 * 1024));
     }
 
     /// A handler that answers later (as after an offloaded authentication

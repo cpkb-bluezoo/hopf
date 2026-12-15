@@ -444,7 +444,7 @@
 </tr>
 </tbody>
 </table>
-<p>On the client side, <code>ClientWriter::upgrade(handler)</code> installs the same kind of handler from <code>ClientHandler::switching_protocols</code>, whichever HTTP version the connection negotiated. Outbound bytes are drained via <code>ProtocolUpgradeHandler::take_outbound</code>. Used by <code>hopf-websocket</code> (RFC 6455 / 8441 / 9220) and similar upgrades. Returns <code>false</code> if the transport cannot upgrade (already responded, wrong version, etc.).</p>
+<p>On the client side, <code>ClientWriter::upgrade(handler)</code> installs the same kind of handler from <code>ClientHandler::switching_protocols</code>, whichever HTTP version the connection negotiated. Outbound bytes are drained via <code>ProtocolUpgradeHandler::take_outbound</code>, within the room the transport has: <code>writable(room)</code> is called before each input and each drain with what the connection (H1) or stream (H2/H3) can take now, and a handler with more to send than that keeps it and returns <code>true</code> from <code>wants_writable()</code>, so the transport calls <code>writable</code> again as soon as there is room. Used by <code>hopf-websocket</code> (RFC 6455 / 8441 / 9220) and similar upgrades. Returns <code>false</code> if the transport cannot upgrade (already responded, wrong version, etc.).</p>
 <h2 id="shared-types">Shared types</h2>
 <table>
 <colgroup>

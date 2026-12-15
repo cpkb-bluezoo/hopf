@@ -232,7 +232,7 @@ let factory = ConnectUdpFactory::new(dns_resolver, Arc::clone(&amp;runtime), Arc
 <tr>
 <td><code>ConnectIpSession</code></td>
 <td><code>trait: send_packet(&amp;[u8])</code>, <code>assign_address(request_id, addr, prefix_len)</code>, <code>advertise_route(start, end, ip_protocol)</code>, <code>close()</code></td>
-<td>Safe to call from any thread, not just the one <code>opened</code> ran on - every method pokes the connection's reactor to flush promptly rather than waiting for the next inbound activity</td>
+<td>Safe to call from any thread, not just the one <code>opened</code> ran on - every method pokes the connection's reactor to flush promptly rather than waiting for the next inbound activity. <code>send_packet</code> returns <code>false</code> and drops the packet when 256 KiB of them already wait for a client that is not taking them: packets are unreliable, so the newest are lost rather than queued without limit. What goes out each turn is within the room the tunnel has</td>
 </tr>
 <tr>
 <td><code>parse_connect_ip_target</code></td>

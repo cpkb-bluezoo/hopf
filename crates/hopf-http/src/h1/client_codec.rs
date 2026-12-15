@@ -42,6 +42,9 @@ enum ParseState {
 pub struct H1ClientCodec<H: ClientHandler> {
     scanner: H1Scanner,
     driver: Driver<H>,
+    /// What the connection can take now, as the endpoint last said, for an
+    /// upgraded handler.
+    room: usize,
 }
 
 impl<H: ClientHandler> H1ClientCodec<H> {
@@ -51,7 +54,14 @@ impl<H: ClientHandler> H1ClientCodec<H> {
         Self {
             scanner: H1Scanner::new(FirstLineKind::Status, max_line),
             driver: Driver::new(handler, limits, secure),
+            room: 0,
         }
+    }
+
+    /// Say how much the connection can take now, for a handler that took
+    /// the connection over.
+    pub fn set_write_room(&mut self, room: usize) {
+        self.room = room;
     }
 
     /// Assign stream id (for logging / future multiplex).
@@ -137,9 +147,11 @@ impl<H: ClientHandler> H1ClientCodec<H> {
                     }
                 }
             } else if let Some(up) = self.driver.upgraded.as_mut() {
+                up.writable(self.room);
                 up.receive(data);
             }
         } else if let Some(up) = self.driver.upgraded.as_mut() {
+            up.writable(self.room);
             up.receive(data);
         }
         *data = &[];
@@ -187,13 +199,20 @@ impl<H: ClientHandler> H1ClientCodec<H> {
     /// Hand everything queued to `endpoint` without copying it, say how much
     /// it can take now, and see that a writer waiting for room is told.
     pub fn flush(&mut self, endpoint: &mut dyn Endpoint) {
+        let mut waiting = false;
         if let Some(up) = self.driver.upgraded.as_mut() {
+            up.writable(endpoint.write_room());
             let out = up.take_outbound();
             if !out.is_empty() {
                 self.driver.control.push_small(&out);
             }
+            waiting = up.wants_writable();
         }
         self.driver.control.flush_to_endpoint(endpoint);
+        if waiting {
+            // Woken as soon as the connection has room, to run the handler again.
+            endpoint.on_write_ready(Some(Box::new(|endpoint| endpoint.poke_handler())));
+        }
     }
 
     /// Reclaim the handler after a `101 Switching Protocols` response halted
