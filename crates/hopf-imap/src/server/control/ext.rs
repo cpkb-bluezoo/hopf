@@ -20,10 +20,11 @@ use crate::server::notify::{filter_notify_lines, NotifyState};
 use crate::server::reply::{
     continuation, format_list_attrs, quote_astring, tagged_bad, tagged_no, tagged_ok, untagged,
 };
+use crate::server::reply_stream;
 use crate::server::session::ImapSessionState;
 use crate::server::status_items::StatusItem;
 use crate::server::views::{
-    begin_busy, end_busy, format_status_line, ExpungeView, GetMetadataView, MoveView,
+    begin_busy, finish_pending, format_status_line, send_reply, ExpungeView, GetMetadataView, MoveView,
     SetMetadataView, StatusView,
 };
 
@@ -591,6 +592,7 @@ impl ImapControlHandler {
             return;
         };
         let bundle = Arc::clone(&self.bundle);
+        let runtime = Arc::clone(&self.runtime);
         let reference = parsed.reference.clone();
         let pattern = parsed.pattern.clone();
         let ret = parsed.ret.clone();
@@ -666,11 +668,11 @@ impl ImapControlHandler {
                 Ok(out)
             },
             move |result: Result<Vec<u8>, StorageError>| {
-                handle.with_endpoint(move |ep| {
-                    if let Some(p) = pending.lock().unwrap().as_mut() {
-                        p.outcome = Some(result.map_err(|e| e.to_string()));
+                handle.with_endpoint(move |ep| match result {
+                    Ok(payload) => {
+                        send_reply(&runtime, ep, reply_stream::list_lines("LIST", payload), pending, busy)
                     }
-                    end_busy(ep, &busy);
+                    Err(e) => finish_pending(ep, &pending, &busy, Err(e.to_string())),
                 });
             },
         );

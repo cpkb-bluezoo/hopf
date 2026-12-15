@@ -94,25 +94,6 @@ pub(crate) enum PendingKind {
         tag: String,
         ok: String,
     },
-    Search {
-        tag: String,
-        #[allow(dead_code)]
-        by_uid: bool,
-    },
-    Sort {
-        tag: String,
-        #[allow(dead_code)]
-        by_uid: bool,
-    },
-    /// `payload` is the response text for `* THREAD ...`, or empty when
-    /// there is nothing to thread — RFC 5256 sends no untagged THREAD
-    /// response at all in that case (unlike SEARCH/SORT, which always
-    /// send one, possibly with no numbers).
-    Thread {
-        tag: String,
-        #[allow(dead_code)]
-        by_uid: bool,
-    },
 }
 
 /// In-flight mailbox/store work completed on the storage pool.
@@ -643,23 +624,10 @@ impl ImapControlHandler {
                 }
             },
             PendingKind::List { tag, lsub } => match outcome {
-                Ok(payload) => {
+                // The lines of the reply have been sent, as the connection
+                // had room for them, before the outcome came.
+                Ok(_) => {
                     let kind = if lsub { "LSUB" } else { "LIST" };
-                    for entry in payload.split(|&b| b == 0) {
-                        if entry.is_empty() {
-                            continue;
-                        }
-                        let line = String::from_utf8_lossy(entry);
-                        // LIST-STATUS embeds full untagged lines (LIST … / STATUS …).
-                        if line.starts_with("STATUS ")
-                            || line.starts_with("LIST ")
-                            || line.starts_with("LSUB ")
-                        {
-                            self.send(endpoint, untagged(&line));
-                        } else {
-                            self.send(endpoint, untagged(&format!("{kind} {line}")));
-                        }
-                    }
                     if let Some(h) = auth_handler {
                         self.authenticated = Some(h);
                     }
@@ -694,58 +662,6 @@ impl ImapControlHandler {
                     }
                     if let Some(h) = auth_handler {
                         self.authenticated = Some(h);
-                    }
-                    self.send(endpoint, tagged_no(&tag, &e));
-                }
-            },
-            PendingKind::Search { tag, .. } => match outcome {
-                Ok(payload) => {
-                    let nums = String::from_utf8_lossy(&payload);
-                    self.send(endpoint, untagged(&format!("SEARCH {nums}")));
-                    if let Some(h) = selected_handler {
-                        self.selected = Some(h);
-                    }
-                    self.send(endpoint, tagged_ok(&tag, "SEARCH completed"));
-                }
-                Err(e) => {
-                    if let Some(h) = selected_handler {
-                        self.selected = Some(h);
-                    }
-                    self.send(endpoint, tagged_no(&tag, &e));
-                }
-            },
-            PendingKind::Sort { tag, .. } => match outcome {
-                Ok(payload) => {
-                    let nums = String::from_utf8_lossy(&payload);
-                    self.send(endpoint, untagged(&format!("SORT {nums}")));
-                    if let Some(h) = selected_handler {
-                        self.selected = Some(h);
-                    }
-                    self.send(endpoint, tagged_ok(&tag, "SORT completed"));
-                }
-                Err(e) => {
-                    if let Some(h) = selected_handler {
-                        self.selected = Some(h);
-                    }
-                    self.send(endpoint, tagged_no(&tag, &e));
-                }
-            },
-            PendingKind::Thread { tag, .. } => match outcome {
-                Ok(payload) => {
-                    // No untagged THREAD line at all when there's nothing
-                    // to thread (RFC 5256 §5) — `payload` is empty then.
-                    if !payload.is_empty() {
-                        let text = String::from_utf8_lossy(&payload);
-                        self.send(endpoint, untagged(&format!("THREAD {text}")));
-                    }
-                    if let Some(h) = selected_handler {
-                        self.selected = Some(h);
-                    }
-                    self.send(endpoint, tagged_ok(&tag, "THREAD completed"));
-                }
-                Err(e) => {
-                    if let Some(h) = selected_handler {
-                        self.selected = Some(h);
                     }
                     self.send(endpoint, tagged_no(&tag, &e));
                 }

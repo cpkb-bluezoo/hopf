@@ -20,6 +20,7 @@ mod metrics;
 mod notify;
 pub mod quota;
 mod reply;
+mod reply_stream;
 mod search_parse;
 mod service;
 mod session;

@@ -3,13 +3,14 @@
 //! POP3 control-connection protocol handler.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use hopf_auth::{create_server, CredentialStore, SaslServer, SaslServerOptions, SaslServerStep};
-use hopf_core::{ConnHandle, Endpoint, Feed, FeedReader, ProtocolHandler, Runtime, StorageError};
+use hopf_core::{ConnHandle, Endpoint, Feed, FeedReader, GenReader, ProtocolHandler, Runtime, StorageError};
 use hopf_mailbox::{Mailbox, MailboxFactory, MailboxStore, MessageReadCallback, MessageStream};
 use hopf_otel::{
     ExportHandle, RequestTimer, Span, SpanKind, Trace, Pop3ServerMetrics as OtelPop3Metrics,
@@ -126,7 +127,7 @@ pub struct Pop3ControlHandler {
     /// The body of a multi-line LIST or UIDL reply, left by its writer for
     /// `take_txn_slot` to send with the endpoint, so that it goes out where
     /// the reply belongs and not after whatever was sent since.
-    listing_slot: Arc<Mutex<Vec<u8>>>,
+    listing_slot: ListingSlot,
     /// In-flight mailbox open: handler + outcome filled by the storage callback.
     pending_open: Arc<Mutex<Option<PendingOpen>>>,
     /// In-flight credential check: outcome filled by the storage callback
@@ -220,7 +221,7 @@ impl Pop3ControlHandler {
             },
             busy: Arc::new(AtomicBool::new(false)),
             txn_slot: Arc::new(Mutex::new(None)),
-            listing_slot: Arc::new(Mutex::new(Vec::new())),
+            listing_slot: Arc::new(Mutex::new(None)),
             pending_open: Arc::new(Mutex::new(None)),
             pending_auth_check: Arc::new(Mutex::new(None)),
             cmd_queue: VecDeque::new(),
@@ -857,10 +858,29 @@ impl Pop3ControlHandler {
         if let Some(h) = self.txn_slot.lock().unwrap().take() {
             self.transaction = Some(h);
         }
-        let body = std::mem::take(&mut *self.listing_slot.lock().unwrap());
-        if !body.is_empty() {
-            endpoint.send(&body);
+        let listing = self.listing_slot.lock().unwrap().take();
+        if let Some(listing) = listing {
+            self.send_listing(endpoint, listing);
         }
+    }
+
+    /// Send the lines of a LIST or UIDL listing as the connection has room for
+    /// them. Nothing else is done until the listing has gone.
+    fn send_listing(&mut self, endpoint: &mut dyn Endpoint, listing: Box<dyn Read + Send>) {
+        let busy = Arc::clone(&self.busy);
+        self.set_busy(true);
+        endpoint.pause_read();
+        self.runtime.storage().send_from(endpoint, listing, move |ep, result| {
+            busy.store(false, Ordering::Relaxed);
+            if result.is_err() {
+                ep.close();
+                return;
+            }
+            ep.resume_read();
+            // A command pipelined right behind the listing can be sitting in
+            // `cmd_queue` by now (issue #181).
+            ep.poke_handler();
+        });
     }
 
     fn set_busy(&self, v: bool) {
@@ -1509,10 +1529,13 @@ impl MailboxStatusState for StatusView<'_> {
     }
 }
 
+/// Where a listing waits, from the handler that makes it to the connection that sends it.
+type ListingSlot = Arc<Mutex<Option<Box<dyn Read + Send>>>>;
+
 struct ListView<'a> {
     endpoint: &'a mut dyn Endpoint,
     transaction: &'a mut Option<Box<dyn TransactionHandler>>,
-    listing_slot: Arc<Mutex<Vec<u8>>>,
+    listing_slot: ListingSlot,
     txn_slot: Arc<Mutex<Option<Box<dyn TransactionHandler>>>>,
 }
 
@@ -1521,7 +1544,7 @@ impl ListState for ListView<'_> {
         self.endpoint.send(&reply::ok(&format!("{count} messages")));
         Box::new(ListWriterImpl {
             listing_slot: Arc::clone(&self.listing_slot),
-            lines: Vec::new(),
+            messages: Vec::with_capacity(count as usize),
             txn_slot: Arc::clone(&self.txn_slot),
         })
     }
@@ -1548,23 +1571,23 @@ impl ListState for ListView<'_> {
 }
 
 struct ListWriterImpl {
-    listing_slot: Arc<Mutex<Vec<u8>>>,
-    lines: Vec<Vec<u8>>,
+    listing_slot: ListingSlot,
+    /// The message numbers and sizes, which are made into lines as they are sent.
+    messages: Vec<(u32, u64)>,
     txn_slot: Arc<Mutex<Option<Box<dyn TransactionHandler>>>>,
 }
 
 impl ListWriter for ListWriterImpl {
     fn message(&mut self, number: u32, size: u64) {
-        self.lines.push(reply::line(&format!("{number} {size}")));
+        self.messages.push((number, size));
     }
 
     fn end(self: Box<Self>, handler: Box<dyn TransactionHandler>) {
-        let mut out = Vec::new();
-        for line in &self.lines {
-            out.extend_from_slice(line);
-        }
-        out.extend_from_slice(&reply::multiline_end());
-        self.listing_slot.lock().unwrap().extend_from_slice(&out);
+        let messages = self.messages;
+        *self.listing_slot.lock().unwrap() = Some(Box::new(listing(messages.len(), move |at| {
+            let (number, size) = messages[at];
+            reply::line(&format!("{number} {size}"))
+        })));
         *self.txn_slot.lock().unwrap() = Some(handler);
     }
 }
@@ -1680,7 +1703,7 @@ impl TopState for TopView<'_> {
 struct UidlView<'a> {
     endpoint: &'a mut dyn Endpoint,
     transaction: &'a mut Option<Box<dyn TransactionHandler>>,
-    listing_slot: Arc<Mutex<Vec<u8>>>,
+    listing_slot: ListingSlot,
     txn_slot: Arc<Mutex<Option<Box<dyn TransactionHandler>>>>,
 }
 
@@ -1689,7 +1712,7 @@ impl UidlState for UidlView<'_> {
         self.endpoint.send(&reply::ok("Unique-ID listing follows"));
         Box::new(UidlWriterImpl {
             listing_slot: Arc::clone(&self.listing_slot),
-            lines: Vec::new(),
+            messages: Vec::new(),
             txn_slot: Arc::clone(&self.txn_slot),
         })
     }
@@ -1716,25 +1739,42 @@ impl UidlState for UidlView<'_> {
 }
 
 struct UidlWriterImpl {
-    listing_slot: Arc<Mutex<Vec<u8>>>,
-    lines: Vec<Vec<u8>>,
+    listing_slot: ListingSlot,
+    /// The message numbers and their unique ids, which are made into lines as they are sent.
+    messages: Vec<(u32, String)>,
     txn_slot: Arc<Mutex<Option<Box<dyn TransactionHandler>>>>,
 }
 
 impl UidlWriter for UidlWriterImpl {
     fn message(&mut self, number: u32, uid: &str) {
-        self.lines.push(reply::line(&format!("{number} {uid}")));
+        self.messages.push((number, uid.to_string()));
     }
 
     fn end(self: Box<Self>, handler: Box<dyn TransactionHandler>) {
-        let mut out = Vec::new();
-        for line in &self.lines {
-            out.extend_from_slice(line);
-        }
-        out.extend_from_slice(&reply::multiline_end());
-        self.listing_slot.lock().unwrap().extend_from_slice(&out);
+        let messages = self.messages;
+        *self.listing_slot.lock().unwrap() = Some(Box::new(listing(messages.len(), move |at| {
+            let (number, uid) = &messages[at];
+            reply::line(&format!("{number} {uid}"))
+        })));
         *self.txn_slot.lock().unwrap() = Some(handler);
     }
+}
+
+/// A multi-line listing of `count` lines, which `line` makes one at a time as
+/// the listing is read, ended by the terminating dot.
+fn listing(count: usize, mut line: impl FnMut(usize) -> Vec<u8> + Send + 'static) -> impl Read + Send {
+    let mut at = 0;
+    GenReader::new(move |out: &mut Vec<u8>| {
+        while at < count && out.len() < 16 * 1024 {
+            out.extend_from_slice(&line(at));
+            at += 1;
+        }
+        if at < count {
+            return true;
+        }
+        out.extend_from_slice(&reply::multiline_end());
+        false
+    })
 }
 
 struct QuitView<'a> {

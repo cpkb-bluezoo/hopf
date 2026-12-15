@@ -97,6 +97,44 @@ impl<R: Read, F: Feed> Read for FeedReader<R, F> {
     }
 }
 
+/// A [`Read`] over output that is made as it is asked for: a list reply that
+/// is written from the data it lists, a few items at a time, and not first
+/// formatted whole.
+///
+/// `make` appends the next piece of output (some kilobytes at most is
+/// kind) and says whether there is more to come; it may append and say there
+/// is none in the same call.
+pub struct GenReader<G> {
+    make: G,
+    out: Vec<u8>,
+    taken: usize,
+    finished: bool,
+}
+
+impl<G: FnMut(&mut Vec<u8>) -> bool> GenReader<G> {
+    /// Read what `make` appends, until it says it has no more.
+    pub fn new(make: G) -> Self {
+        Self { make, out: Vec::new(), taken: 0, finished: false }
+    }
+}
+
+impl<G: FnMut(&mut Vec<u8>) -> bool> Read for GenReader<G> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.taken == self.out.len() && !self.finished {
+            self.out.clear();
+            self.taken = 0;
+            self.finished = !(self.make)(&mut self.out);
+        }
+        let n = buf.len().min(self.out.len() - self.taken);
+        buf[..n].copy_from_slice(&self.out[self.taken..self.taken + n]);
+        self.taken += n;
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +223,40 @@ mod tests {
         }
         let mut r = FeedReader::new(Fails, Doubler);
         assert!(r.read(&mut [0; 8]).is_err());
+    }
+
+    #[test]
+    fn a_gen_reader_gives_what_is_made_as_it_is_asked_for() {
+        let mut made = 0;
+        let mut reader = GenReader::new(move |out: &mut Vec<u8>| {
+            made += 1;
+            out.extend_from_slice(format!("[{made}]").as_bytes());
+            made < 3
+        });
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2];
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"[1][2][3]");
+    }
+
+    #[test]
+    fn a_gen_reader_skips_a_piece_that_is_empty() {
+        let mut made = 0;
+        let mut reader = GenReader::new(move |out: &mut Vec<u8>| {
+            made += 1;
+            if made == 2 {
+                out.push(b'x');
+            }
+            made < 3
+        });
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"x");
     }
 }

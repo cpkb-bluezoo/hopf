@@ -29,7 +29,8 @@ use crate::server::reply::{format_list_attrs, quote_astring, tagged_no, tagged_o
 use crate::server::session::ImapSessionState;
 use crate::server::sort::{sort_messages, SortCriterion, SortableMessage};
 use crate::server::status_items::StatusItem;
-use crate::server::thread::{format_thread_response, ThreadAlgorithm, ThreadInput};
+use crate::server::reply_stream;
+use crate::server::thread::{ThreadAlgorithm, ThreadInput, ThreadNode};
 use crate::server::uidplus::{format_appenduid, format_copyuid};
 
 /// The text of the `NO` for a mailbox that is to receive messages but does not
@@ -58,6 +59,35 @@ pub(crate) fn end_busy(endpoint: &mut dyn Endpoint, busy: &Arc<AtomicBool>) {
     // commands queued while busy are dispatched — the peer may be waiting for
     // this reply and send nothing further.
     endpoint.poke_handler();
+}
+
+/// The command that is waiting for `outcome` is done: it is passed to the
+/// control handler, which answers it, and the connection goes on.
+pub(crate) fn finish_pending(
+    ep: &mut dyn Endpoint,
+    pending: &Mutex<Option<PendingOpen>>,
+    busy: &Arc<AtomicBool>,
+    outcome: Result<Vec<u8>, String>,
+) {
+    if let Some(p) = pending.lock().unwrap().as_mut() {
+        p.outcome = Some(outcome);
+    }
+    end_busy(ep, busy);
+}
+
+/// Send the untagged part of a reply as the connection has room for it, and
+/// then finish the command that is waiting for it, which answers it as it
+/// would any command that has no more to say.
+pub(crate) fn send_reply(
+    runtime: &Arc<Runtime>,
+    ep: &mut dyn Endpoint,
+    reply: impl std::io::Read + Send + 'static,
+    pending: Arc<Mutex<Option<PendingOpen>>>,
+    busy: Arc<AtomicBool>,
+) {
+    runtime.storage().send_from(ep, reply, move |ep, result| {
+        finish_pending(ep, &pending, &busy, result.map(|_| Vec::new()).map_err(|e| e.to_string()));
+    });
 }
 
 pub(crate) struct ConnectedView<'a> {
@@ -583,6 +613,7 @@ impl ListState for MgmtView<'_> {
             return;
         };
         let bundle = Arc::clone(self.bundle);
+        let runtime = Arc::clone(self.runtime);
         let reference = self.reference.clone();
         let pattern = self.pattern.clone();
         let tag = self.tag.to_string();
@@ -627,11 +658,12 @@ impl ListState for MgmtView<'_> {
                 Ok(out)
             },
             move |result: Result<Vec<u8>, StorageError>| {
-                handle.with_endpoint(move |ep| {
-                    if let Some(p) = pending.lock().unwrap().as_mut() {
-                        p.outcome = Some(result.map_err(|e| e.to_string()));
+                handle.with_endpoint(move |ep| match result {
+                    Ok(payload) => {
+                        let kind = if subscribed { "LSUB" } else { "LIST" };
+                        send_reply(&runtime, ep, reply_stream::list_lines(kind, payload), pending, busy);
                     }
-                    end_busy(ep, &busy);
+                    Err(e) => finish_pending(ep, &pending, &busy, Err(e.to_string())),
                 });
             },
         );
@@ -1047,6 +1079,7 @@ impl SearchState for SearchView<'_> {
             return;
         };
         let bundle = Arc::clone(self.bundle);
+        let runtime = Arc::clone(self.runtime);
         let criteria = self.criteria.clone();
         let tag = self.tag.to_string();
         let busy = Arc::clone(self.busy);
@@ -1055,9 +1088,9 @@ impl SearchState for SearchView<'_> {
             auth_handler: None,
             selected_handler: Some(handler),
             outcome: None,
-            kind: crate::server::control::PendingKind::Search {
+            kind: crate::server::control::PendingKind::Data {
                 tag: tag.clone(),
-                by_uid,
+                ok: "SEARCH completed".into(),
             },
         });
         begin_busy(self.endpoint, self.busy);
@@ -1067,25 +1100,20 @@ impl SearchState for SearchView<'_> {
                 let g = bundle.lock().unwrap();
                 let mb = g.mailbox.as_ref().ok_or_else(|| "no mailbox".to_string())?;
                 let seqs = mb.search(&criteria).map_err(|e| e.to_string())?;
-                let mut nums = Vec::new();
+                let mut nums = Vec::with_capacity(seqs.len());
                 if by_uid {
                     for s in seqs {
-                        let uid = mb.uid(s).map_err(|e| e.to_string())?;
-                        nums.push(uid.to_string());
+                        nums.push(mb.uid(s).map_err(|e| e.to_string())?);
                     }
                 } else {
-                    for s in seqs {
-                        nums.push(s.to_string());
-                    }
+                    nums.extend(seqs.into_iter().map(u64::from));
                 }
-                Ok(nums.join(" ").into_bytes())
+                Ok(nums)
             },
-            move |result: Result<Vec<u8>, StorageError>| {
-                handle.with_endpoint(move |ep| {
-                    if let Some(p) = pending.lock().unwrap().as_mut() {
-                        p.outcome = Some(result.map_err(|e| e.to_string()));
-                    }
-                    end_busy(ep, &busy);
+            move |result: Result<Vec<u64>, StorageError>| {
+                handle.with_endpoint(move |ep| match result {
+                    Ok(nums) => send_reply(&runtime, ep, reply_stream::numbers("SEARCH", nums), pending, busy),
+                    Err(e) => finish_pending(ep, &pending, &busy, Err(e.to_string())),
                 });
             },
         );
@@ -1119,6 +1147,7 @@ impl SortState for SortView<'_> {
             return;
         };
         let bundle = Arc::clone(self.bundle);
+        let runtime = Arc::clone(self.runtime);
         let sort_criteria = self.sort_criteria.clone();
         let search_criteria = self.search_criteria.clone();
         let tag = self.tag.to_string();
@@ -1128,9 +1157,9 @@ impl SortState for SortView<'_> {
             auth_handler: None,
             selected_handler: Some(handler),
             outcome: None,
-            kind: crate::server::control::PendingKind::Sort {
+            kind: crate::server::control::PendingKind::Data {
                 tag: tag.clone(),
-                by_uid,
+                ok: "SORT completed".into(),
             },
         });
         begin_busy(self.endpoint, self.busy);
@@ -1156,18 +1185,12 @@ impl SortState for SortView<'_> {
                     .map_err(|e| e.to_string())?;
                 }
                 sort_messages(&mut messages, &sort_criteria);
-                let nums: Vec<String> = messages
-                    .iter()
-                    .map(|m| m.result_number.to_string())
-                    .collect();
-                Ok(nums.join(" ").into_bytes())
+                Ok(messages.iter().map(|m| m.result_number).collect::<Vec<u64>>())
             },
-            move |result: Result<Vec<u8>, StorageError>| {
-                handle.with_endpoint(move |ep| {
-                    if let Some(p) = pending.lock().unwrap().as_mut() {
-                        p.outcome = Some(result.map_err(|e| e.to_string()));
-                    }
-                    end_busy(ep, &busy);
+            move |result: Result<Vec<u64>, StorageError>| {
+                handle.with_endpoint(move |ep| match result {
+                    Ok(nums) => send_reply(&runtime, ep, reply_stream::numbers("SORT", nums), pending, busy),
+                    Err(e) => finish_pending(ep, &pending, &busy, Err(e.to_string())),
                 });
             },
         );
@@ -1201,6 +1224,7 @@ impl ThreadState for ThreadView<'_> {
             return;
         };
         let bundle = Arc::clone(self.bundle);
+        let runtime = Arc::clone(self.runtime);
         let algorithm = self.algorithm;
         let search_criteria = self.search_criteria.clone();
         let tag = self.tag.to_string();
@@ -1210,9 +1234,9 @@ impl ThreadState for ThreadView<'_> {
             auth_handler: None,
             selected_handler: Some(handler),
             outcome: None,
-            kind: crate::server::control::PendingKind::Thread {
+            kind: crate::server::control::PendingKind::Data {
                 tag: tag.clone(),
-                by_uid,
+                ok: "THREAD completed".into(),
             },
         });
         begin_busy(self.endpoint, self.busy);
@@ -1237,20 +1261,22 @@ impl ThreadState for ThreadView<'_> {
                     })
                     .map_err(|e| e.to_string())?;
                 }
-                let threads = match algorithm {
+                Ok(match algorithm {
                     ThreadAlgorithm::OrderedSubject => {
                         crate::server::thread::thread_ordered_subject(inputs)
                     }
                     ThreadAlgorithm::References => crate::server::thread::thread_references(inputs),
-                };
-                Ok(format_thread_response(&threads).unwrap_or_default().into_bytes())
+                })
             },
-            move |result: Result<Vec<u8>, StorageError>| {
-                handle.with_endpoint(move |ep| {
-                    if let Some(p) = pending.lock().unwrap().as_mut() {
-                        p.outcome = Some(result.map_err(|e| e.to_string()));
-                    }
-                    end_busy(ep, &busy);
+            move |result: Result<Vec<ThreadNode>, StorageError>| {
+                handle.with_endpoint(move |ep| match result {
+                    // No untagged THREAD at all when there is nothing to
+                    // thread (RFC 5256 §5).
+                    Ok(threads) => match reply_stream::threads(threads) {
+                        Some(reply) => send_reply(&runtime, ep, reply, pending, busy),
+                        None => finish_pending(ep, &pending, &busy, Ok(Vec::new())),
+                    },
+                    Err(e) => finish_pending(ep, &pending, &busy, Err(e.to_string())),
                 });
             },
         );

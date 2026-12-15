@@ -68,7 +68,7 @@ pub use composition::{
 pub use connector::{TcpConnParams, TcpConnectorConfig, UnixConnectorConfig, DEFAULT_WRITE_STALL_TIMEOUT};
 pub use endpoint::{Endpoint, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER};
 pub use error::StartTlsError;
-pub use feed::{Feed, FeedReader};
+pub use feed::{Feed, FeedReader, GenReader};
 pub use handle::{ConnHandle, ConnHandleBackend, EndpointTask, ExecuteFn, Task};
 pub use lines::take_crlf_line;
 pub use loopbuf::LoopBuf;
