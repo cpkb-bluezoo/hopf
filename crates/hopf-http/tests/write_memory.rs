@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hopf_core::{Bytes, ProtocolHandler, Runtime, RuntimeConfig, TcpListenerConfig};
 use hopf_http::{
-    CleartextHttpEndpoint, ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
+    CleartextHttpEndpoint, ClientHandler, ClientHandlerFactory, ClientWriter, ContentEncodingServerFactory, H1Endpoint, Headers, HttpLimits, ServerContentEncodingPolicy,
     ServerHandler, ServerHandlerFactory, ServerWriter,
 };
 
@@ -329,5 +329,97 @@ fn http2_response_heap_does_not_grow_with_its_size() {
         total() / 1024
     );
     rt.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/3
+// ---------------------------------------------------------------------------
+
+/// Counts the response body, reading a little slower than the server can
+/// send it.
+struct SlowReader {
+    seen: Arc<std::sync::Mutex<(u64, bool)>>,
+    since_pause: usize,
+}
+
+impl ClientHandler for SlowReader {
+    fn start(&mut self, request: &mut dyn ClientWriter) {
+        let mut h = Headers::new();
+        h.set(":method", "GET");
+        h.set(":path", "/");
+        h.set("host", "localhost");
+        request.headers(h);
+        request.complete_request();
+    }
+    fn response_headers(&mut self, _: &mut dyn ClientWriter, _: &Headers) {}
+    fn response_body_content(&mut self, _: &mut dyn ClientWriter, data: &[u8]) {
+        self.seen.lock().unwrap().0 += data.len() as u64;
+        self.since_pause += data.len();
+        if self.since_pause >= PAUSE_EVERY {
+            self.since_pause = 0;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn response_complete(&mut self, _: &mut dyn ClientWriter) {
+        self.seen.lock().unwrap().1 = true;
+    }
+}
+
+struct SlowReaderFactory(Arc<std::sync::Mutex<(u64, bool)>>);
+
+impl ClientHandlerFactory for SlowReaderFactory {
+    fn create_handler(&self) -> Box<dyn ClientHandler> {
+        Box::new(SlowReader { seen: Arc::clone(&self.0), since_pause: 0 })
+    }
+}
+
+#[test]
+fn http3_response_heap_does_not_grow_with_its_size() {
+    use hopf_http::{connect_h3, listen_h3};
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+
+    let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&pem, &[ALPN_H3]).unwrap();
+    let server = listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(BigFactory { sized: false, random: false }),
+        HttpLimits::default(),
+    )
+    .unwrap();
+
+    let seen = Arc::new(std::sync::Mutex::new((0u64, false)));
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let _client = connect_h3(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        Arc::new(SlowReaderFactory(Arc::clone(&seen))),
+        HttpLimits::default(),
+    )
+    .unwrap();
+    for _ in 0..1200 {
+        if seen.lock().unwrap().1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (count, done) = *seen.lock().unwrap();
+    let grown = PEAK.load(Ordering::SeqCst).saturating_sub(before);
+    println!("h3: {count} bytes, peak heap growth {} KiB", grown / 1024);
+
+    assert!(done, "only {count} bytes arrived");
+    assert_eq!(count, total());
+    // What QUIC itself keeps for the packets in flight grows with the
+    // connection's windows and levels off with them (3.5 MiB for 16 MiB sent,
+    // 13 MiB for 700 MiB), so the bound is the windows' and not the size's.
+    assert!(
+        grown < 24 * 1024 * 1024,
+        "{} KiB of heap for {} KiB sent",
+        grown / 1024,
+        total() / 1024
+    );
+    server.shutdown();
 }
 

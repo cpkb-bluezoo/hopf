@@ -230,15 +230,21 @@ impl H3Writer {
     }
 
     fn flush(&mut self, endpoint: &mut dyn Endpoint) {
+        if !self.send_pending(endpoint) {
+            self.settle(endpoint, true);
+        }
+    }
+
+    /// Send what the response has queued as far as the stream takes it: the
+    /// headers, as much of the body as there is room for, and once the body
+    /// has all gone, the trailers and the end. Returns whether the stream is
+    /// finished with, closed or aborted.
+    fn send_pending(&mut self, endpoint: &mut dyn Endpoint) -> bool {
         let upgraded = self.control.shared.lock().unwrap().upgraded;
         let headers = {
             let mut shared = self.control.shared.lock().unwrap();
             shared.needs_flush = false;
             shared.headers.take()
-        };
-        let body = {
-            let mut shared = self.control.shared.lock().unwrap();
-            std::mem::take(&mut shared.body)
         };
         let mut trailers = {
             let mut shared = self.control.shared.lock().unwrap();
@@ -252,7 +258,10 @@ impl H3Writer {
             let shared = self.control.shared.lock().unwrap();
             shared.complete && (!upgraded || shared.upgrade_fin)
         };
-        let headers_sent = self.control.shared.lock().unwrap().headers_sent;
+        let (headers_sent, body_len) = {
+            let shared = self.control.shared.lock().unwrap();
+            (shared.headers_sent, shared.body_len)
+        };
 
         // Prefer the latest PRIORITY_UPDATE over the header snapshot.
         {
@@ -267,13 +276,13 @@ impl H3Writer {
                 // RFC 9114 §4.2.2: SHOULD NOT send a field section over the
                 // peer's advertised ceiling.
                 endpoint.abort(frame::H3_EXCESSIVE_LOAD);
-                return;
+                return true;
             }
         }
         if let Some(ref trailers) = trailers {
             if self.exceeds_peer_field_section_limit(trailers) {
                 endpoint.abort(frame::H3_EXCESSIVE_LOAD);
-                return;
+                return true;
             }
         }
 
@@ -292,28 +301,35 @@ impl H3Writer {
             self.control.shared.lock().unwrap().headers_sent = true;
             // Apply RFC 9218 urgency to the QUIC stream send scheduler.
             endpoint.set_stream_priority(self.priority.quinn_priority());
-        } else if !headers_sent && body.is_empty() && trailers.is_none() {
-            return;
+        } else if !headers_sent && body_len == 0 && trailers.is_none() {
+            return false;
         }
 
         let mut held = false;
-        if !body.is_empty() {
+        let mut drained = true;
+        if body_len > 0 {
             let allowed = {
                 let mut state = self.peer_state.lock().unwrap();
                 claim_non_inc_slot(&mut state, self.stream_id, self.priority)
             };
             if allowed {
-                frame::write_data(&mut out, &body);
+                if !out.is_empty() {
+                    endpoint.send(&out);
+                    out.clear();
+                }
+                drained = self.send_body(endpoint);
             } else {
                 // Another stream owns the slot: hold the body, and the
                 // trailers that must follow it, until that stream releases
                 // it and pokes us to flush again. `shared.complete` stays
                 // set, so that flush ends the response once the body is out.
-                let mut shared = self.control.shared.lock().unwrap();
-                shared.body = body;
-                shared.trailers = trailers.take();
                 held = true;
+                drained = false;
             }
+        }
+        if !drained {
+            // The trailers must follow the body.
+            self.control.shared.lock().unwrap().trailers = trailers.take();
         }
         if let Some(trailers) = trailers {
             let block = self
@@ -331,9 +347,9 @@ impl H3Writer {
                 .unwrap()
                 .non_inc_waiters
                 .insert(self.stream_id, endpoint.handle());
-            return;
+            return false;
         }
-        if complete {
+        if complete && drained {
             let waiters = {
                 let mut state = self.peer_state.lock().unwrap();
                 state.non_inc_waiters.remove(&self.stream_id);
@@ -343,7 +359,87 @@ impl H3Writer {
             for waiter in waiters {
                 waiter.poke();
             }
+            {
+                let mut shared = self.control.shared.lock().unwrap();
+                shared.writable = None;
+                shared.tunnel_ready = None;
+            }
             endpoint.close();
+            return true;
+        }
+        false
+    }
+
+    /// Send as much of the queued body as the stream will take, as one DATA
+    /// frame whose payload is the queued buffers themselves. Returns whether
+    /// none is left.
+    fn send_body(&mut self, endpoint: &mut dyn Endpoint) -> bool {
+        let mut shared = self.control.shared.lock().unwrap();
+        let n = shared.body_len.min(endpoint.write_room());
+        if n > 0 {
+            let mut header = Vec::with_capacity(9);
+            frame::write_data_header(&mut header, n);
+            endpoint.send(&header);
+            let mut left = n;
+            while left > 0 {
+                let Some(front) = shared.body.front_mut() else {
+                    break;
+                };
+                let piece = if front.len() <= left {
+                    shared.body.pop_front().unwrap_or_default()
+                } else {
+                    front.split_to(left)
+                };
+                left -= piece.len();
+                shared.body_len -= piece.len();
+                endpoint.send_bytes(piece);
+            }
+        }
+        shared.body_len == 0
+    }
+
+    /// Tell the handler how much more it may write, let it write if there
+    /// is room, and ask to be woken when there is none and it is waiting.
+    /// A callback that registers another leaves it for the next turn, so
+    /// one that never fills its room cannot hold the stream here.
+    fn settle(&mut self, endpoint: &mut dyn Endpoint, may_run: bool) {
+        let stream_room = endpoint.write_room();
+        let (ready, tunnel, room, waiting) = {
+            let mut shared = self.control.shared.lock().unwrap();
+            shared.room = stream_room.saturating_sub(shared.body_len);
+            let room = shared.room;
+            let ready = if room > 0 && may_run { shared.writable.take() } else { None };
+            let tunnel = if room > 0 && may_run { shared.tunnel_ready.take() } else { None };
+            let waiting = shared.body_len > 0 || shared.writable.is_some() || shared.tunnel_ready.is_some();
+            (ready, tunnel, room, waiting)
+        };
+        if let Some((callback, handle)) = tunnel {
+            // On a turn of its own, through the stream's endpoint.
+            handle.with_endpoint(move |endpoint| callback(endpoint));
+        }
+        if let Some(callback) = ready {
+            callback(&mut self.control.writer());
+            // What it wrote goes out now; it is not run again in this pass.
+            if !self.send_pending(endpoint) {
+                self.settle(endpoint, false);
+            }
+            return;
+        }
+        if !waiting {
+            return;
+        }
+        if room > 0 {
+            // Room there is already, for a callback registered during this
+            // pass, or a body held back by another stream's slot.
+            let ready_callback = {
+                let shared = self.control.shared.lock().unwrap();
+                shared.writable.is_some() || shared.tunnel_ready.is_some()
+            };
+            if ready_callback && !may_run {
+                endpoint.handle().poke();
+            }
+        } else if stream_room == 0 {
+            endpoint.on_write_ready(Some(Box::new(|endpoint| endpoint.poke_handler())));
         }
     }
 
@@ -353,7 +449,9 @@ impl H3Writer {
             shared.headers.is_some()
                 || shared.trailers.is_some()
                 || shared.needs_flush
-                || (shared.headers_sent && !shared.body.is_empty())
+                || (shared.headers_sent && shared.body_len > 0)
+                || shared.writable.is_some()
+                || shared.tunnel_ready.is_some()
         };
         if ready {
             self.flush(endpoint);
@@ -541,7 +639,8 @@ impl H3RequestStream {
             let out = up.take_outbound();
             let mut shared = self.writer.control.shared.lock().unwrap();
             if !out.is_empty() {
-                shared.body.extend_from_slice(&out);
+                shared.body_len += out.len();
+                shared.body.push_back(Bytes::from(out));
             }
             if wants_close {
                 shared.complete = true;
@@ -584,7 +683,8 @@ impl H3RequestStream {
                 let out = up.take_outbound();
                 let mut shared = self.writer.control.shared.lock().unwrap();
                 if !out.is_empty() {
-                    shared.body.extend_from_slice(&out);
+                    shared.body_len += out.len();
+                    shared.body.push_back(Bytes::from(out));
                 }
                 if wants_close {
                     shared.complete = true;
@@ -601,7 +701,8 @@ impl H3RequestStream {
             let out = up.take_outbound();
             let mut shared = self.writer.control.shared.lock().unwrap();
             if !out.is_empty() {
-                shared.body.extend_from_slice(&out);
+                shared.body_len += out.len();
+                shared.body.push_back(Bytes::from(out));
             }
             if wants_close {
                 shared.complete = true;
@@ -646,13 +747,9 @@ impl H3RequestStream {
             up.closed();
             let out = up.take_outbound();
             if !out.is_empty() {
-                self.writer
-                    .control
-                    .shared
-                    .lock()
-                    .unwrap()
-                    .body
-                    .extend_from_slice(&out);
+                let mut shared = self.writer.control.shared.lock().unwrap();
+                shared.body_len += out.len();
+                shared.body.push_back(Bytes::from(out));
             }
             self.writer.flush(endpoint);
             return;
@@ -921,6 +1018,12 @@ impl ProtocolHandler for H3RequestStream {
             return;
         }
         self.aborted = true;
+        {
+            // The response will not go on, so what was waiting to continue it never runs.
+            let mut shared = self.writer.control.shared.lock().unwrap();
+            shared.writable = None;
+            shared.tunnel_ready = None;
+        }
         if let Some(up) = self.upgraded.as_mut() {
             up.closed();
             return;
@@ -3350,5 +3453,200 @@ mod smoke {
             g.date
         );
         server.shutdown();
+    }
+}
+
+/// A response is written as the stream takes it: a handler is given room for
+/// what can go out and waits for the rest.
+#[cfg(test)]
+mod write_backpressure_tests {
+    use super::*;
+    use crate::stream::{ServerHandler, ServerHandlerFactory, ServerWriter, WritableCallback};
+    use crate::tunnel::TunnelSink;
+    use hopf_core::testing::Peer;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Dropped with the callback that owns it.
+    struct Token(Arc<AtomicBool>);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn send(response: &mut dyn ServerWriter, mut body: Bytes, waits: Arc<AtomicUsize>, token: Token) {
+        response.body_content(&mut body);
+        if body.is_empty() {
+            response.end_message();
+        } else {
+            waits.fetch_add(1, Ordering::SeqCst);
+            let next: WritableCallback = Box::new(move |response| send(response, body, waits, token));
+            response.on_writable(next);
+        }
+    }
+
+    struct Sender {
+        size: usize,
+        waits: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+    impl ServerHandler for Sender {
+        fn headers(&mut self, response: &mut dyn ServerWriter, _headers: &Headers) {
+            let mut h = Headers::new();
+            h.status(200);
+            response.headers(h);
+            send(
+                response,
+                Bytes::from(vec![5u8; self.size]),
+                Arc::clone(&self.waits),
+                Token(Arc::clone(&self.dropped)),
+            );
+        }
+        fn request_complete(&mut self, _response: &mut dyn ServerWriter) {}
+        fn aborted(&mut self, _response: &mut dyn ServerWriter, _err: &io::Error) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct SenderFactory {
+        size: usize,
+        waits: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+    impl ServerHandlerFactory for SenderFactory {
+        fn create_handler(&self) -> Box<dyn ServerHandler> {
+            Box::new(Sender {
+                size: self.size,
+                waits: Arc::clone(&self.waits),
+                dropped: Arc::clone(&self.dropped),
+                aborted: Arc::clone(&self.aborted),
+            })
+        }
+    }
+
+    struct Test {
+        peer: Peer<H3RequestStream>,
+        waits: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    fn connect(size: usize) -> Test {
+        let waits = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let factory = Arc::new(SenderFactory {
+            size,
+            waits: Arc::clone(&waits),
+            dropped: Arc::clone(&dropped),
+            aborted: Arc::clone(&aborted),
+        });
+        let stream = H3RequestStream::new(
+            factory,
+            HttpLimits::default(),
+            0,
+            Arc::new(qpack::H3Qpack::new()),
+            Arc::new(Mutex::new(H3PeerState::default())),
+        );
+        Test { peer: Peer::connect(stream, |_| false), waits, dropped, aborted }
+    }
+
+    /// A GET, without its end: the request's FIN is `Peer::disconnect`.
+    fn request() -> Vec<u8> {
+        let mut wire = Vec::new();
+        frame::write_headers(
+            &mut wire,
+            &qpack::encode(
+                [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "x")]
+                    .iter()
+                    .copied(),
+            ),
+        );
+        wire
+    }
+
+    /// DATA bytes in what the stream sent, and the longest DATA frame.
+    fn data_in(mut wire: &[u8]) -> (usize, usize) {
+        let (mut total, mut longest) = (0, 0);
+        while !wire.is_empty() {
+            let (ty, a) = crate::varint::decode(wire).expect("a frame type");
+            let (len, b) = crate::varint::decode(&wire[a..]).expect("a frame length");
+            let len = len as usize;
+            assert!(wire.len() >= a + b + len, "a frame cut short");
+            if ty == frame::DATA {
+                total += len;
+                longest = longest.max(len);
+            }
+            wire = &wire[a + b + len..];
+        }
+        (total, longest)
+    }
+
+    /// The handler is offered what the stream will take and no more, and
+    /// carries on as the peer reads.
+    #[test]
+    fn a_response_is_written_as_the_stream_takes_it() {
+        let mut t = connect(400_000);
+        t.peer.write_and_receive_once(&request());
+        t.peer.disconnect();
+
+        let mut total = 0;
+        let mut rounds = 0;
+        loop {
+            let wire = t.peer.take_bytes();
+            let (data, _) = data_in(&wire);
+            assert!(data <= 64 * 1024, "{data} bytes at once: more than the stream's room");
+            total += data;
+            if t.peer.is_closed() {
+                break;
+            }
+            rounds += 1;
+            assert!(rounds < 40, "stuck at {total} bytes");
+            t.peer.drain();
+        }
+        assert_eq!(total, 400_000);
+        assert!(t.waits.load(Ordering::SeqCst) >= 5, "waited as the stream filled");
+        assert!(rounds >= 5, "{rounds} rounds: it was not paced by the stream");
+    }
+
+    /// A stream that is reset takes what was waiting with it, and the handler
+    /// is told.
+    #[test]
+    fn a_reset_stream_drops_the_waiting_callback_and_tells_the_handler() {
+        let mut t = connect(400_000);
+        t.peer.write_and_receive_once(&request());
+        t.peer.pump();
+        assert!(!t.dropped.load(Ordering::SeqCst), "the callback is waiting");
+        t.peer.fail(&io::Error::new(io::ErrorKind::ConnectionReset, "reset"));
+        assert!(t.aborted.load(Ordering::SeqCst), "the handler was told");
+        assert!(t.dropped.load(Ordering::SeqCst), "the callback was dropped, never run");
+    }
+
+    /// An upgraded stream's `ConnHandle` reports the room its stream has, and
+    /// runs a write-ready callback once there is some.
+    #[test]
+    fn a_tunnel_reports_the_room_of_its_stream() {
+        let control = H3ResponseControl::new();
+        control.shared.lock().unwrap().upgraded = true;
+        let conn = hopf_core::ConnHandle::from_execute(Arc::new(|task| task()));
+        let sink = H3ServerSink { shared: Arc::downgrade(&control.shared), stream: conn };
+
+        control.shared.lock().unwrap().room = 1_000;
+        assert_eq!(sink.write_room(64 * 1024), 1_000, "the stream's room");
+        assert_eq!(sink.write_room(200), 200, "and no more than the connection's");
+        sink.write(&[0u8; 700]);
+        assert_eq!(sink.write_room(64 * 1024), 300, "less what it has queued");
+        sink.write(&[0u8; 300]);
+        assert_eq!(sink.write_room(64 * 1024), 0);
+
+        let mut t = connect(0);
+        sink.on_write_ready(
+            &hopf_core::ConnHandle::from_execute(Arc::new(|task| task())),
+            Some(Box::new(|_| {})),
+            t.peer.endpoint(),
+        );
+        assert!(control.shared.lock().unwrap().tunnel_ready.is_some());
     }
 }

@@ -2,9 +2,12 @@
 
 //! Shared H3 request-stream response state for in-callback and deferred writes.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
-use hopf_core::{subsystem_log, Bytes, ConnHandle, Endpoint, LogLevel};
+use hopf_core::{
+    subsystem_log, Bytes, ConnHandle, Endpoint, LogLevel, WriteReadyCallback, WRITE_HIGH_WATER,
+};
 
 use crate::headers::Headers;
 use crate::stream::{
@@ -16,7 +19,17 @@ use crate::tunnel::TunnelSink;
 pub(crate) struct H3WriterShared {
     pub headers: Option<Headers>,
     pub trailers: Option<Headers>,
-    pub body: Vec<u8>,
+    /// Body taken from the handler and not yet sent, in order, as it came.
+    pub body: VecDeque<Bytes>,
+    /// Bytes in `body`.
+    pub body_len: usize,
+    /// How much more the handler may write now: what the stream could take
+    /// at the last flush, less what has been queued since.
+    pub room: usize,
+    /// Run once there is room to write more body.
+    pub writable: Option<WritableCallback>,
+    /// A tunnel's callback for room, with the handle it runs through.
+    pub tunnel_ready: Option<(WriteReadyCallback, ConnHandle)>,
     pub complete: bool,
     pub body_paused: bool,
     pub needs_flush: bool,
@@ -33,7 +46,11 @@ impl H3WriterShared {
         Self {
             headers: None,
             trailers: None,
-            body: Vec::new(),
+            body: VecDeque::new(),
+            body_len: 0,
+            room: WRITE_HIGH_WATER,
+            writable: None,
+            tunnel_ready: None,
             complete: false,
             body_paused: false,
             needs_flush: false,
@@ -101,6 +118,15 @@ impl H3ResponseControl {
         }
     }
 
+    /// Have the stream look at itself again: a callback was registered from
+    /// somewhere its flush will not be looking.
+    fn wake(&self) {
+        self.shared.lock().unwrap().needs_flush = true;
+        if let Some(cb) = self.flush.lock().unwrap().clone() {
+            cb();
+        }
+    }
+
     fn try_flush_after_execute(self: &Arc<Self>) {
         self.shared.lock().unwrap().needs_flush = true;
         if let Some(cb) = self.flush.lock().unwrap().clone() {
@@ -151,7 +177,34 @@ impl TunnelSink for H3ServerSink {
     }
 
     fn write(&self, data: &[u8]) {
-        self.update(|shared| shared.body.extend_from_slice(data));
+        self.update(|shared| {
+            shared.room = shared.room.saturating_sub(data.len());
+            shared.body_len += data.len();
+            shared.body.push_back(Bytes::copy_from_slice(data));
+        });
+    }
+
+    fn write_room(&self, connection_room: usize) -> usize {
+        self.shared
+            .upgrade()
+            .map_or(0, |s| s.lock().unwrap().room.min(connection_room))
+    }
+
+    fn on_write_ready(
+        &self,
+        handle: &ConnHandle,
+        callback: Option<WriteReadyCallback>,
+        _connection: &mut dyn Endpoint,
+    ) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        {
+            let mut shared = shared.lock().unwrap();
+            shared.tunnel_ready = callback.map(|cb| (cb, handle.clone()));
+            shared.needs_flush = true;
+        }
+        self.stream.poke();
     }
 
     fn finish(&self) {
@@ -228,15 +281,26 @@ impl ServerWriter for H3SessionWriter {
 
     fn body_content(&mut self, data: &mut Bytes) {
         self.with_shared(|s| {
-            s.body.extend_from_slice(data);
+            if s.complete && !s.upgraded {
+                // The response has ended; nothing more goes out on it.
+                data.clear();
+                return;
+            }
+            let n = data.len().min(s.room);
+            if n == 0 {
+                return;
+            }
+            s.room -= n;
+            s.body_len += n;
+            s.body.push_back(data.split_to(n));
         });
-        data.clear();
     }
 
     fn on_writable(&mut self, callback: WritableCallback) {
-        // Everything is taken as it comes, so there is always room: run the
-        // callback on the next turn of the loop, as the contract says.
-        ArcH3ResponseControl::new(Arc::clone(&self.control)).execute(callback);
+        // The stream runs it when it has room, after its own flush and not
+        // from here.
+        self.with_shared(|s| s.writable = Some(callback));
+        self.control.wake();
     }
 
     fn end_message(&mut self) {

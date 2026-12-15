@@ -152,6 +152,13 @@ pub fn write_data(out: &mut Vec<u8>, data: &[u8]) {
     write_frame(out, DATA, data);
 }
 
+/// Append the type and length of a DATA frame whose `len` payload bytes are
+/// to follow, so that the payload need not be copied here.
+pub fn write_data_header(out: &mut Vec<u8>, len: usize) {
+    varint::encode(out, DATA);
+    varint::encode(out, len as u64);
+}
+
 /// Append a GOAWAY frame carrying `id` — a client-initiated bidirectional
 /// stream ID (RFC 9114 §5.2). Only ever sent on the control stream.
 pub fn write_goaway(out: &mut Vec<u8>, id: u64) {
