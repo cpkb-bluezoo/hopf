@@ -523,7 +523,7 @@
 </tr>
 <tr>
 <td><code>send_from(endpoint, source, on_end)</code></td>
-<td>Send a <code>Read</code> source in constant memory: a block is read off-loop, queued with <code>send_bytes</code>, and the next read only when there is room again. <code>on_end</code> gets the byte count or the read error on the connection's thread; if the connection closes first it is dropped unrun. Call it on an <code>Arc&lt;StorageExecutor&gt;</code>, such as <code>Runtime::storage()</code></td>
+<td>Send a <code>Read</code> source in constant memory: a block is read off-loop, queued with <code>send_bytes</code>, and the next read only when there is room again. <code>on_end</code> gets the byte count or the read error on the connection's thread; if the connection closes first it is dropped unrun. Call it on an <code>Arc&lt;StorageExecutor&gt;</code>, such as <code>Runtime::storage()</code>. A transform that is fed input and appends output (a dot-stuffer, an unescaper) becomes a <code>Read</code> for it with <code>FeedReader::new(source, feed)</code>, where <code>feed</code> implements <code>Feed</code>: <code>feed(input, out)</code>, <code>finish(out)</code> and <code>done()</code> to say that no more input is wanted</td>
 </tr>
 <tr>
 <td><code>pending_count()</code></td>

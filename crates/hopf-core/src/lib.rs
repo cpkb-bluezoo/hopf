@@ -29,6 +29,7 @@ pub mod dtls;
 pub mod dtls12;
 pub mod endpoint;
 pub mod error;
+pub mod feed;
 pub mod handle;
 pub mod handler;
 pub mod limits;
@@ -67,6 +68,7 @@ pub use composition::{
 pub use connector::{TcpConnParams, TcpConnectorConfig, UnixConnectorConfig, DEFAULT_WRITE_STALL_TIMEOUT};
 pub use endpoint::{Endpoint, TimerHandle, WriteReadyCallback, WRITE_HIGH_WATER};
 pub use error::StartTlsError;
+pub use feed::{Feed, FeedReader};
 pub use handle::{ConnHandle, ConnHandleBackend, EndpointTask, ExecuteFn, Task};
 pub use lines::take_crlf_line;
 pub use loopbuf::LoopBuf;

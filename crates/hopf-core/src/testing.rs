@@ -398,7 +398,8 @@ impl<H: ProtocolHandler> Peer<H> {
         &mut self.endpoint
     }
 
-    /// Plays the reactor until the handler has nothing left to do.
+    /// Plays the reactor until the handler has nothing left to do. A handler
+    /// that is waiting for room to write has none until [`Self::drain`].
     pub fn pump(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -428,7 +429,11 @@ impl<H: ProtocolHandler> Peer<H> {
                 self.stalled = !poked && self.input.len() == before;
                 continue;
             }
-            let working = (self.busy)(&self.handler) || !self.wire.jobs.lock().unwrap().is_empty();
+            // A handler that waits for room to write is waiting for the peer,
+            // which takes what it is sent only when the test says so with
+            // `drain`.
+            let waiting = self.wire.write_ready.lock().unwrap().is_some();
+            let working = ((self.busy)(&self.handler) && !waiting) || !self.wire.jobs.lock().unwrap().is_empty();
             if !working {
                 if (self.timed)(&self.handler) && self.wire.skip_to_next_timer() {
                     continue;

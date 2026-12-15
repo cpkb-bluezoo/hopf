@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use hopf_auth::{create_server, CredentialStore, SaslServer, SaslServerOptions, SaslServerStep};
-use hopf_core::{ConnHandle, Endpoint, ProtocolHandler, Runtime, StorageError};
-use hopf_mailbox::{Mailbox, MailboxFactory, MailboxStore, MessageReadCallback};
+use hopf_core::{ConnHandle, Endpoint, Feed, FeedReader, ProtocolHandler, Runtime, StorageError};
+use hopf_mailbox::{Mailbox, MailboxFactory, MailboxStore, MessageReadCallback, MessageStream};
 use hopf_otel::{
     ExportHandle, RequestTimer, Span, SpanKind, Trace, Pop3ServerMetrics as OtelPop3Metrics,
 };
@@ -1150,111 +1150,71 @@ impl Pop3ControlHandler {
     }
 
     fn start_retr_offload(&mut self, endpoint: &mut dyn Endpoint, size: u64) {
-        let msg = self.pending_msg;
-        let bundle = Arc::clone(&self.bundle);
-        let handle = endpoint.handle();
-        let metrics = Arc::clone(&self.metrics);
-        let busy = Arc::clone(&self.busy);
         let telemetry = self.begin_retrieve_telemetry("retr", size);
-        self.set_busy(true);
-        endpoint.pause_read();
-        // The status line is sent up front — `size` is already known from
+        // The status line is sent up front - `size` is already known from
         // mailbox metadata, so this doesn't need the storage round trip.
         // Only a rare mid-stream I/O error (mailbox closed concurrently, a
         // disk fault) can still happen after this; that closes the
-        // connection instead of trying to report an error mid-response,
-        // which POP3's framing has no way to do gracefully once `+OK` has
-        // already gone out — see `Pop3DotStuffer`.
+        // connection, since POP3's framing has no way to report an error once
+        // `+OK` has gone out.
         self.send(endpoint, reply::ok(&format!("{size} octets")));
-        Pop3ServerMetrics::add(&metrics.retr, 1);
-        self.runtime.storage().submit_streamed(
-            handle.clone(),
-            move |push| {
-                let mut g = bundle.lock().unwrap();
-                let mb = g
-                    .mailbox
-                    .as_mut()
-                    .ok_or_else(|| "mailbox closed".to_string())?;
-                let conn = push.clone();
-                let mut cb = PushDotStuffer::new(move |bytes: &[u8]| conn.send(bytes.to_vec()));
-                let result = mb.read_message(msg, &mut cb).map_err(|e| e.to_string());
-                cb.finish();
-                result?;
-                Ok(())
-            },
-            move |result: Result<(), StorageError>| {
-                let ok = result.is_ok();
-                if let Err(e) = result {
-                    // The status line already went out; nothing left to do
-                    // but log and let the client observe a truncated
-                    // download / closed connection.
-                    hopf_core::subsystem_log(
-                        hopf_core::LogLevel::Error,
-                        "hopf-pop3",
-                        "pop3.retr.failed",
-                        format!("RETR failed mid-stream: {e}"),
-                    );
-                }
-                if let Some(tel) = telemetry {
-                    tel.finish(ok);
-                }
-                handle.with_endpoint(move |ep| {
-                    busy.store(false, Ordering::Relaxed);
-                    ep.resume_read();
-                    // See the identical comment in `AuthView::proceed_open`
-                    // — a command pipelined right behind RETR can be
-                    // sitting in `cmd_queue` at this point (issue #181).
-                    ep.poke_handler();
-                });
-            },
-        );
+        Pop3ServerMetrics::add(&self.metrics.retr, 1);
+        self.send_message(endpoint, "retr", DotStuffFeed(crate::server::egress::Pop3DotStuffer::new()), telemetry);
     }
 
     fn start_top_offload(&mut self, endpoint: &mut dyn Endpoint, lines: u32) {
-        let msg = self.pending_msg;
-        let bundle = Arc::clone(&self.bundle);
-        let handle = endpoint.handle();
-        let busy = Arc::clone(&self.busy);
         let telemetry = self.begin_retrieve_telemetry("top", 0);
+        self.send(endpoint, reply::ok("Top of message follows"));
+        self.send_message(endpoint, "top", TopFeed::new(lines), telemetry);
+    }
+
+    /// Send the pending message through `feed`, a block at a time as the peer
+    /// takes it. The message is read on a storage thread and only once the
+    /// block before it has been queued, so a slow peer is read for slowly
+    /// and no storage thread waits for it. Commands are held back until the
+    /// last of it has been written.
+    fn send_message(
+        &mut self,
+        endpoint: &mut dyn Endpoint,
+        kind: &'static str,
+        feed: impl Feed + 'static,
+        telemetry: Option<RetrieveTelemetry>,
+    ) {
+        let source = MessageSource {
+            bundle: Arc::clone(&self.bundle),
+            message: self.pending_msg,
+            reader: None,
+        };
+        let busy = Arc::clone(&self.busy);
         self.set_busy(true);
         endpoint.pause_read();
-        self.send(endpoint, reply::ok("Top of message follows"));
-        self.runtime.storage().submit_streamed(
-            handle.clone(),
-            move |push| {
-                let mut g = bundle.lock().unwrap();
-                let mb = g
-                    .mailbox
-                    .as_mut()
-                    .ok_or_else(|| "mailbox closed".to_string())?;
-                let conn = push.clone();
-                let mut cb = TopPushCallback::new(move |bytes: &[u8]| conn.send(bytes.to_vec()), lines);
-                let result = mb.read_message(msg, &mut cb).map_err(|e| e.to_string());
-                cb.finish();
-                result?;
-                Ok(())
-            },
-            move |result: Result<(), StorageError>| {
+        self.runtime.storage().send_from(
+            endpoint,
+            FeedReader::new(source, feed),
+            move |ep, result| {
                 let ok = result.is_ok();
                 if let Err(e) = result {
+                    // The status line already went out: all that is left is
+                    // to log it and drop the connection, so that what the
+                    // client has is not taken for the whole message.
                     hopf_core::subsystem_log(
                         hopf_core::LogLevel::Error,
                         "hopf-pop3",
-                        "pop3.top.failed",
-                        format!("TOP failed mid-stream: {e}"),
+                        &format!("pop3.{kind}.failed"),
+                        format!("{} failed mid-stream: {e}", kind.to_uppercase()),
                     );
+                    ep.close();
                 }
                 if let Some(tel) = telemetry {
                     tel.finish(ok);
                 }
-                handle.with_endpoint(move |ep| {
-                    busy.store(false, Ordering::Relaxed);
+                busy.store(false, Ordering::Relaxed);
+                if ok {
                     ep.resume_read();
-                    // See the identical comment in `AuthView::proceed_open`
-                    // — a command pipelined right behind TOP can be
-                    // sitting in `cmd_queue` at this point (issue #181).
+                    // A command pipelined right behind the message can be
+                    // sitting in `cmd_queue` by now (issue #181).
                     ep.poke_handler();
-                });
+                }
             },
         );
     }
@@ -1793,84 +1753,72 @@ impl UpdateState for QuitView<'_> {
     }
 }
 
-/// RETR: pushes each chunk through [`crate::server::egress::Pop3DotStuffer`]
-/// straight to `push` as it arrives — never buffers the message.
-struct PushDotStuffer<F: FnMut(&[u8])> {
-    push: F,
-    stuffer: crate::server::egress::Pop3DotStuffer,
-    out: Vec<u8>,
+/// A message opened on its first read, which is on a storage thread: the
+/// mailbox is locked only to open it.
+struct MessageSource {
+    bundle: Arc<Mutex<MailboxBundle>>,
+    message: u32,
+    reader: Option<MessageStream>,
 }
 
-impl<F: FnMut(&[u8])> PushDotStuffer<F> {
-    fn new(push: F) -> Self {
-        Self {
-            push,
-            stuffer: crate::server::egress::Pop3DotStuffer::new(),
-            out: Vec::new(),
+impl std::io::Read for MessageSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.reader.is_none() {
+            let mut g = self.bundle.lock().unwrap_or_else(|e| e.into_inner());
+            let mb = g
+                .mailbox
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("mailbox closed"))?;
+            self.reader = Some(mb.open_reader(self.message).map_err(std::io::Error::other)?);
         }
-    }
-
-    /// Flush the terminating `.\r\n` (and any trailing unterminated line).
-    fn finish(&mut self) {
-        self.out.clear();
-        self.stuffer.finish(&mut self.out);
-        if !self.out.is_empty() {
-            (self.push)(&self.out);
+        match self.reader.as_mut() {
+            Some(reader) => reader.read(buf),
+            None => Ok(0),
         }
-    }
-}
-
-impl<F: FnMut(&[u8])> hopf_mailbox::MessageReadCallback for PushDotStuffer<F> {
-    fn message_content(&mut self, chunk: &[u8]) -> bool {
-        self.out.clear();
-        self.stuffer.feed(chunk, &mut self.out);
-        if !self.out.is_empty() {
-            (self.push)(&self.out);
-        }
-        true
     }
 }
 
-/// TOP (RFC 1939 §7): headers plus the first `lines` body lines, dot-stuffed
-/// and pushed straight to `push` as they're found — stops reading further
-/// chunks entirely (via [`hopf_mailbox::MessageReadCallback::message_content`]
-/// returning `false`) once the body-line budget is exhausted, so this never
-/// reads — let alone holds in memory — the rest of a large message just to
-/// discard it.
-struct TopPushCallback<F: FnMut(&[u8])> {
-    push: F,
+/// RETR: the message dot-stuffed through
+/// [`crate::server::egress::Pop3DotStuffer`], ended with `.\r\n`.
+struct DotStuffFeed(crate::server::egress::Pop3DotStuffer);
+
+impl Feed for DotStuffFeed {
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.0.feed(input, out);
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        self.0.finish(out);
+    }
+}
+
+/// TOP (RFC 1939 §7): headers plus the first `lines` body lines, dot-stuffed.
+/// Once the body-line budget is used it wants no more input, so the rest of a
+/// large message is not read, let alone held, just to be discarded.
+struct TopFeed {
     carry: Vec<u8>,
     in_body: bool,
     body_lines_left: u32,
-    scratch: Vec<u8>,
+    stopped: bool,
 }
 
-impl<F: FnMut(&[u8])> TopPushCallback<F> {
-    fn new(push: F, lines: u32) -> Self {
-        Self {
-            push,
-            carry: Vec::new(),
-            in_body: false,
-            body_lines_left: lines,
-            scratch: Vec::new(),
-        }
+impl TopFeed {
+    fn new(lines: u32) -> Self {
+        Self { carry: Vec::new(), in_body: false, body_lines_left: lines, stopped: false }
     }
 
-    /// Dot-stuff-and-push one already-terminator-stripped, bare-CR-stripped
-    /// line.
-    fn push_line(&mut self, line: &[u8]) {
-        self.scratch.clear();
+    /// Dot-stuff one already-terminator-stripped, bare-CR-stripped line.
+    fn push_line(line: &[u8], out: &mut Vec<u8>) {
         if line.first() == Some(&b'.') {
-            self.scratch.push(b'.');
+            out.push(b'.');
         }
-        self.scratch.extend_from_slice(line);
-        self.scratch.extend_from_slice(b"\r\n");
-        (self.push)(&self.scratch);
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
     }
 
     /// Process one raw (terminator-included) line; `false` once the body
     /// budget is exhausted.
-    fn emit_line(&mut self, raw_line: &[u8]) -> bool {
+    fn emit_line(&mut self, raw_line: &[u8], out: &mut Vec<u8>) -> bool {
         let mut end = raw_line.len();
         if end > 0 && raw_line[end - 1] == b'\n' {
             end -= 1;
@@ -1881,7 +1829,7 @@ impl<F: FnMut(&[u8])> TopPushCallback<F> {
         let mut line = raw_line[..end].to_vec();
         line.retain(|&b| b != b'\r');
         if !self.in_body {
-            self.push_line(&line);
+            Self::push_line(&line, out);
             if line.is_empty() {
                 self.in_body = true;
             }
@@ -1890,35 +1838,39 @@ impl<F: FnMut(&[u8])> TopPushCallback<F> {
             if self.body_lines_left == 0 {
                 return false;
             }
-            self.push_line(&line);
+            Self::push_line(&line, out);
             self.body_lines_left -= 1;
             true
         }
     }
-
-    /// Flush any trailing unterminated line, then the dot-stuff terminator.
-    fn finish(&mut self) {
-        if !self.carry.is_empty() {
-            let carry = std::mem::take(&mut self.carry);
-            self.emit_line(&carry);
-        }
-        (self.push)(b".\r\n");
-    }
 }
 
-impl<F: FnMut(&[u8])> hopf_mailbox::MessageReadCallback for TopPushCallback<F> {
-    fn message_content(&mut self, chunk: &[u8]) -> bool {
-        self.carry.extend_from_slice(chunk);
-        loop {
-            let Some(nl) = self.carry.iter().position(|&b| b == b'\n') else {
-                break;
-            };
+impl Feed for TopFeed {
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        if self.stopped {
+            return;
+        }
+        self.carry.extend_from_slice(input);
+        while let Some(nl) = self.carry.iter().position(|&b| b == b'\n') {
             let raw_line: Vec<u8> = self.carry.drain(..=nl).collect();
-            if !self.emit_line(&raw_line) {
-                return false;
+            if !self.emit_line(&raw_line, out) {
+                self.stopped = true;
+                return;
             }
         }
-        true
+    }
+
+    /// Flush any trailing unterminated line, then the dot-stuff terminator.
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        if !self.stopped && !self.carry.is_empty() {
+            let carry = std::mem::take(&mut self.carry);
+            self.emit_line(&carry, out);
+        }
+        out.extend_from_slice(b".\r\n");
+    }
+
+    fn done(&self) -> bool {
+        self.stopped
     }
 }
 
@@ -1953,7 +1905,7 @@ mod top_streaming_tests {
     use hopf_mailbox::{AppendGuard, MailboxFactory};
     use tempfile::tempdir;
 
-    use super::TopPushCallback;
+    use super::TopFeed;
 
     fn mailbox_with(msg: &[u8]) -> (tempfile::TempDir, Box<dyn hopf_mailbox::Mailbox>) {
         let dir = tempdir().unwrap();
@@ -1967,16 +1919,14 @@ mod top_streaming_tests {
         (dir, mb)
     }
 
-    /// Drives the real production `TopPushCallback` (the same one
-    /// `start_top_offload` uses), collecting its pushed chunks into a
-    /// `Vec<u8>` for assertions — including the dot-stuff terminator.
+    /// Drives the real production `TopFeed` (the same one `start_top_offload`
+    /// uses) over the message as a pull read, including the dot-stuff
+    /// terminator.
     fn top_dot_stuffed(mb: &mut dyn hopf_mailbox::Mailbox, message_number: u32, lines: u32) -> Vec<u8> {
+        use std::io::Read;
         let mut out = Vec::new();
-        {
-            let mut cb = TopPushCallback::new(|bytes: &[u8]| out.extend_from_slice(bytes), lines);
-            mb.read_message(message_number, &mut cb).unwrap();
-            cb.finish();
-        }
+        let reader = mb.open_reader(message_number).unwrap();
+        hopf_core::FeedReader::new(reader, TopFeed::new(lines)).read_to_end(&mut out).unwrap();
         out
     }
 

@@ -265,6 +265,22 @@ impl MessageContext for Context<'_> {
     }
 }
 
+/// A message read from the store without being copied.
+struct SharedBytes {
+    bytes: Arc<Vec<u8>>,
+    at: usize,
+}
+
+impl io::Read for SharedBytes {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rest = &self.bytes[self.at..];
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
 impl Mailbox for MemoryMailbox {
     fn close(&mut self, _expunge: bool) -> MailboxResult<()> {
         Ok(())
@@ -315,6 +331,11 @@ impl Mailbox for MemoryMailbox {
         }
         callback.end_message();
         Ok(())
+    }
+
+    fn open_reader(&mut self, message_number: u32) -> MailboxResult<crate::traits::MessageStream> {
+        let bytes = Arc::clone(&self.at(message_number)?.bytes);
+        Ok(Box::new(SharedBytes { bytes, at: 0 }))
     }
 
     fn unique_id(&self, message_number: u32) -> MailboxResult<String> {
@@ -433,6 +454,29 @@ mod tests {
         let mut guard = AppendGuard::start(mb, &BTreeSet::new(), None).unwrap();
         guard.append_content(text.as_bytes()).unwrap();
         guard.commit().unwrap()
+    }
+
+    #[test]
+    fn open_reader_gives_what_read_message_gives() {
+        use std::io::Read;
+        let factory = MemoryFactory::new();
+        let mut store = factory.create_store();
+        store.open("u").unwrap();
+        let mut mb = store.open_mailbox("INBOX", false).unwrap();
+        let text = "Subject: x\r\n\r\n".to_string() + &"y".repeat(100_000);
+        add(mb.as_mut(), &text);
+        let mut got = Vec::new();
+        let mut reader = mb.open_reader(1).unwrap();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, text.as_bytes());
+        assert!(mb.open_reader(2).is_err());
     }
 
     #[test]

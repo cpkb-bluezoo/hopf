@@ -318,6 +318,12 @@ impl Mailbox for MaildirMailbox {
         Ok(())
     }
 
+    fn open_reader(&mut self, message_number: u32) -> MailboxResult<crate::traits::MessageStream> {
+        let idx = self.seq_index(message_number)?;
+        // An open file stays readable when a flag change renames it.
+        Ok(Box::new(File::open(&self.messages[idx].path)?))
+    }
+
     fn unique_id(&self, message_number: u32) -> MailboxResult<String> {
         let idx = self.seq_index(message_number)?;
         Ok(self.messages[idx].filename.base.clone())

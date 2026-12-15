@@ -34,5 +34,5 @@ pub use search::{
 };
 pub use traits::{
     AppendGuard, Mailbox, MailboxAttribute, MailboxFactory, MailboxInfo, MailboxStatus,
-    MailboxStore, MessageDescriptor, MessageReadCallback,
+    MailboxStore, MessageDescriptor, MessageReadCallback, MessageStream,
 };

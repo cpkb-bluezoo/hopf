@@ -367,6 +367,20 @@ impl Mailbox for MboxMailbox {
         Ok(())
     }
 
+    fn open_reader(&mut self, message_number: u32) -> MailboxResult<crate::traits::MessageStream> {
+        let msg = self.msg(message_number)?;
+        if msg.session_deleted {
+            return Err(MailboxError::NotFound(format!("message {message_number}")));
+        }
+        let (start, end) = (msg.start, msg.end);
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(Box::new(hopf_core::FeedReader::new(
+            file.take(end.saturating_sub(start)),
+            MboxFromUnescaper::new(),
+        )))
+    }
+
     fn unique_id(&self, message_number: u32) -> MailboxResult<String> {
         Ok(self.msg(message_number)?.unique_id.clone())
     }
@@ -1049,6 +1063,16 @@ impl MboxFromEscaper {
     fn finish(&mut self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.pending);
         self.pending.clear();
+    }
+}
+
+impl hopf_core::Feed for MboxFromUnescaper {
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        MboxFromUnescaper::feed(self, input, out);
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        MboxFromUnescaper::finish(self, out);
     }
 }
 

@@ -73,6 +73,9 @@ pub struct MailboxStatus {
     pub highest_modseq: u64,
 }
 
+/// A message opened by [`Mailbox::open_reader`].
+pub type MessageStream = Box<dyn std::io::Read + Send>;
+
 /// Callback for a backend-driven streaming read — see [`Mailbox::read_message`].
 ///
 /// The backend owns the read loop and calls these synchronously, in order,
@@ -168,6 +171,17 @@ pub trait Mailbox: Send {
         message_number: u32,
         callback: &mut dyn MessageReadCallback,
     ) -> MailboxResult<()>;
+
+    /// Open `message_number` for reading, to be read from at the pace of
+    /// whoever has it. It returns the same bytes [`read_message`](Self::read_message)
+    /// gives, but the reader holds nothing of the mailbox: it can be read on
+    /// another thread, a block at a time, while the mailbox is used for
+    /// something else, and read only as fast as its output is taken. A
+    /// message that is then changed or expunged is read as it was when opened.
+    ///
+    /// Opening may block, and so may reading, so both belong on the storage
+    /// pool. Use it to send a message to a peer that may read slowly.
+    fn open_reader(&mut self, message_number: u32) -> MailboxResult<MessageStream>;
 
     /// Unique id string for sequence number.
     fn unique_id(&self, message_number: u32) -> MailboxResult<String>;

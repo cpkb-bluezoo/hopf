@@ -507,3 +507,102 @@ fn a_refresh_keeps_the_modification_sequences_this_session_has_made() {
     assert!(mb.modseq(2).unwrap() > highest, "sequences must not be reused");
     mb.close(false).unwrap();
 }
+
+/// A message of about 200 KiB, with body lines that mbox escapes and lines
+/// that run across the blocks a reader reads in.
+fn big_message() -> Vec<u8> {
+    let mut body = String::new();
+    for i in 0..4000 {
+        if i % 11 == 0 {
+            body.push_str(&format!(">From line {i} is escaped in an mbox file\r\n"));
+        } else {
+            body.push_str(&format!("line {i} {}\r\n", "x".repeat(40)));
+        }
+    }
+    sample_msg("big", &body)
+}
+
+fn read_by_pull(mb: &mut dyn Mailbox, n: u32, step: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut reader = mb.open_reader(n).unwrap();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; step];
+    loop {
+        let got = reader.read(&mut buf).unwrap();
+        if got == 0 {
+            return out;
+        }
+        out.extend_from_slice(&buf[..got]);
+    }
+}
+
+/// Collects what `read_message` pushes.
+#[derive(Default)]
+struct Pushed(Vec<u8>);
+
+impl hopf_mailbox::MessageReadCallback for Pushed {
+    fn message_content(&mut self, chunk: &[u8]) -> bool {
+        self.0.extend_from_slice(chunk);
+        true
+    }
+}
+
+fn pulled_matches_pushed(mb: &mut dyn Mailbox) {
+    let msg = big_message();
+    append_whole(mb, &msg, &BTreeSet::new(), None).unwrap();
+    append_whole(mb, &sample_msg("small", "a short one"), &BTreeSet::new(), None).unwrap();
+    for n in [1, 2] {
+        let mut pushed = Pushed::default();
+        mb.read_message(n, &mut pushed).unwrap();
+        for step in [1 << 20, 8192, 7, 1] {
+            // Reading a byte at a time is slow: it only has to prove the block edges.
+            if step == 1 && n == 1 {
+                continue;
+            }
+            assert_eq!(read_by_pull(mb, n, step), pushed.0, "message {n}, step {step}");
+        }
+    }
+}
+
+#[test]
+fn maildir_open_reader_gives_what_read_message_gives() {
+    let dir = tempdir().unwrap();
+    let mut store = MaildirFactory::new(dir.path()).create_store();
+    store.open("pull").unwrap();
+    let mut mb = store.open_mailbox("INBOX", false).unwrap();
+    pulled_matches_pushed(mb.as_mut());
+}
+
+#[test]
+fn mbox_open_reader_gives_what_read_message_gives() {
+    let dir = tempdir().unwrap();
+    let mut store = MboxFactory::new(dir.path()).create_store();
+    store.open("pull").unwrap();
+    let mut mb = store.open_mailbox("INBOX", false).unwrap();
+    pulled_matches_pushed(mb.as_mut());
+}
+
+/// A reader holds nothing of the mailbox: a flag change that renames the
+/// Maildir file, and an expunge, leave it reading the message it opened.
+#[test]
+fn a_reader_outlives_changes_to_its_message() {
+    use std::io::Read;
+    let dir = tempdir().unwrap();
+    let mut store = MaildirFactory::new(dir.path()).create_store();
+    store.open("pull").unwrap();
+    let mut mb = store.open_mailbox("INBOX", false).unwrap();
+    let msg = big_message();
+    append_whole(mb.as_mut(), &msg, &BTreeSet::new(), None).unwrap();
+    let mut reader = mb.open_reader(1).unwrap();
+    let mut first = vec![0u8; 1000];
+    reader.read_exact(&mut first).unwrap();
+    let mut flags = BTreeSet::new();
+    flags.insert(Flag::Seen);
+    mb.set_flags(1, &flags, true).unwrap();
+    mb.mark_deleted(1).unwrap();
+    mb.expunge().unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    first.extend_from_slice(&rest);
+    assert_eq!(first, msg);
+}
