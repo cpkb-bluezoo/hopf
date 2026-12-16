@@ -325,6 +325,35 @@ fn an_append_before_login_is_refused_and_nothing_is_spooled() {
     assert!(status(&s.run("y NOOP\r\n"), "y").starts_with("y OK "));
 }
 
+/// A client that goes away half way through an APPEND literal must not leave
+/// its spool file behind.
+#[test]
+fn a_half_received_append_leaves_no_spool_file() {
+    let mut s = Session::new();
+    s.login();
+    s.run("x APPEND INBOX {100}\r\nhalf a mess");
+    let spool = Arc::clone(&s.handler.append_spool);
+    let started = std::time::Instant::now();
+    while {
+        let g = spool.lock().unwrap();
+        g.draining || !g.queue.is_empty()
+    } {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "the literal was never written");
+        s.pump();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let path = spool.lock().unwrap().path.as_deref().map(std::path::Path::to_path_buf).unwrap();
+    assert!(path.exists());
+    drop(spool);
+    drop(s);
+    let gone = (0..400).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        !path.exists()
+    });
+    let _ = std::fs::remove_file(&path);
+    assert!(gone, "the spool file was left behind");
+}
+
 /// Three messages: from Alice (seen, subject "alpha"), Bob ("beta"), Carol ("gamma").
 fn three() -> Session {
     let a = message("alpha", "Alice <a@x.org>", "u@x.org", ALICE, "the quick brown fox\r\n");

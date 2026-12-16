@@ -18,7 +18,7 @@ use crate::server::handler::{
     ResetState, SmtpClientConnected, SmtpConnectionMetadata, SmtpHandlerFactory,
 };
 use crate::server::pipeline::SmtpPipeline;
-use crate::server::spool::{SpoolPipeline, SpoolPipelineHandle};
+use crate::server::spool::{SpoolFile, SpoolPipeline, SpoolPipelineHandle};
 
 use super::engine::{RelayEngine, RelayOptions};
 use super::queue::{QueuedMessage, QueuedRecipient, RelayQueue};
@@ -296,24 +296,24 @@ impl MessageDataHandler for SimpleRelayHandler {
     fn message_content(&mut self, _chunk: &[u8]) {}
 
     fn message_complete(&mut self, state: &mut dyn MessageEndState) {
-        let (spool_path, spool_error) = self
+        let (spool, spool_error) = self
             .spool
             .as_ref()
             .map(|p| {
                 let g = p.lock().unwrap();
-                (g.path(), g.error())
+                (g.take_file(), g.error())
             })
             .unwrap_or((None, None));
 
         let Some(engine) = self.engine.clone() else {
-            remove_spool(&self.runtime, self.control_handle(), spool_path);
+            remove_spool(&self.runtime, self.control_handle(), spool);
             state.reject_message_temporary("relay queue unavailable", Box::new(self.clone()));
             self.reset_transaction();
             return;
         };
 
         if let Some(err) = spool_error {
-            remove_spool(&self.runtime, self.control_handle(), spool_path);
+            remove_spool(&self.runtime, self.control_handle(), spool);
             state.reject_message_temporary(&format!("could not stage message: {err}"), Box::new(self.clone()));
             self.reset_transaction();
             return;
@@ -329,7 +329,7 @@ impl MessageDataHandler for SimpleRelayHandler {
                     self.sender.as_ref().map(EmailAddress::address),
                     self.delivery.clone(),
                     self.recipients.iter().map(|(r, p)| (r.address(), p.clone())).collect(),
-                    spool_path,
+                    spool,
                     "DELIVERBY deadline exceeded before relay",
                 );
                 state.reject_message_temporary("DELIVERBY deadline exceeded", Box::new(self.clone()));
@@ -362,7 +362,7 @@ impl MessageDataHandler for SimpleRelayHandler {
         engine.submit(
             self.control_handle(),
             message,
-            spool_path,
+            spool,
             Box::new(move |queued| {
                 if queued {
                     deferred.accept(Some(&id));
@@ -380,14 +380,14 @@ impl MessageDataHandler for SimpleRelayHandler {
 
 /// Remove a spool file off the reactor thread, fire-and-forget (issue #184) -
 /// cleanup nothing else waits on.
-fn remove_spool(runtime: &Runtime, handle: ConnHandle, path: Option<std::path::PathBuf>) {
-    let Some(path) = path else {
+fn remove_spool(runtime: &Runtime, handle: ConnHandle, spool: Option<SpoolFile>) {
+    let Some(spool) = spool else {
         return;
     };
     runtime.storage().submit_on(
         handle,
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let _ = std::fs::remove_file(path);
+            drop(spool);
             Ok(())
         },
         |_: Result<(), StorageError>| {},

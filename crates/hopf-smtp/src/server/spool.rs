@@ -27,7 +27,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,13 +43,39 @@ use crate::server::pipeline::SmtpPipeline;
 const BACKLOG_HIGH: usize = 256 * 1024;
 const BACKLOG_LOW: usize = 64 * 1024;
 
+/// A spool file, removed when this is dropped unless it has been moved away by
+/// then. Whoever is to read the message holds it until they have.
+#[derive(Debug)]
+pub(crate) struct SpoolFile(PathBuf);
+
+impl SpoolFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl std::ops::Deref for SpoolFile {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Shared, mutex-guarded spool state — separate from [`SpoolPipeline`]
 /// itself so the storage-pool write callback (which only ever gets a
 /// cloned `Arc`, never `&mut SpoolPipeline`) can safely reach it.
 #[derive(Default)]
 struct SpoolState {
     file: Option<File>,
-    path: Option<PathBuf>,
+    /// The file, until it is taken over. A client that goes away mid-message
+    /// drops the state with it.
+    path: Option<SpoolFile>,
     error: Option<String>,
     queue: VecDeque<Vec<u8>>,
     /// Bytes waiting in `queue`.
@@ -83,9 +109,15 @@ impl SpoolPipeline {
         }
     }
 
-    /// The spool file path, once content has started arriving.
-    pub(crate) fn path(&self) -> Option<PathBuf> {
-        self.state.lock().unwrap().path.clone()
+    /// Hand over the spool file, if content has arrived: it is the caller's
+    /// from now on, and outlives this pipeline for as long as they keep it.
+    pub(crate) fn take_file(&self) -> Option<SpoolFile> {
+        self.state.lock().unwrap().path.take()
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap().path.as_deref().map(Path::to_path_buf)
     }
 
     /// The first write error, if any (subsequent writes are dropped silently
@@ -107,12 +139,12 @@ fn write_chunk(state: &Mutex<SpoolState>, chunk: &[u8]) -> std::io::Result<()> {
         None => {
             let path = unique_spool_path();
             let file = File::create(&path)?;
+            let spool = SpoolFile::new(path);
             let mut g = state.lock().unwrap();
             if g.discarded {
-                drop(g);
-                return std::fs::remove_file(path);
+                return Ok(());
             }
-            g.path = Some(path);
+            g.path = Some(spool);
             file
         }
     };
@@ -227,11 +259,9 @@ impl SmtpPipeline for SpoolPipeline {
             self.handle.with_endpoint(|ep| ep.resume_read());
         }
         g.file = None;
-        let path = g.path.take();
+        let spool = g.path.take();
         drop(g);
-        if let Some(p) = path {
-            let _ = std::fs::remove_file(p);
-        }
+        drop(spool);
     }
 
     fn is_pending(&self) -> bool {
@@ -428,5 +458,44 @@ mod tests {
         assert_eq!(disk.read(&mut [0; 16]).unwrap(), 0);
         assert!(!pipeline.is_pending());
         assert!(pipeline.error().is_none());
+    }
+    /// A client that goes away half way through DATA takes its handler, and
+    /// with it the pipeline, away with it: the spool file must go too.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_half_received_message_leaves_no_spool_file() {
+        let (rt, handle) = test_runtime_and_handle();
+        let mut pipeline = SpoolPipeline::new(rt, handle);
+        assert!(pipeline.message_content(b"half a mess"));
+        wait_drained(&pipeline, 2000);
+        let path = pipeline.path().unwrap();
+        assert!(path.exists());
+        drop(pipeline);
+        for _ in 0..400 {
+            if !path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        panic!("the spool file was left behind");
+    }
+
+    /// A delivery can still be under way when the client has gone: the file is
+    /// the delivery's from the moment it takes it.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_spool_file_taken_over_outlives_its_pipeline() {
+        let (rt, handle) = test_runtime_and_handle();
+        let mut pipeline = SpoolPipeline::new(rt, handle);
+        assert!(pipeline.message_content(b"a whole message"));
+        wait_drained(&pipeline, 2000);
+        let spool = pipeline.take_file().unwrap();
+        pipeline.reset();
+        drop(pipeline);
+        assert_eq!(std::fs::read(&*spool).unwrap(), b"a whole message");
+        let path = spool.to_path_buf();
+        drop(spool);
+        assert!(!path.exists());
     }
 }

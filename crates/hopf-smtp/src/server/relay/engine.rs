@@ -34,6 +34,7 @@ use rmimeparser::EmailAddress;
 use crate::client::{
     smtp_retry_policy, MailFromParams, SmtpClient, SmtpClientTimeouts, SmtpSend, SmtpSendOutcome,
 };
+use crate::server::spool::SpoolFile;
 use crate::server::delivery::{DeliveryRequirements, DsnRecipientParams};
 use crate::server::dsn::{orcpt_field, DeliveryStatusNotification, DsnAction, DsnOriginal, DsnRecipientReport};
 
@@ -396,7 +397,7 @@ impl RelayEngine {
         self: &Arc<Self>,
         handle: ConnHandle,
         message: QueuedMessage,
-        spool: Option<PathBuf>,
+        spool: Option<SpoolFile>,
         done: Done,
     ) {
         let engine = Arc::clone(self);
@@ -405,8 +406,9 @@ impl RelayEngine {
         self.runtime.storage().submit_on(
             handle,
             move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                // Whatever is not moved into the queue goes with `spool`.
                 let content = match &spool {
-                    Some(path) => path.clone(),
+                    Some(path) => path.to_path_buf(),
                     None => {
                         let empty = job_engine.queue.dir().join(format!("{}.empty.tmp", message.id));
                         std::fs::write(&empty, b"")?;
@@ -440,7 +442,7 @@ impl RelayEngine {
         sender: Option<String>,
         delivery: DeliveryRequirements,
         recipients: Vec<(String, DsnRecipientParams)>,
-        spool: Option<PathBuf>,
+        spool: Option<SpoolFile>,
         diagnostic: &str,
     ) {
         let engine = Arc::clone(self);
@@ -449,14 +451,12 @@ impl RelayEngine {
         self.runtime.storage().submit_on(
             handle,
             move || -> Result<Option<QueuedMessage>, Box<dyn std::error::Error + Send + Sync>> {
-                let original = spool.clone().map(DsnOriginal::File).unwrap_or_default();
+                let original = spool.as_deref().map(|p| DsnOriginal::File(p.to_path_buf())).unwrap_or_default();
                 let notice = match &sender {
                     Some(sender) if !reports.is_empty() => job_engine.enqueue_dsn(sender, &delivery, reports, original),
                     _ => Ok(None),
                 };
-                if let Some(path) = &spool {
-                    let _ = std::fs::remove_file(path);
-                }
+                drop(spool);
                 Ok(notice?)
             },
             move |result| match result {

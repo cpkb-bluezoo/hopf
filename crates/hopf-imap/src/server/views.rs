@@ -707,7 +707,7 @@ pub(crate) struct AppendView<'a> {
     /// streamed into the mailbox's append triad in bounded chunks rather
     /// than held whole in memory. Always `Some` for a valid APPEND, even a
     /// zero-length one (an empty spool file).
-    pub body_path: Option<std::path::PathBuf>,
+    pub body_path: Option<crate::server::control::SpoolFile>,
     #[allow(dead_code)]
     pub flags: BTreeSet<Flag>,
     /// The keywords (`$Forwarded`, ...) the client gave: the handler's
@@ -788,9 +788,7 @@ impl AppendState for AppendView<'_> {
                         Ok((uv, uid))
                     }
                 })();
-                if let Some(path) = &body_path {
-                    let _ = std::fs::remove_file(path);
-                }
+                drop(body_path);
                 let uid = result?;
                 Ok(format!("[{}] APPEND completed", format_appenduid(uid.0, uid.1)).into_bytes())
             },
@@ -816,9 +814,7 @@ impl AppendState for AppendView<'_> {
     }
 
     fn no(&mut self, message: &str, handler: Box<dyn AuthenticatedHandler>) {
-        if let Some(path) = self.body_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
+        self.body_path = None;
         *self.authenticated = Some(handler);
         self.endpoint.send(&tagged_no(self.tag, message));
     }

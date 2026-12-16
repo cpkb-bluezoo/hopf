@@ -57,7 +57,9 @@ pub(crate) fn unique_spool_path() -> PathBuf {
 #[derive(Default)]
 struct SpoolWriteState {
     file: Option<File>,
-    path: Option<PathBuf>,
+    /// Removed once nothing holds it: a delivery, the retained store, or this
+    /// state, which a publisher that goes away mid-payload drops.
+    path: Option<SpoolHandle>,
     bytes_written: u64,
     /// Set once a write fails — subsequent chunks are dropped and deferred/
     /// retained delivery for this publish is simply skipped in `finish`.
@@ -83,14 +85,20 @@ struct SpoolWriteState {
 /// The connection thread takes the lock for every chunk of the payload, so it
 /// is held only to take the file and to put it back, never while the disk is
 /// at work. `draining` keeps this the only writer.
-fn write_chunk(state: &Mutex<SpoolWriteState>, chunk: &[u8]) -> std::io::Result<()> {
+fn write_chunk(
+    state: &Mutex<SpoolWriteState>,
+    chunk: &[u8],
+    runtime: &Arc<Runtime>,
+    handle: &ConnHandle,
+) -> std::io::Result<()> {
     let taken = state.lock().unwrap().file.take();
     let mut file = match taken {
         Some(file) => file,
         None => {
             let path = unique_spool_path();
             let file = File::create(&path)?;
-            state.lock().unwrap().path = Some(path);
+            let spool = SpoolHandle::new(path, Arc::clone(runtime), handle.clone());
+            state.lock().unwrap().path = Some(spool);
             file
         }
     };
@@ -125,10 +133,12 @@ fn drain_next_publish_chunk(state: Arc<Mutex<SpoolWriteState>>, runtime: Arc<Run
     let cb_state = Arc::clone(&state);
     let cb_runtime = Arc::clone(&runtime);
     let cb_handle = handle.clone();
+    let op_runtime = Arc::clone(&runtime);
+    let op_handle = handle.clone();
     runtime.storage().submit_on(
         handle,
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            write_chunk(&op_state, &chunk)?;
+            write_chunk(&op_state, &chunk, &op_runtime, &op_handle)?;
             Ok(())
         },
         move |result: Result<(), StorageError>| {
@@ -250,7 +260,7 @@ impl PendingPublish {
     /// from the spool if one was opened. Must only be called once
     /// [`Self::is_ready`] is `true`.
     pub(crate) fn finish(self, broker: &BrokerState) {
-        let PendingPublish { header, mut fanout, spool_state, runtime, handle, .. } = self;
+        let PendingPublish { header, mut fanout, spool_state, runtime, .. } = self;
         fanout.complete();
         if header.retain || fanout.has_deferred() {
             let (path, bytes_written, error) = match &spool_state {
@@ -264,8 +274,7 @@ impl PendingPublish {
                 None
             } else {
                 path.filter(|_| bytes_written > 0)
-            }
-            .map(|p| SpoolHandle::new(p, Arc::clone(&runtime), handle));
+            };
             broker.deliver_deferred(
                 &fanout,
                 &header.topic,
@@ -367,9 +376,10 @@ pub(crate) fn publish_whole(
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let path = unique_spool_path();
             let mut f = File::create(&path)?;
+            // Owned before it is written, so that a failed write leaves nothing.
+            let sh = SpoolHandle::new(path, Arc::clone(&runtime_for_op), handle_for_op.clone());
             f.write_all(&payload)?;
             drop(f);
-            let sh = SpoolHandle::new(path, Arc::clone(&runtime_for_op), handle_for_op.clone());
             broker.deliver_deferred(
                 &fanout,
                 &topic_owned,
@@ -656,5 +666,25 @@ mod tests {
 
         assert!(state.try_lock().is_ok(), "the lock is held across the write");
         disk.read_exact(&mut vec![0; CHUNK - 1]).unwrap();
+    }
+    /// A publisher that goes away mid-payload must not leave its spool file
+    /// behind.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn an_abandoned_publish_leaves_no_spool_file() {
+        let (rt, handle) = test_runtime_and_handle();
+        let broker = BrokerState::new();
+        let (publisher, _, _) = broker.register(
+            "pub", ProtocolVersion::V311, UNLIMITED_RECEIVE_MAXIMUM, true, handle.clone(),
+        );
+        let mut pending = PendingPublish::begin(&broker, publisher, retained_header("t/a", 100), rt, handle);
+        pending.feed(b"half a mess");
+        assert!(wait_for(|| pending.is_ready(), 2000));
+        let path = pending.spool_state.as_ref().unwrap().lock().unwrap().path.as_ref().unwrap().path().to_path_buf();
+        assert!(path.exists());
+        drop(pending);
+        let gone = wait_for(|| !path.exists(), 2000);
+        let _ = std::fs::remove_file(&path);
+        assert!(gone, "the spool file was left behind");
     }
 }

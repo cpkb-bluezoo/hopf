@@ -184,7 +184,7 @@ pub struct ImapControlHandler {
     /// The spool path of the APPEND being run, ready for `cmd_append` to
     /// stream from — `None` path with no error means a zero-length (`{0}`)
     /// literal.
-    pending_append_path: Option<std::path::PathBuf>,
+    pending_append_path: Option<SpoolFile>,
     pending_open: Arc<Mutex<Option<PendingOpen>>>,
     /// Per-session ENABLE set.
     enabled: EnabledExtensions,
@@ -1465,15 +1465,11 @@ impl ImapControlHandler {
         if !self.require_auth(endpoint, &tag) {
             // Refused (a pipelined login failed): the body spooled for it goes too.
             self.pending_append_error = None;
-            if let Some(path) = self.pending_append_path.take() {
-                let _ = std::fs::remove_file(path);
-            }
+            self.pending_append_path = None;
             return;
         }
         if let Some(err) = self.pending_append_error.take() {
-            if let Some(path) = self.pending_append_path.take() {
-                let _ = std::fs::remove_file(path);
-            }
+            self.pending_append_path = None;
             self.send(endpoint, tagged_no(&tag, &format!("Could not stage message: {err}")));
             return;
         }
@@ -2004,12 +2000,31 @@ struct QueuedCommand {
 const APPEND_BACKLOG_HIGH: usize = 256 * 1024;
 const APPEND_BACKLOG_LOW: usize = 64 * 1024;
 
+/// A spool file, removed when this is dropped. It passes from the spool that
+/// is being written, to the command waiting for it, to the job that reads it,
+/// and goes with whichever of them is let go of.
+#[derive(Debug)]
+pub(crate) struct SpoolFile(std::path::PathBuf);
+
+impl std::ops::Deref for SpoolFile {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Shared, mutex-guarded APPEND literal spool state (issue #185) — see
 /// `ImapControlHandler::append_spool`.
 #[derive(Default)]
 struct AppendSpoolState {
     file: Option<std::fs::File>,
-    path: Option<std::path::PathBuf>,
+    path: Option<SpoolFile>,
     error: Option<String>,
     queue: VecDeque<Vec<u8>>,
     /// Bytes waiting in `queue`.
@@ -2036,7 +2051,7 @@ fn write_append_chunk(state: &Mutex<AppendSpoolState>, chunk: &[u8]) -> std::io:
         None => {
             let path = unique_append_spool_path();
             let file = std::fs::File::create(&path)?;
-            state.lock().unwrap().path = Some(path);
+            state.lock().unwrap().path = Some(SpoolFile(path));
             file
         }
     };
@@ -2309,7 +2324,8 @@ mod append_offload_tests {
         h.take_append_spool(&spool);
         let path = h
             .pending_append_path
-            .clone()
+            .as_deref()
+            .map(std::path::Path::to_path_buf)
             .expect("spool file created");
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -2367,9 +2383,6 @@ mod append_offload_tests {
             ),
             "the APPEND and the command behind it must both run once the body is on disk"
         );
-        if let Some(path) = h.pending_append_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
     }
 }
 

@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use hopf_core::{ConnHandle, Runtime, StorageError};
@@ -23,7 +23,7 @@ use crate::server::handler::{
     ResetState, SmtpClientConnected, SmtpConnectionMetadata, SmtpHandlerFactory,
 };
 use crate::server::pipeline::SmtpPipeline;
-use crate::server::spool::{SpoolPipeline, SpoolPipelineHandle};
+use crate::server::spool::{SpoolFile, SpoolPipeline, SpoolPipelineHandle};
 
 /// Factory for [`LocalDeliveryHandler`].
 pub struct LocalDeliveryHandlerFactory {
@@ -242,19 +242,16 @@ impl MessageDataHandler for LocalDeliveryHandler {
     fn message_content(&mut self, _chunk: &[u8]) {}
 
     fn message_complete(&mut self, state: &mut dyn MessageEndState) {
-        let (spool_path, spool_error) = self
+        let (spool, spool_error) = self
             .spool
             .as_ref()
             .map(|p| {
                 let g = p.lock().unwrap();
-                (g.path(), g.error())
+                (g.take_file(), g.error())
             })
             .unwrap_or((None, None));
 
         if let Some(err) = spool_error {
-            if let Some(path) = &spool_path {
-                let _ = std::fs::remove_file(path);
-            }
             state.reject_message_temporary(
                 &format!("could not stage message: {err}"),
                 Box::new(self.clone()),
@@ -265,9 +262,6 @@ impl MessageDataHandler for LocalDeliveryHandler {
 
         if let Some(by) = &self.delivery.deliver_by {
             if by.deadline <= std::time::SystemTime::now() {
-                if let Some(path) = &spool_path {
-                    let _ = std::fs::remove_file(path);
-                }
                 state.reject_message_temporary(
                     "DELIVERBY deadline exceeded",
                     Box::new(self.clone()),
@@ -299,7 +293,7 @@ impl MessageDataHandler for LocalDeliveryHandler {
                 deliver_spooled(
                     factory.as_ref(),
                     &recipients,
-                    spool_path.as_deref(),
+                    spool.as_deref(),
                     &extra_header_lines,
                     sender.as_ref(),
                     &delivery,
@@ -434,29 +428,17 @@ fn deliver_spooled(
     }
 }
 
-/// A notification written to a file, which is removed when this is dropped.
-struct DsnFile(PathBuf);
-
-impl DsnFile {
-    /// Render `dsn` to a new file as it is read, so that a message returned
-    /// in full is never held in memory. `None` if there is nothing to send.
-    fn render(dsn: &DeliveryStatusNotification) -> Option<Self> {
-        let path = crate::server::spool::unique_spool_path();
-        let file = Self(path);
-        let written = (|| -> std::io::Result<bool> {
-            let mut out = std::io::BufWriter::new(File::create(&file.0)?);
-            let rendered = dsn.render_to(&mut out)?;
-            std::io::Write::flush(&mut out)?;
-            Ok(rendered)
-        })();
-        matches!(written, Ok(true)).then_some(file)
-    }
-}
-
-impl Drop for DsnFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// Render `dsn` to a new file as it is read, so that a message returned in
+/// full is never held in memory. `None` if there is nothing to send.
+fn render_dsn(dsn: &DeliveryStatusNotification) -> Option<SpoolFile> {
+    let file = SpoolFile::new(crate::server::spool::unique_spool_path());
+    let written = (|| -> std::io::Result<bool> {
+        let mut out = std::io::BufWriter::new(File::create(&*file)?);
+        let rendered = dsn.render_to(&mut out)?;
+        std::io::Write::flush(&mut out)?;
+        Ok(rendered)
+    })();
+    matches!(written, Ok(true)).then_some(file)
 }
 
 /// Deliver a DSN: local reverse-path → APPEND; otherwise MX relay.
@@ -469,7 +451,7 @@ fn deliver_dsn_to_reverse_path(
     runtime: &Arc<Runtime>,
     require_tls: bool,
 ) {
-    let Some(message) = DsnFile::render(dsn) else {
+    let Some(message) = render_dsn(dsn) else {
         return;
     };
     if let Some(username) = local_recipient_username(
@@ -477,7 +459,7 @@ fn deliver_dsn_to_reverse_path(
         reverse_path.domain(),
         local_domain,
     ) {
-        let _ = deliver_to_mailbox_streaming(factory, &username, Some(&message.0), &BTreeSet::new(), &[]);
+        let _ = deliver_to_mailbox_streaming(factory, &username, Some(&message), &BTreeSet::new(), &[]);
         return;
     }
 
@@ -495,7 +477,7 @@ fn deliver_dsn_to_reverse_path(
 }
 
 fn send_local_dsn_via_mx(
-    message: DsnFile,
+    message: SpoolFile,
     reverse_path: &EmailAddress,
     hostname: &str,
     dns: &Arc<DnsResolver>,
@@ -534,7 +516,7 @@ fn send_local_dsn_via_mx(
                     };
                     let timeouts = SmtpClientTimeouts::default();
                     // The file goes when the send is over, or dropped.
-                    let path = message.0.clone();
+                    let path = message.to_path_buf();
                     let mut send = SmtpSend::new(hostname)
                         .mail_from("")
                         .rcpt_to(to)
