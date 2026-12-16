@@ -315,6 +315,11 @@ impl DataBridge {
         }
     }
 
+    /// Whether the data connection numbered `seq` is the newest one.
+    fn is_current(&self, seq: u64) -> bool {
+        self.inner.lock().unwrap().data_seq == seq
+    }
+
     /// The source of the transfer on the data connection has been sent, or
     /// cannot be read.
     fn outbound_ended(&self, ok: bool, bytes: u64) {
@@ -460,6 +465,11 @@ impl DataBridge {
     }
 }
 
+/// An upload is not read while more than this many octets wait to be written,
+/// and is read again when the writes have caught up to `STOR_BACKLOG_LOW`.
+const STOR_BACKLOG_HIGH: usize = 256 * 1024;
+const STOR_BACKLOG_LOW: usize = 64 * 1024;
+
 /// Ordered, offloaded write queue for one STOR/APPE/STOU upload (issue
 /// #224) — `FtpDataHandler::receive` only ever enqueues; the actual
 /// `Write::write_all` calls run on the storage pool, one chunk at a time,
@@ -468,6 +478,8 @@ impl DataBridge {
 /// its own) — mirrors `hopf_mqtt::server::publish_spool`'s
 /// `SpoolWriteState`/`drain_next_publish_chunk`.
 struct StorWriteState {
+    /// Taken out by the job that is writing, so that the lock is never held
+    /// while the disk is busy.
     writer: Option<Box<dyn Write + Send>>,
     /// NVFS path / observer, duplicated from `FtpDataHandler` so the
     /// storage-pool completion callback (which only ever gets a cloned
@@ -476,6 +488,10 @@ struct StorWriteState {
     path: String,
     observer: Option<Arc<dyn TransferObserver>>,
     queue: VecDeque<Vec<u8>>,
+    /// Octets received and not yet written.
+    queued: usize,
+    /// The data connection is not being read, as too much is waiting.
+    paused: bool,
     /// One write in flight at a time — set while a chunk is submitted to
     /// the storage pool, cleared once its callback lands and the queue is
     /// empty.
@@ -493,15 +509,19 @@ struct StorWriteState {
 
 /// Queue `chunk` for `state`, kicking off the drain if nothing else is
 /// already in flight. A no-op once `state` has latched an error, or for
-/// an empty chunk (nothing to write).
-fn enqueue_stor_chunk(state: &Arc<Mutex<StorWriteState>>, storage: &Arc<StorageExecutor>, handle: &ConnHandle, chunk: Vec<u8>) {
+/// an empty chunk (nothing to write). Returns whether so much is now waiting
+/// to be written that the connection should not be read until it has been.
+fn enqueue_stor_chunk(state: &Arc<Mutex<StorWriteState>>, storage: &Arc<StorageExecutor>, handle: &ConnHandle, chunk: Vec<u8>) -> bool {
     if chunk.is_empty() {
-        return;
+        return false;
     }
     let mut g = state.lock().unwrap();
     if g.error {
-        return;
+        return false;
     }
+    g.queued += chunk.len();
+    let pause = g.queued > STOR_BACKLOG_HIGH;
+    g.paused |= pause;
     g.queue.push_back(chunk);
     let should_start = !g.draining;
     if should_start {
@@ -511,6 +531,7 @@ fn enqueue_stor_chunk(state: &Arc<Mutex<StorWriteState>>, storage: &Arc<StorageE
     if should_start {
         drain_next_stor_chunk(Arc::clone(state), Arc::clone(storage), handle.clone());
     }
+    pause
 }
 
 /// Drain the next queued chunk (if any) by submitting its write to the
@@ -524,7 +545,14 @@ fn drain_next_stor_chunk(state: Arc<Mutex<StorWriteState>>, storage: Arc<Storage
         let mut g = state.lock().unwrap();
         if g.error {
             g.queue.clear();
+            g.queued = 0;
+            g.writer = None;
             g.draining = false;
+            // Nothing more will be written: what still arrives is dropped, so
+            // the connection is read to its end.
+            if std::mem::take(&mut g.paused) {
+                handle.with_endpoint(|ep| ep.resume_read());
+            }
             if let Some(cb) = g.on_drained.take() {
                 let bytes = g.bytes_written;
                 drop(g);
@@ -552,20 +580,25 @@ fn drain_next_stor_chunk(state: Arc<Mutex<StorWriteState>>, storage: Arc<Storage
     storage.submit_on(
         handle,
         move || -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-            let mut g = op_state.lock().unwrap();
-            let w = g.writer.as_mut().ok_or("writer already closed")?;
-            w.write_all(&chunk)?;
+            let mut w = op_state.lock().unwrap().writer.take().ok_or("writer already closed")?;
             // Flushed after every chunk (not just the last) — simpler than
             // a separate final flush job, and correct for any writer
             // (buffered or not): `std::fs::File::flush` is a no-op, so
             // this costs nothing for the common case.
-            w.flush()?;
+            let written = w.write_all(&chunk).and_then(|()| w.flush());
+            op_state.lock().unwrap().writer = Some(w);
+            written?;
             Ok(chunk)
         },
         move |result: Result<Vec<u8>, StorageError>| {
             match result {
                 Ok(chunk) => {
                     let mut g = cb_state.lock().unwrap();
+                    g.queued = g.queued.saturating_sub(chunk.len());
+                    if g.paused && g.queued <= STOR_BACKLOG_LOW {
+                        g.paused = false;
+                        cb_handle.with_endpoint(|ep| ep.resume_read());
+                    }
                     g.bytes_written += chunk.len() as u64;
                     if let Some(obs) = &g.observer {
                         obs.transfer_progress(&g.path, true, &chunk, g.bytes_written);
@@ -672,6 +705,8 @@ impl FtpDataHandler {
                     path: t.path,
                     observer: t.observer,
                     queue: VecDeque::new(),
+                    queued: 0,
+                    paused: false,
                     draining: false,
                     error: false,
                     bytes_written: 0,
@@ -719,17 +754,22 @@ impl ProtocolHandler for FtpDataHandler {
         }
     }
 
-    fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+    fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
         hopf_core::with_slice(buf, |data| {
             self.take_stor();
             if let Some(state) = &self.stor_state {
                 let handle = self.data_handle.clone().expect("receive() only runs after arm()");
-                if self.stor_ascii {
+                let chunk = if self.stor_ascii {
                     let mut out = Vec::with_capacity(data.len());
                     self.stor_denorm.feed(data, &mut out);
-                    enqueue_stor_chunk(state, &self.storage, &handle, out);
+                    out
                 } else {
-                    enqueue_stor_chunk(state, &self.storage, &handle, data.to_vec());
+                    data.to_vec()
+                };
+                // A client that sends faster than the disk writes is held back
+                // by flow control, not by memory.
+                if enqueue_stor_chunk(state, &self.storage, &handle, chunk) {
+                    endpoint.pause_read();
                 }
             }
             *data = &[];
@@ -738,6 +778,11 @@ impl ProtocolHandler for FtpDataHandler {
 
     fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {
         let seq = self.seq;
+        // An upload queued after this connection opened, on which nothing has
+        // arrived: an empty file.
+        if self.armed && self.bridge.is_current(seq) {
+            self.take_stor();
+        }
         let Some(state) = self.stor_state.take() else {
             self.bridge.on_data_closed(seq);
             return;
@@ -1062,5 +1107,165 @@ mod tests {
         let (total, success) = observer.completed.lock().unwrap().unwrap();
         assert!(!success, "a real write failure must be reported as failure, not silently as success");
         assert_eq!(total, "first chunk ok".len() as u64, "reported total must reflect only what actually landed");
+    }
+}
+
+#[cfg(test)]
+mod stor_tests {
+    use super::*;
+    use hopf_core::storage::StorageConfig;
+    use hopf_core::testing::Peer;
+    use std::sync::Condvar;
+
+    /// A file that takes nothing until it is opened, like a disk that is
+    /// slower than the network.
+    #[derive(Clone, Default)]
+    struct Disk {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        written: Arc<Mutex<usize>>,
+        fails: bool,
+    }
+
+    impl Disk {
+        fn open(&self) {
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
+        }
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            // Not for ever: a connection thread that waits for this write
+            // would otherwise hang the test instead of failing it.
+            let (open, _) = self
+                .open
+                .1
+                .wait_timeout_while(self.open.0.lock().unwrap(), std::time::Duration::from_secs(10), |open| !*open)
+                .unwrap();
+            if !*open {
+                return Err(std::io::Error::other("the disk was never opened"));
+            }
+            if self.fails {
+                return Err(std::io::Error::other("disk full"));
+            }
+            *self.written.lock().unwrap() += data.len();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Opens the disk when a test ends, however it ends, so that no storage
+    /// thread is left waiting for it.
+    struct OpenAtEnd(Disk);
+
+    impl Drop for OpenAtEnd {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// What the observer was told at the end: octets and success.
+    #[derive(Default)]
+    struct Ended(Mutex<Option<(u64, bool)>>);
+
+    impl TransferObserver for Ended {
+        fn transfer_completed(&self, _path: &str, _upload: bool, total: u64, success: bool) {
+            *self.0.lock().unwrap() = Some((total, success));
+        }
+    }
+
+    fn upload(disk: &Disk, ended: &Arc<Ended>) -> StorTransfer {
+        StorTransfer {
+            ascii: false,
+            path: "/up".into(),
+            writer: Box::new(disk.clone()),
+            observer: Some(Arc::clone(ended) as Arc<dyn TransferObserver>),
+            quota: None,
+            telemetry: None,
+        }
+    }
+
+    fn bridge() -> Arc<DataBridge> {
+        DataBridge::new(
+            Arc::new(StorageExecutor::new(StorageConfig::default())),
+            FtpServerMetrics::shared(),
+        )
+    }
+
+    fn data_connection(bridge: &Arc<DataBridge>) -> Peer<FtpDataHandler> {
+        let handler = FtpDataHandler::new(Arc::clone(bridge), false, "127.0.0.1".parse().unwrap());
+        Peer::connect(handler, |h| {
+            h.stor_state.as_ref().is_some_and(|s| s.lock().unwrap().draining)
+        })
+    }
+
+    /// Waits for what the storage pool is doing to come back.
+    fn settle(peer: &mut Peer<FtpDataHandler>, done: impl Fn(&mut Peer<FtpDataHandler>) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(peer) {
+            assert!(std::time::Instant::now() < deadline, "the storage pool never answered");
+            std::thread::yield_now();
+            peer.pump();
+        }
+    }
+
+    fn send_blocks(peer: &mut Peer<FtpDataHandler>, blocks: usize) {
+        for _ in 0..blocks {
+            peer.write_and_receive_once(&[b'u'; 64 * 1024]);
+        }
+    }
+
+    #[test]
+    fn an_upload_that_outruns_the_disk_is_held_back() {
+        let (bridge, disk, ended) = (bridge(), Disk::default(), Arc::new(Ended::default()));
+        bridge.queue_stor(upload(&disk, &ended));
+        let mut peer = data_connection(&bridge);
+        let _open = OpenAtEnd(disk.clone());
+
+        send_blocks(&mut peer, 4);
+        assert!(!peer.is_read_paused(), "a small backlog is taken as it comes");
+        send_blocks(&mut peer, 1);
+        assert!(peer.is_read_paused(), "more than 256 KiB waiting must hold the client back");
+
+        disk.open();
+        settle(&mut peer, |p| !p.is_read_paused());
+        peer.disconnect();
+        settle(&mut peer, |_| ended.0.lock().unwrap().is_some());
+        assert_eq!(*ended.0.lock().unwrap(), Some((5 * 64 * 1024, true)));
+        assert_eq!(*disk.written.lock().unwrap(), 5 * 64 * 1024);
+    }
+
+    #[test]
+    fn a_disk_that_fails_lets_the_client_go_on() {
+        let (bridge, ended) = (bridge(), Arc::new(Ended::default()));
+        let disk = Disk { fails: true, ..Disk::default() };
+        bridge.queue_stor(upload(&disk, &ended));
+        let mut peer = data_connection(&bridge);
+        let _open = OpenAtEnd(disk.clone());
+
+        send_blocks(&mut peer, 5);
+        assert!(peer.is_read_paused());
+        disk.open();
+        settle(&mut peer, |p| !p.is_read_paused());
+        peer.disconnect();
+        settle(&mut peer, |_| ended.0.lock().unwrap().is_some());
+        assert_eq!(*ended.0.lock().unwrap(), Some((0, false)));
+    }
+
+    /// A client in passive mode connects the data channel before it sends STOR,
+    /// and an empty file sends nothing on it: the upload is still completed.
+    #[test]
+    fn an_empty_upload_on_a_connection_that_was_already_open_completes() {
+        let (bridge, disk, ended) = (bridge(), Disk::default(), Arc::new(Ended::default()));
+        let mut peer = data_connection(&bridge);
+        let _open = OpenAtEnd(disk.clone());
+        disk.open();
+        bridge.queue_stor(upload(&disk, &ended));
+        peer.disconnect();
+        settle(&mut peer, |_| ended.0.lock().unwrap().is_some());
+        assert_eq!(*ended.0.lock().unwrap(), Some((0, true)));
     }
 }

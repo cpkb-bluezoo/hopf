@@ -178,7 +178,6 @@ fn sync_pending_open(handler: &mut FtpControlHandler, endpoint: &mut dyn Endpoin
                     .clone()
                     .and_then(|user| handler.app.quota_manager().map(|qm| (qm, user)));
                 let telemetry = handler.begin_transfer_telemetry("upload");
-                handler.send_reply(endpoint, 150, &opening_msg);
                 bridge.queue_stor(StorTransfer {
                     ascii,
                     path,
@@ -187,6 +186,7 @@ fn sync_pending_open(handler: &mut FtpControlHandler, endpoint: &mut dyn Endpoin
                     quota,
                     telemetry,
                 });
+                handler.send_reply(endpoint, 150, &opening_msg);
             }
             Err(FtpFileOpResult::ReadOnly) => handler.send_reply(endpoint, 550, "Read-only file system"),
             Err(_) => handler.send_reply(endpoint, 550, "Failed to open file"),
@@ -1111,7 +1111,6 @@ impl FtpControlHandler {
                 .clone()
                 .and_then(|user| self.app.quota_manager().map(|qm| (qm, user)));
             let telemetry = self.begin_transfer_telemetry("upload");
-            self.send_reply(endpoint, 150, &opening_msg);
             self.ensure_bridge().queue_stor(StorTransfer {
                 ascii,
                 path,
@@ -1120,6 +1119,7 @@ impl FtpControlHandler {
                 quota,
                 telemetry,
             });
+            self.send_reply(endpoint, 150, &opening_msg);
             return;
         };
 
