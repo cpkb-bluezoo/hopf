@@ -1820,9 +1820,9 @@ impl ImapControlHandler {
     /// `pending_append_path` / `pending_append_error`, ready for `cmd_append`.
     fn take_append_spool(&mut self, spool: &Arc<Mutex<AppendSpoolState>>) {
         let mut g = spool.lock().unwrap();
-        if let Some(f) = g.file.take() {
-            let _ = f.sync_all();
-        }
+        // Closed, not synced: it is a staging file that is read back at once,
+        // and this is the connection thread.
+        g.file = None;
         self.pending_append_path = g.path.take();
         self.pending_append_error = g.error.take();
     }
@@ -2023,6 +2023,28 @@ struct AppendSpoolState {
     draining: bool,
 }
 
+/// Appends `chunk` to the APPEND spool file, creating it for the first.
+///
+/// The connection thread takes the lock for every chunk of the literal, so it
+/// is held only to take the file and to put it back, never while the disk is
+/// at work. `draining` keeps this the only writer.
+fn write_append_chunk(state: &Mutex<AppendSpoolState>, chunk: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let taken = state.lock().unwrap().file.take();
+    let mut file = match taken {
+        Some(file) => file,
+        None => {
+            let path = unique_append_spool_path();
+            let file = std::fs::File::create(&path)?;
+            state.lock().unwrap().path = Some(path);
+            file
+        }
+    };
+    let written = file.write_all(chunk);
+    state.lock().unwrap().file = Some(file);
+    written
+}
+
 /// Drain the next queued APPEND chunk (if any) by submitting its write to
 /// the storage pool; on completion, either drains the next one or clears
 /// `draining` once the queue is empty. Free function (not a method) since
@@ -2056,15 +2078,7 @@ fn drain_next_append_chunk(
     runtime.storage().submit_on(
         handle,
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut g = op_state.lock().unwrap();
-            if g.file.is_none() {
-                let path = unique_append_spool_path();
-                let f = std::fs::File::create(&path)?;
-                g.file = Some(f);
-                g.path = Some(path);
-            }
-            use std::io::Write;
-            g.file.as_mut().unwrap().write_all(&chunk)?;
+            write_append_chunk(&op_state, &chunk)?;
             Ok(())
         },
         move |result: Result<(), StorageError>| {
@@ -2151,6 +2165,33 @@ mod tests {
         // Document expected verbs that require Selected.
         let selected_only = ["FETCH", "STORE", "SEARCH", "COPY", "CLOSE", "UID"];
         assert!(selected_only.contains(&"FETCH"));
+    }
+    /// The connection thread takes the spool lock for every chunk of an APPEND
+    /// literal, so the lock must be free while the disk is written.
+    #[cfg(unix)]
+    #[test]
+    fn the_append_spool_is_not_locked_while_it_is_being_written() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        const CHUNK: usize = 4 << 20;
+        let rt = Arc::new(Runtime::start(hopf_core::RuntimeConfig::default()).unwrap());
+        let handle = ConnHandle::from_execute(Arc::new(|task| task()));
+        // The "file" is a socket, so the write lasts until it is read.
+        let (mut disk, file) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(AppendSpoolState {
+            file: Some(std::fs::File::from(OwnedFd::from(file))),
+            queue: VecDeque::from([vec![b'x'; CHUNK]]),
+            queued: CHUNK,
+            draining: true,
+            ..Default::default()
+        }));
+        drain_next_append_chunk(Arc::clone(&state), rt, handle, Arc::new(AtomicBool::new(false)));
+        disk.read_exact(&mut [0; 1]).unwrap();
+
+        assert!(state.try_lock().is_ok(), "the lock is held across the write");
+        disk.read_exact(&mut vec![0; CHUNK - 1]).unwrap();
     }
 }
 

@@ -78,6 +78,27 @@ struct SpoolWriteState {
     on_drained: Option<Box<dyn FnOnce() + Send>>,
 }
 
+/// Appends `chunk` to the spool file, creating it for the first.
+///
+/// The connection thread takes the lock for every chunk of the payload, so it
+/// is held only to take the file and to put it back, never while the disk is
+/// at work. `draining` keeps this the only writer.
+fn write_chunk(state: &Mutex<SpoolWriteState>, chunk: &[u8]) -> std::io::Result<()> {
+    let taken = state.lock().unwrap().file.take();
+    let mut file = match taken {
+        Some(file) => file,
+        None => {
+            let path = unique_spool_path();
+            let file = File::create(&path)?;
+            state.lock().unwrap().path = Some(path);
+            file
+        }
+    };
+    let written = file.write_all(chunk);
+    state.lock().unwrap().file = Some(file);
+    written
+}
+
 /// Drain the next queued chunk (if any) by submitting its write to the
 /// storage pool; on completion, either drains the next one or clears
 /// `draining` once the queue is empty. Free function (not a method) since
@@ -107,14 +128,7 @@ fn drain_next_publish_chunk(state: Arc<Mutex<SpoolWriteState>>, runtime: Arc<Run
     runtime.storage().submit_on(
         handle,
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut g = op_state.lock().unwrap();
-            if g.file.is_none() {
-                let path = unique_spool_path();
-                let f = File::create(&path)?;
-                g.file = Some(f);
-                g.path = Some(path);
-            }
-            g.file.as_mut().unwrap().write_all(&chunk)?;
+            write_chunk(&op_state, &chunk)?;
             Ok(())
         },
         move |result: Result<(), StorageError>| {
@@ -617,5 +631,30 @@ mod tests {
         let sends = sends.lock().unwrap();
         assert_eq!(sends.len(), 1, "{} writes", sends.len());
         assert_eq!(sends[0], whole_publish("t/a", QoS::AtLeastOnce, 1, &payload));
+    }
+    /// The connection thread takes the spool lock for every chunk of a
+    /// PUBLISH, so the lock must be free while the disk is written.
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_is_not_locked_while_it_is_being_written() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        const CHUNK: usize = 4 << 20;
+        let (rt, handle) = test_runtime_and_handle();
+        // The "file" is a socket, so the write lasts until it is read.
+        let (mut disk, file) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(SpoolWriteState {
+            file: Some(File::from(OwnedFd::from(file))),
+            queue: VecDeque::from([vec![b'x'; CHUNK]]),
+            draining: true,
+            ..Default::default()
+        }));
+        drain_next_publish_chunk(Arc::clone(&state), rt, handle);
+        disk.read_exact(&mut [0; 1]).unwrap();
+
+        assert!(state.try_lock().is_ok(), "the lock is held across the write");
+        disk.read_exact(&mut vec![0; CHUNK - 1]).unwrap();
     }
 }

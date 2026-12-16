@@ -46,6 +46,7 @@ const BACKLOG_LOW: usize = 64 * 1024;
 /// Shared, mutex-guarded spool state — separate from [`SpoolPipeline`]
 /// itself so the storage-pool write callback (which only ever gets a
 /// cloned `Arc`, never `&mut SpoolPipeline`) can safely reach it.
+#[derive(Default)]
 struct SpoolState {
     file: Option<File>,
     path: Option<PathBuf>,
@@ -60,6 +61,9 @@ struct SpoolState {
     /// the storage pool, cleared once its callback lands and the queue is
     /// empty.
     draining: bool,
+    /// The transaction was reset: a write still in progress discards what it
+    /// was writing to.
+    discarded: bool,
 }
 
 /// Spools message content to a local temp file, created lazily on first
@@ -73,15 +77,7 @@ pub(crate) struct SpoolPipeline {
 impl SpoolPipeline {
     pub(crate) fn new(runtime: Arc<Runtime>, handle: ConnHandle) -> Self {
         Self {
-            state: Arc::new(Mutex::new(SpoolState {
-                file: None,
-                path: None,
-                error: None,
-                queue: VecDeque::new(),
-                queued: 0,
-                paused: false,
-                draining: false,
-            })),
+            state: Arc::default(),
             runtime,
             handle,
         }
@@ -97,6 +93,32 @@ impl SpoolPipeline {
     pub(crate) fn error(&self) -> Option<String> {
         self.state.lock().unwrap().error.clone()
     }
+}
+
+/// Appends `chunk` to the spool file, creating it for the first.
+///
+/// The connection thread takes the lock for every chunk it receives, so it is
+/// held only to take the file and to put it back, never while the disk is at
+/// work. `draining` keeps this the only writer.
+fn write_chunk(state: &Mutex<SpoolState>, chunk: &[u8]) -> std::io::Result<()> {
+    let taken = state.lock().unwrap().file.take();
+    let mut file = match taken {
+        Some(file) => file,
+        None => {
+            let path = unique_spool_path();
+            let file = File::create(&path)?;
+            let mut g = state.lock().unwrap();
+            if g.discarded {
+                drop(g);
+                return std::fs::remove_file(path);
+            }
+            g.path = Some(path);
+            file
+        }
+    };
+    let written = file.write_all(chunk);
+    state.lock().unwrap().file = Some(file);
+    written
 }
 
 /// Drain the next queued chunk (if any) by submitting its write to the
@@ -125,14 +147,7 @@ fn drain_next(state: Arc<Mutex<SpoolState>>, runtime: Arc<Runtime>, handle: Conn
     runtime.storage().submit_on(
         handle.clone(),
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let mut g = op_state.lock().unwrap();
-            if g.file.is_none() {
-                let path = unique_spool_path();
-                let f = File::create(&path)?;
-                g.file = Some(f);
-                g.path = Some(path);
-            }
-            g.file.as_mut().unwrap().write_all(&chunk)?;
+            write_chunk(&op_state, &chunk)?;
             Ok(())
         },
         move |result: Result<(), StorageError>| {
@@ -200,16 +215,18 @@ impl SmtpPipeline for SpoolPipeline {
     fn end_data(&mut self) {}
 
     fn reset(&mut self) {
-        let mut g = self.state.lock().unwrap();
+        // The next transaction starts with a state of its own: a write still
+        // in progress keeps the old one, and has no effect on it.
+        let old = std::mem::take(&mut self.state);
+        let mut g = old.lock().unwrap();
+        g.discarded = true;
         g.queue.clear();
         g.queued = 0;
         if g.paused {
             g.paused = false;
             self.handle.with_endpoint(|ep| ep.resume_read());
         }
-        g.draining = false;
         g.file = None;
-        g.error = None;
         let path = g.path.take();
         drop(g);
         if let Some(p) = path {
@@ -381,5 +398,35 @@ mod tests {
         pipeline.message_content(b"chunk");
         wait_drained(&pipeline, 2000);
         assert!(!pipeline.is_pending(), "must clear once the write lands");
+    }
+    /// The connection thread takes the spool lock for every chunk it receives,
+    /// and to reset, so the lock must be free while the disk is written.
+    #[cfg(unix)]
+    #[test]
+    fn the_spool_is_not_locked_while_it_is_being_written() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        const CHUNK: usize = 4 << 20;
+        let (rt, handle) = test_runtime_and_handle();
+        // The "file" is a socket, so the write lasts until it is read.
+        let (mut disk, file) = UnixStream::pair().unwrap();
+        let mut pipeline = SpoolPipeline::new(rt, handle);
+        pipeline.state.lock().unwrap().file = Some(File::from(OwnedFd::from(file)));
+        assert!(pipeline.message_content(&vec![b'x'; CHUNK]));
+        disk.read_exact(&mut [0; 1]).unwrap();
+
+        assert!(pipeline.state.try_lock().is_ok(), "the lock is held across the write");
+        assert!(pipeline.message_content(b"more"), "the client goes on being heard");
+        pipeline.reset();
+        assert!(!pipeline.is_pending(), "a reset abandons the write in progress");
+        assert!(pipeline.path().is_none());
+
+        disk.read_exact(&mut vec![0; CHUNK - 1]).unwrap();
+        // The abandoned write ends without reaching the next transaction.
+        assert_eq!(disk.read(&mut [0; 16]).unwrap(), 0);
+        assert!(!pipeline.is_pending());
+        assert!(pipeline.error().is_none());
     }
 }
