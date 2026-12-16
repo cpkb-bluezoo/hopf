@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopf_auth::{create_client, SaslClient, SaslClientStep, SaslMechanism};
-use hopf_core::{Bytes, Endpoint, ProtocolHandler, SharedTlsConnector, TimerHandle};
+use hopf_core::{Bytes, Endpoint, ProtocolHandler, SecurityInfo, SharedTlsConnector, TimerHandle};
 
 use crate::codec::encode::{
     encode_content_header, encode_heartbeat,
@@ -192,6 +192,8 @@ pub struct AmqpClientEndpoint {
     pending: HashMap<u16, PendingChannelContent>,
     /// What is waiting to be sent.
     outgoing: Outgoing,
+    /// Implicit TLS whose handshake has not finished, so nothing may be sent.
+    implicit_tls_pending: bool,
 }
 
 impl AmqpClientEndpoint {
@@ -221,6 +223,7 @@ impl AmqpClientEndpoint {
             next_publish_tag: HashMap::new(),
             pending: HashMap::new(),
             outgoing: Outgoing::default(),
+            implicit_tls_pending: params.implicit_tls,
         }
     }
 
@@ -1353,8 +1356,18 @@ impl AmqpFrameHandler for ReceiveHandler<'_> {
 
 impl ProtocolHandler for AmqpClientEndpoint {
     fn connected(&mut self, endpoint: &mut dyn Endpoint) {
-        endpoint.send(encode_protocol_header());
+        // Under implicit TLS what is sent now would not arrive: the header
+        // follows in `security_established`.
+        if !self.implicit_tls_pending {
+            endpoint.send(encode_protocol_header());
+        }
         self.arm_handshake_timer(endpoint);
+    }
+
+    fn security_established(&mut self, endpoint: &mut dyn Endpoint, _info: &SecurityInfo) {
+        if std::mem::take(&mut self.implicit_tls_pending) {
+            endpoint.send(encode_protocol_header());
+        }
     }
 
     fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {

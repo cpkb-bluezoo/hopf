@@ -134,6 +134,7 @@ impl Amqp1Client {
             max_frame_size: self.max_frame_size,
             channel_max: self.channel_max,
             handshake_timeout: self.timeouts.handshake,
+            implicit_tls: self.implicit_tls,
         }
     }
 

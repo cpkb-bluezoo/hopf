@@ -12,7 +12,7 @@ use std::io;
 use std::time::Duration;
 
 use hopf_auth::{create_client, SaslClient, SaslClientStep, SaslMechanism};
-use hopf_core::{Endpoint, ProtocolHandler, TimerHandle};
+use hopf_core::{Endpoint, ProtocolHandler, SecurityInfo, TimerHandle};
 
 use crate::codec::message::{data_section_header, MessageHandler, MessageHeader, MessageProperties};
 use crate::codec::{
@@ -46,6 +46,9 @@ pub struct Amqp1ClientParams {
     pub channel_max: u16,
     /// Handshake (SASL + open) timeout.
     pub handshake_timeout: Duration,
+    /// The connection is TLS from the start (amqps), so nothing is sent until
+    /// it is secure.
+    pub implicit_tls: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,12 +74,15 @@ pub struct Amqp1ClientEndpoint {
     handshake_timer: Option<TimerHandle>,
     open_sent: bool,
     open_received: bool,
+    /// Implicit TLS whose handshake has not finished, so nothing may be sent.
+    implicit_tls_pending: bool,
 }
 
 impl Amqp1ClientEndpoint {
     /// Create a new connection endpoint from a driver factory and connection params.
     pub fn new(factory: &dyn Amqp1ClientHandlerFactory, params: Amqp1ClientParams) -> Self {
         Self {
+            implicit_tls_pending: params.implicit_tls,
             parser: Amqp1FrameParser::new(params.max_frame_size),
             driver: Some(factory.create()),
             params,
@@ -621,8 +627,18 @@ impl ReceiveHandler<'_> {
 
 impl ProtocolHandler for Amqp1ClientEndpoint {
     fn connected(&mut self, endpoint: &mut dyn Endpoint) {
-        endpoint.send(&protocol_header_bytes(PROTOCOL_ID_SASL));
+        // Under implicit TLS what is sent now would not arrive: the header
+        // follows in `security_established`.
+        if !self.implicit_tls_pending {
+            endpoint.send(&protocol_header_bytes(PROTOCOL_ID_SASL));
+        }
         self.arm_handshake_timeout(endpoint);
+    }
+
+    fn security_established(&mut self, endpoint: &mut dyn Endpoint, _info: &SecurityInfo) {
+        if std::mem::take(&mut self.implicit_tls_pending) {
+            endpoint.send(&protocol_header_bytes(PROTOCOL_ID_SASL));
+        }
     }
 
     fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
@@ -887,5 +903,55 @@ fn unset_begin_defaults() -> Begin {
         offered_capabilities: vec![],
         desired_capabilities: vec![],
         properties: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use hopf_core::testing::Peer;
+
+    use super::*;
+
+    struct Quiet;
+
+    impl Amqp1ClientDriver for Quiet {
+        fn on_error(&mut self, _: &io::Error) {}
+        fn on_disconnected(&mut self) {}
+    }
+
+    impl Amqp1ClientHandlerFactory for Quiet {
+        fn create(&self) -> Box<dyn Amqp1ClientDriver> {
+            Box::new(Quiet)
+        }
+    }
+
+    fn params(implicit_tls: bool) -> Amqp1ClientParams {
+        Amqp1ClientParams {
+            container_id: "test".into(),
+            hostname: None,
+            username: None,
+            password: None,
+            max_frame_size: 65536,
+            channel_max: 16,
+            handshake_timeout: Duration::from_secs(10),
+            implicit_tls,
+        }
+    }
+
+    #[test]
+    fn a_plaintext_connection_opens_with_the_protocol_header() {
+        let mut peer = Peer::connect(Amqp1ClientEndpoint::new(&Quiet, params(false)), |_| false);
+        assert_eq!(peer.take_bytes(), protocol_header_bytes(PROTOCOL_ID_SASL));
+    }
+
+    /// What is sent before the TLS handshake has finished never arrives.
+    #[test]
+    fn over_implicit_tls_the_protocol_header_waits_for_the_handshake() {
+        let mut peer = Peer::connect(Amqp1ClientEndpoint::new(&Quiet, params(true)), |_| false);
+        assert!(peer.take_bytes().is_empty(), "sent before the connection was secure");
+        peer.secure(&hopf_core::SecurityInfo::plaintext());
+        assert_eq!(peer.take_bytes(), protocol_header_bytes(PROTOCOL_ID_SASL));
     }
 }

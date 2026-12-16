@@ -1251,6 +1251,21 @@ fn a_producer_is_told_when_there_is_room_to_publish_again() {
     assert_eq!(out.iter().filter(|o| matches!(o, Out::Header { .. })).count(), 500);
 }
 
+/// What is sent before the TLS handshake has finished never arrives.
+#[test]
+fn over_implicit_tls_the_protocol_header_waits_for_the_handshake() {
+    let mut p = params();
+    p.implicit_tls = true;
+    let factory = Factory {
+        events: Events::default(),
+        react: Mutex::new(None),
+    };
+    let mut peer = Peer::connect(AmqpClientEndpoint::new(&factory, p), |_| false);
+    assert!(peer.take_bytes().is_empty(), "sent before the connection was secure");
+    peer.secure(&hopf_core::SecurityInfo::plaintext());
+    assert_eq!(peer.take_bytes(), PROTOCOL_HEADER);
+}
+
 #[test]
 fn small_arguments_round_trip_through_the_encoders() {
     // basic.ack: delivery tag then the multiple bit.

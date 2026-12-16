@@ -464,17 +464,18 @@ impl NegotiatingTls {
     }
 
     pub(crate) fn send_application_data<S: TlsRecordSink + ?Sized>(&mut self, plaintext: &[u8], sink: &mut S) {
-        match self {
-            NegotiatingTls::Server(s) => {
-                if let Some(active) = &mut s.active {
-                    active.send_application_data(plaintext, sink);
-                }
-            }
-            NegotiatingTls::Client(c) => {
-                if let Some(active) = &mut c.active {
-                    active.send_application_data(plaintext, sink);
-                }
-            }
+        let active = match self {
+            NegotiatingTls::Server(s) => &mut s.active,
+            NegotiatingTls::Client(c) => &mut c.active,
+        };
+        match active {
+            Some(active) => active.send_application_data(plaintext, sink),
+            // No version has been picked, so there is nothing to send it
+            // with. Say so, as an engine does before its handshake is done.
+            None => sink.protocol_error(super::sink::TlsProtocolError::new(
+                super::sink::AlertDescription::InternalError,
+                "application data sent before handshake completed",
+            )),
         }
     }
 
@@ -512,5 +513,42 @@ impl NegotiatingTls {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tls::{connector_from_pem_bytes, TlsProtocolError, TlsRecordSink, VerifyRequest};
+    use crate::SecurityInfo;
+
+    #[derive(Default)]
+    struct Errors(Vec<String>, usize);
+
+    impl TlsRecordSink for Errors {
+        fn ciphertext_ready(&mut self, data: &[u8]) {
+            self.1 += data.len();
+        }
+        fn application_data(&mut self, _: &[u8]) {}
+        fn handshake_complete(&mut self, _: SecurityInfo) {}
+        fn verification_requested(&mut self, _: VerifyRequest) {}
+        fn protocol_error(&mut self, err: TlsProtocolError) {
+            self.0.push(err.message.to_string());
+        }
+        fn peer_closed(&mut self) {}
+    }
+
+    /// Until the peer has answered there is no engine to give the data to,
+    /// which must be said rather than the data dropped.
+    #[test]
+    fn data_sent_before_a_version_is_picked_is_reported() {
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let connector = connector_from_pem_bytes(ca.cert.pem().as_bytes(), &[]).unwrap();
+        let mut tls = connector.connect("localhost").unwrap();
+        let mut sink = Errors::default();
+        tls.start(&mut sink);
+        let hello = sink.1;
+        tls.send_application_data(b"too soon", &mut sink);
+        assert_eq!(sink.0, ["application data sent before handshake completed"]);
+        assert_eq!(sink.1, hello, "nothing of it went out");
     }
 }
