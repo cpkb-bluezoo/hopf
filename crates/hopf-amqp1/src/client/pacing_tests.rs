@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use hopf_core::testing::Peer;
 
 use super::*;
-use crate::codec::{Attach, Begin, Flow, Open};
+use crate::codec::{Attach, Begin, DeliveryState, Disposition, Flow, Open};
 
 /// What the application does when told it may send on a link.
 type Producer = Box<dyn FnMut(&mut dyn Amqp1ClientControl, u32) + Send>;
@@ -19,6 +19,8 @@ struct App {
     sessions: u16,
     /// Link handles, in the order they were attached.
     handles: Arc<Mutex<Vec<u32>>>,
+    /// The tags of the deliveries whose outcome arrived.
+    outcomes: Arc<Mutex<Vec<Vec<u8>>>>,
     producer: Arc<Mutex<Producer>>,
 }
 
@@ -27,6 +29,7 @@ impl App {
         Self {
             sessions,
             handles: Arc::default(),
+            outcomes: Arc::default(),
             producer: Arc::new(Mutex::new(Box::new(|_, _| {}))),
         }
     }
@@ -55,6 +58,9 @@ impl Amqp1ClientDriver for App {
     }
     fn on_writable(&mut self, control: &mut dyn Amqp1ClientControl, handle: u32) {
         self.produce(control, handle);
+    }
+    fn on_delivery_outcome(&mut self, _: u32, tag: &[u8], _: &DeliveryState, _: bool) {
+        self.outcomes.lock().unwrap().push(tag.to_vec());
     }
     fn on_error(&mut self, _: &io::Error) {}
     fn on_disconnected(&mut self) {}
@@ -557,4 +563,47 @@ fn the_peers_frame_size_does_not_limit_what_it_may_send() {
     body.extend_from_slice(&pattern(4000));
     broker.feed(&frame(FRAME_TYPE_AMQP, 0, &body));
     assert!(!broker.peer.is_closed(), "a frame within our own limit was refused");
+}
+
+fn accepted(first: u32, last: u32) -> Vec<u8> {
+    amqp(0, Performative::Disposition(Disposition {
+        role_receiver: true,
+        first,
+        last,
+        settled: true,
+        state: Some(DeliveryState::Accepted),
+        batchable: false,
+    }))
+}
+
+/// The peer names a range, and may name any it likes: what it costs must not
+/// depend on how wide it is.
+#[test]
+fn a_disposition_over_a_vast_range_is_quickly_dealt_with() {
+    // On a thread of its own, so that walking the range fails the test instead
+    // of holding it up.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut broker = Broker::attached(1, Terms::default());
+        send_once(&broker.app, vec![pattern(10)]);
+        broker.credit(10, 100, 0);
+        broker.feed(&accepted(0, u32::MAX - 1));
+        let outcomes = broker.app.outcomes.lock().unwrap().clone();
+        tx.send((outcomes, broker.peer.handler.sessions[&0].unsettled_sent.len())).ok();
+    });
+    let got = rx.recv_timeout(Duration::from_secs(5)).expect("still walking the range");
+    assert_eq!(got, (vec![vec![0]], 0));
+}
+
+/// Delivery-ids wrap round, and outcomes are told in the order of the range.
+#[test]
+fn a_disposition_range_may_wrap() {
+    let mut broker = Broker::attached(1, Terms::default());
+    broker.peer.handler.sessions.get_mut(&0).unwrap().next_delivery_id = u32::MAX - 1;
+    send_once(&broker.app, (0..5).map(|_| pattern(10)).collect());
+    broker.credit(10, 100, 0);
+    // The ids are MAX-1, MAX, 0, 1 and 2; the last is left out.
+    broker.feed(&accepted(u32::MAX - 1, 1));
+    assert_eq!(*broker.app.outcomes.lock().unwrap(), [[0], [1], [2], [3]]);
+    assert_eq!(broker.peer.handler.sessions[&0].unsettled_sent.len(), 1);
 }

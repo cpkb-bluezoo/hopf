@@ -412,8 +412,7 @@ impl Amqp1ClientEndpoint {
         }
         let Some(session) = self.sessions.get_mut(&local_channel) else { return };
         let mut outcomes = Vec::new();
-        let mut id = disposition.first;
-        loop {
+        for id in unsettled_between(&session.unsettled_sent, disposition.first, disposition.last) {
             if let Some((link_handle, tag)) = session.unsettled_sent.get(&id).cloned() {
                 if disposition.settled {
                     session.unsettled_sent.remove(&id);
@@ -422,10 +421,6 @@ impl Amqp1ClientEndpoint {
                     outcomes.push((link_handle, tag, state, disposition.settled));
                 }
             }
-            if id == disposition.last {
-                break;
-            }
-            id = serial_add(id, 1);
         }
         for (handle, tag, state, settled) in outcomes {
             self.with_driver(|d| d.on_delivery_outcome(handle, &tag, &state, settled));
@@ -440,6 +435,19 @@ impl Amqp1ClientEndpoint {
         self.with_driver(|d| d.on_connection_close(error.as_ref()));
         io.close();
     }
+}
+
+/// The delivery-ids from `first` to `last` that may be unsettled, in that
+/// order. The peer chooses the range, which may be nearly 2^32 wide, so what
+/// this costs is bounded by the number of deliveries awaiting an outcome.
+fn unsettled_between<T>(unsettled: &std::collections::HashMap<u32, T>, first: u32, last: u32) -> Vec<u32> {
+    let span = last.wrapping_sub(first);
+    if (span as usize) < unsettled.len() {
+        return (0..=span).map(|offset| serial_add(first, offset)).collect();
+    }
+    let mut ids: Vec<u32> = unsettled.keys().copied().filter(|id| id.wrapping_sub(first) <= span).collect();
+    ids.sort_unstable_by_key(|id| id.wrapping_sub(first));
+    ids
 }
 
 fn link_key(name: &str, is_receiver: bool) -> String {
