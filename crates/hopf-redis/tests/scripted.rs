@@ -2078,3 +2078,164 @@ fn a_streamed_argument_may_be_first_last_empty_or_beside_large_ones_in_memory() 
     rt.shutdown();
     server.rt.shutdown();
 }
+
+// ---- a server that falls behind ----
+
+/// A server that answers `HELLO` and then reads nothing until told to.
+fn stalling_server() -> (Server, mpsc::Sender<()>) {
+    let (resume, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(Some(gate));
+    let server = serve(move |s, w| match name_of(w).as_str() {
+        "HELLO" => {
+            s.reply(HELLO_OK);
+            // A connection made after the first is served at once.
+            let Some(gate) = gate.lock().unwrap().take() else { return };
+            s.endpoint.pause_read();
+            let handle = s.endpoint.handle();
+            thread::spawn(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(60));
+                handle.with_endpoint(|ep| ep.resume_read());
+            });
+        }
+        "PING" => s.reply("+PONG\r\n"),
+        _ => s.reply("+OK\r\n"),
+    });
+    (server, resume)
+}
+
+fn set_command(value: &[u8]) -> Command {
+    Command::new("SET").arg("k").arg(value)
+}
+
+/// Commands that go out a few at a time, to a server that has stopped reading,
+/// wait in the client: they are not piled into the connection until it is
+/// closed for running past its outbound limit.
+#[test]
+fn a_server_that_stops_reading_does_not_cost_the_connection() {
+    let (server, resume) = stalling_server();
+    let (rt, c) = client(&server, |c| c.command_timeout(None));
+    // The reply to HELLO is all the server reads for now.
+    while !c.is_ready() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let value = vec![b'v'; 1024];
+    let (tx, rx) = mpsc::channel();
+    const BURSTS: usize = 300;
+    const BURST: usize = 32;
+    for _ in 0..BURSTS {
+        for _ in 0..BURST {
+            let tx = tx.clone();
+            c.send(&set_command(&value), move |r| tx.send(r).unwrap());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    resume.send(()).unwrap();
+    for i in 0..BURSTS * BURST {
+        let r = rx.recv_timeout(Duration::from_secs(20)).expect("every command is answered");
+        assert!(r.is_ok(), "command {i}: {r:?}");
+    }
+    c.close();
+    rt.shutdown();
+    server.rt.shutdown();
+}
+
+/// Past `max_pending_bytes` a command is refused unsent, the connection
+/// carries on, and whoever waits is called when replies have made room.
+#[test]
+fn the_bytes_waiting_are_bounded_and_a_producer_is_told_when_there_is_room() {
+    const BOUND: usize = 64 * 1024;
+    let (server, resume) = stalling_server();
+    let (rt, c) = client(&server, |c| c.command_timeout(None).max_pending_bytes(BOUND));
+    while !c.is_ready() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let value = vec![b'v'; 1024];
+    let (tx, rx) = mpsc::channel();
+    let mut accepted = 0;
+    while c.write_room() > 0 {
+        let tx = tx.clone();
+        c.send(&set_command(&value), move |r| tx.send(r).unwrap());
+        accepted += 1;
+        assert!(accepted <= BOUND / 1024, "nothing bounds what is taken");
+    }
+    // Each command counts its own length and a fixed allowance.
+    assert!((40..=52).contains(&accepted), "{accepted}");
+    assert_eq!(call!(|cb| c.send(&set_command(&value), cb)).unwrap_err(), RedisError::Overloaded);
+
+    let (woken_tx, woken) = mpsc::channel();
+    let c2 = c.clone();
+    c.on_writable(move || woken_tx.send(c2.write_room()).unwrap());
+    assert!(woken.recv_timeout(Duration::from_millis(200)).is_err(), "there is no room yet");
+    resume.send(()).unwrap();
+    let room = woken.recv_timeout(Duration::from_secs(10)).expect("told there is room");
+    assert!(room >= BOUND / 2, "{room}");
+    for _ in 0..accepted {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap().expect("accepted and answered");
+    }
+    assert_eq!(c.write_room(), BOUND);
+    c.close();
+    rt.shutdown();
+    server.rt.shutdown();
+}
+
+/// Send while there is room, then ask to be called: nothing is refused.
+fn publish(c: RedisClient, mut left: usize, done: mpsc::Sender<Result<(), RedisError>>) {
+    while left > 0 && c.write_room() > 0 {
+        let done = done.clone();
+        c.send(&set_command(&[b'v'; 1024]), move |r| done.send(r.map(|_| ())).unwrap());
+        left -= 1;
+    }
+    if left > 0 {
+        let again = c.clone();
+        c.on_writable(move || publish(again, left, done));
+    }
+}
+
+#[test]
+fn a_producer_paced_by_room_is_never_refused() {
+    const COMMANDS: usize = 20_000;
+    let (server, resume) = stalling_server();
+    let (rt, c) = client(&server, |c| c.command_timeout(None).max_pending_bytes(64 * 1024));
+    let (tx, rx) = mpsc::channel();
+    // Before the connection is up, so that the first of it waits for that.
+    publish(c.clone(), COMMANDS, tx);
+    thread::sleep(Duration::from_millis(100));
+    resume.send(()).unwrap();
+    for i in 0..COMMANDS {
+        let r = rx.recv_timeout(Duration::from_secs(20)).expect("every command is answered");
+        assert!(r.is_ok(), "command {i}: {r:?}");
+    }
+    c.close();
+    rt.shutdown();
+    server.rt.shutdown();
+}
+
+#[test]
+fn an_open_transaction_is_let_finish_and_closing_calls_those_waiting() {
+    let (server, _resume) = stalling_server();
+    let (rt, c) = client(&server, |c| c.command_timeout(None).max_pending_bytes(1024));
+    while !c.is_ready() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (tx, rx) = mpsc::channel();
+    let send = |command: Command| {
+        let tx = tx.clone();
+        c.send(&command, move |r| tx.send(r).unwrap());
+    };
+    send(Command::new("MULTI"));
+    for _ in 0..20 {
+        send(set_command(b"inside"));
+    }
+    send(Command::new("EXEC"));
+    assert!(rx.try_recv().is_err(), "none of the transaction is refused");
+    assert_eq!(c.write_room(), 0);
+    assert_eq!(call!(|cb| c.send(&set_command(b"after"), cb)).unwrap_err(), RedisError::Overloaded);
+
+    let (woken_tx, woken) = mpsc::channel();
+    c.on_writable(move || woken_tx.send(()).unwrap());
+    c.close();
+    woken.recv_timeout(Duration::from_secs(5)).expect("closing calls those waiting");
+    assert_eq!(c.write_room(), 0);
+    rt.shutdown();
+    server.rt.shutdown();
+}

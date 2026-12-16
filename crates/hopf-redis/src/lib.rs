@@ -87,7 +87,7 @@ pub use client::{Callback, Command, Deadline, RedisClient, Reply, ScalarValue, S
 pub use cluster::{ClusterConfig, RedisCluster};
 pub use clustersub::RedisClusterSubscriber;
 pub use commands::SetOptions;
-pub use config::RedisConfig;
+pub use config::{RedisConfig, DEFAULT_MAX_PENDING_BYTES};
 pub use sinks::{
     BulkHandler, BulkSink, ElementsHandler, ElementsSink, FieldsHandler, FieldsSink, KeysHandler, KeysSink,
     DEFAULT_MAX_FIELD,

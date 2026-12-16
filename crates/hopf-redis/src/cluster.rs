@@ -56,7 +56,9 @@ use std::time::{Duration, Instant};
 
 use hopf_core::ReactorHandle;
 
-use crate::client::{scalar, ClusterStream, Command, Deadline, RedisClient, Reply, StreamHandle, ValueCallback, ValueReply};
+use crate::client::{
+    scalar, ClusterStream, Command, Deadline, RedisClient, Reply, StreamHandle, ValueCallback, ValueReply, Writable, COMMAND_COST,
+};
 use crate::collect::Cap;
 use crate::commands::{
     aof_counts, is_connection_scoped, server_timeout_ms, wait_command, wait_count, wait_deadline, waitaof_command,
@@ -152,6 +154,14 @@ enum Target {
     Asking(Arc<NodeAddr>),
 }
 
+impl Job {
+    /// What it counts for while it waits for a layout.
+    fn cost(&self) -> usize {
+        let commands = std::iter::once(&self.command).chain(self.txn.iter().flatten());
+        commands.map(|c| COMMAND_COST + c.words().iter().map(Vec::len).sum::<usize>()).sum()
+    }
+}
+
 struct Job {
     command: Command,
     /// The slot of the command's keys, if it has any.
@@ -239,6 +249,10 @@ struct State {
     /// Work waiting for a layout, and the error to give it if there is none to
     /// be had.
     parked: Vec<(Job, Option<RedisError>)>,
+    /// What the parked commands count for against `max_pending_bytes`.
+    parked_bytes: usize,
+    /// Producers to call when there is room for more to be parked.
+    writable: Vec<Writable>,
     /// Turns keyless commands over the masters.
     next_keyless: usize,
     /// The last command submitted for each slot, until it is answered.
@@ -364,6 +378,8 @@ impl RedisCluster {
                 pool: HashMap::new(),
                 refresh: Refresh::default(),
                 parked: Vec::new(),
+                parked_bytes: 0,
+                writable: Vec::new(),
                 next_keyless: 0,
                 last: HashMap::new(),
             }),
@@ -383,6 +399,34 @@ impl RedisCluster {
     /// handled.
     pub fn send(&self, command: &Command, callback: impl FnOnce(Reply) + Send + 'static) {
         self.submit(command, None, Deadline::Default, Cap::SCALAR, Box::new(scalar(callback)));
+    }
+
+    /// How many more bytes of commands may be sent now: the least that any
+    /// node's connection has room for (see
+    /// [`RedisClient::write_room`](crate::RedisClient::write_room)), or that is
+    /// left for commands waiting for the cluster's layout, which the node
+    /// configuration's `max_pending_bytes` bounds too.
+    pub fn write_room(&self) -> usize {
+        let inner = &self.inner;
+        if inner.closed.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let st = inner.state.lock().unwrap();
+        let parked = match inner.config.node.max_pending_bytes {
+            0 => usize::MAX,
+            max => max.saturating_sub(st.parked_bytes),
+        };
+        st.pool.values().filter(|c| !c.is_closed()).fold(parked, |room, c| room.min(c.write_room()))
+    }
+
+    /// Call `callback`, on the client's reactor, when there is room for more
+    /// commands wherever they are routed: see
+    /// [`RedisClient::on_writable`](crate::RedisClient::on_writable). One node
+    /// that has fallen behind holds the producer back for all of them.
+    pub fn on_writable(&self, callback: impl FnOnce() + Send + 'static) {
+        if !self.inner.closed.load(Ordering::SeqCst) {
+            wait_writable(&self.inner, Box::new(callback));
+        }
     }
 
     /// [`send`](Self::send) with a deadline of its own instead of the node
@@ -876,8 +920,10 @@ impl RedisCluster {
         inner.closed.store(true, Ordering::SeqCst);
         let (pool, parked) = {
             let mut st = inner.state.lock().unwrap();
+            st.parked_bytes = 0;
             (std::mem::take(&mut st.pool), std::mem::take(&mut st.parked))
         };
+        wake_parked(inner);
         for (_, c) in pool {
             c.close();
         }
@@ -955,10 +1001,58 @@ fn route(inner: &Arc<Inner>, target: &Target, slot: Option<u16>) -> Option<(Redi
     Some((client, addr, asking))
 }
 
-/// Park `work` until a layout is known, and ask for one.
+/// Park `work` until a layout is known, and ask for one. A command that has
+/// not waited before is refused if too much is waiting already.
 fn park(inner: &Arc<Inner>, work: Job, why: Option<RedisError>) {
-    inner.state.lock().unwrap().parked.push((work, why));
+    let refused = {
+        let mut st = inner.state.lock().unwrap();
+        let max = inner.config.node.max_pending_bytes;
+        if why.is_none() && max > 0 && st.parked_bytes >= max {
+            Some(work)
+        } else {
+            st.parked_bytes += work.cost();
+            st.parked.push((work, why));
+            None
+        }
+    };
+    if let Some(work) = refused {
+        work.fail(inner, RedisError::Overloaded);
+    }
     request_refresh(inner);
+}
+
+/// Nothing is parked any longer: tell the producers that were waiting on that.
+fn wake_parked(inner: &Arc<Inner>) {
+    let writers = std::mem::take(&mut inner.state.lock().unwrap().writable);
+    for writer in writers {
+        let cluster = Arc::clone(inner);
+        inner.reactor.execute(Box::new(move || wait_writable(&cluster, writer)));
+    }
+}
+
+/// Call `callback` once there is room both to park a command and on every
+/// node's connection.
+fn wait_writable(inner: &Arc<Inner>, callback: Writable) {
+    if inner.closed.load(Ordering::SeqCst) {
+        inner.reactor.execute(callback);
+        return;
+    }
+    let full = {
+        let mut st = inner.state.lock().unwrap();
+        let max = inner.config.node.max_pending_bytes;
+        if max > 0 && st.parked_bytes >= max {
+            st.writable.push(callback);
+            return;
+        }
+        st.pool.values().find(|c| !c.is_closed() && c.write_room() == 0).cloned()
+    };
+    match full {
+        Some(node) => {
+            let cluster = Arc::clone(inner);
+            node.when_writable(Box::new(move || wait_writable(&cluster, callback)));
+        }
+        None => inner.reactor.execute(callback),
+    }
 }
 
 /// The error for a slot nobody serves.
@@ -1514,6 +1608,7 @@ fn apply(inner: &Arc<Inner>, ranges: Vec<SlotRange>) {
             gone.into_iter().filter_map(|a| st.pool.remove(&a)).collect()
         };
         st.refresh.running = false;
+        st.parked_bytes = 0;
         (retired, std::mem::take(&mut st.parked))
     };
     // Commands may be pipelined behind the one that fetched this layout: they
@@ -1526,6 +1621,7 @@ fn apply(inner: &Arc<Inner>, ranges: Vec<SlotRange>) {
             job => dispatch(inner, job, false),
         }
     }
+    wake_parked(inner);
     let listeners = inner.layout_listeners.lock().unwrap().clone();
     for listener in listeners {
         listener();
@@ -1537,11 +1633,13 @@ fn refresh_failed(inner: &Arc<Inner>, error: RedisError) {
     let parked = {
         let mut st = inner.state.lock().unwrap();
         st.refresh.running = false;
+        st.parked_bytes = 0;
         std::mem::take(&mut st.parked)
     };
     for (work, why) in parked {
         work.fail(inner, why.unwrap_or_else(|| error.clone()));
     }
+    wake_parked(inner);
 }
 
 #[cfg(test)]

@@ -1502,3 +1502,44 @@ fn a_streamed_upload_and_a_streamed_reply_through_a_cluster() {
     a.rt.shutdown();
     nb.rt.shutdown();
 }
+
+/// Commands that wait for the cluster's layout are bounded in bytes too, and a
+/// producer is called when they have gone.
+#[test]
+fn commands_waiting_for_the_layout_are_bounded() {
+    let own: Arc<OnceLock<SocketAddr>> = Arc::default();
+    let addr = Arc::clone(&own);
+    let server = node(move |s, w| match name_of(w).as_str() {
+        // The layout is slow to come.
+        "CLUSTER" => s.reply_after(Duration::from_millis(500), slots_of(*addr.get().unwrap(), "only")),
+        _ => s.reply("+OK\r\n"),
+    });
+    own.set(server.addr).unwrap();
+    let rt = runtime();
+    let config = ClusterConfig::new([("127.0.0.1".to_string(), server.addr.port())])
+        .node_config(|c| c.max_pending_bytes(16 * 1024));
+    let c = RedisCluster::connect(rt.pick_worker(), config);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut accepted = 0;
+    while c.write_room() > 0 {
+        let tx = tx.clone();
+        c.set("k", [b'v'; 1024], move |r| tx.send(r.map(|_| ())).unwrap());
+        accepted += 1;
+        assert!(accepted <= 16, "nothing bounds what waits for the layout");
+    }
+    let refused = call!(|cb| c.set("k", "v", cb));
+    assert_eq!(refused.unwrap_err(), RedisError::Overloaded);
+
+    let (woken_tx, woken) = std::sync::mpsc::channel();
+    let c2 = c.clone();
+    c.on_writable(move || woken_tx.send(c2.write_room()).unwrap());
+    let room = woken.recv_timeout(Duration::from_secs(10)).expect("told there is room");
+    assert!(room > 0);
+    for _ in 0..accepted {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap().expect("sent once the layout came");
+    }
+    c.close();
+    rt.shutdown();
+    server.rt.shutdown();
+}

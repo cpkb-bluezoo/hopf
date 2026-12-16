@@ -25,7 +25,9 @@ pub enum RedisError {
     Protocol(String),
     /// A reply was not the kind a typed helper expects.
     Unexpected(String),
-    /// More commands are waiting than [`RedisConfig::max_pending`](crate::RedisConfig::max_pending) allows.
+    /// More is waiting than [`RedisConfig::max_pending`](crate::RedisConfig::max_pending)
+    /// or [`RedisConfig::max_pending_bytes`](crate::RedisConfig::max_pending_bytes)
+    /// allows. The command was not sent.
     Overloaded,
     /// The client was closed.
     Closed,

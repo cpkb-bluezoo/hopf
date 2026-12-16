@@ -717,6 +717,8 @@ struct Sent {
     /// health check waits (a blocking command, a `WAIT`, or one given no
     /// limit), so its silence says nothing.
     held: bool,
+    /// What it counts for against `max_pending_bytes` until it is answered.
+    cost: usize,
 }
 
 /// Not yet written: waiting for the connection.
@@ -725,6 +727,7 @@ struct Waiting {
     bytes: Encoded,
     cmd: Arc<Cmd>,
     held: bool,
+    cost: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -775,6 +778,50 @@ pub(crate) struct State {
     /// The consumer of a streamed reply has paused the connection: it is not
     /// being read, and its silence is the consumer's doing, not the server's.
     pub(crate) read_paused: bool,
+    /// The cost of the callers' commands waiting to be sent or answered.
+    held_bytes: usize,
+    /// Producers to call when there is room again.
+    writable: Vec<Writable>,
+}
+
+/// A producer waiting for room.
+pub(crate) type Writable = Box<dyn FnOnce() + Send>;
+
+/// What the client keeps for a command besides its bytes, as it is counted
+/// against `max_pending_bytes`: an allowance that keeps a flood of small
+/// commands within the bound too.
+pub(crate) const COMMAND_COST: usize = 256;
+
+/// How many more bytes of commands there is room for.
+fn room(config: &RedisConfig, st: &State) -> usize {
+    if config.max_pending > 0 && st.pending.len() + st.waiting.len() >= config.max_pending {
+        return 0;
+    }
+    match config.max_pending_bytes {
+        0 => usize::MAX,
+        max => max.saturating_sub(st.held_bytes),
+    }
+}
+
+/// Call the producers waiting for room, once there is a fair amount of it (half
+/// of the bound), or at once if the client has closed.
+fn wake_writers(inner: &Inner) {
+    let writers = {
+        let mut st = inner.state.lock().unwrap();
+        if st.writable.is_empty() {
+            return;
+        }
+        let max = inner.config.max_pending_bytes;
+        let ready = inner.closed.load(Ordering::SeqCst)
+            || (room(&inner.config, &st) > 0 && (max == 0 || st.held_bytes <= max / 2));
+        if !ready {
+            return;
+        }
+        std::mem::take(&mut st.writable)
+    };
+    for writer in writers {
+        inner.reactor.execute(writer);
+    }
 }
 
 pub(crate) struct Inner {
@@ -827,6 +874,8 @@ pub(crate) fn start(reactor: &ReactorHandle, config: RedisConfig, sub: Option<Bo
             last_rx: Instant::now(),
             in_multi: false,
             read_paused: false,
+            held_bytes: 0,
+            writable: Vec::new(),
         }),
         closed: AtomicBool::new(false),
         retiring: AtomicBool::new(false),
@@ -887,6 +936,8 @@ fn reset_writes(st: &mut State) {
     }
     st.drain_wait = false;
     st.flush_scheduled = false;
+    // Every caller of this drops the commands queued and unanswered too.
+    st.held_bytes = 0;
 }
 
 /// Close the connection, fail what is waiting, and refuse later commands.
@@ -913,6 +964,7 @@ pub(crate) fn close(inner: &Arc<Inner>) {
             end_cmd(inner, &cmd, Outcome::Failed(RedisError::Closed));
         }
     }
+    wake_writers(inner);
 }
 
 /// Stop taking commands, and close once the ones already taken are answered
@@ -975,6 +1027,64 @@ impl RedisClient {
     /// Stop passing pushes to a sink: they are discarded.
     pub fn clear_push_sink(&self) {
         *self.inner.push.lock().unwrap() = None;
+    }
+
+    /// How many more bytes of commands may be sent now: what is left of
+    /// [`RedisConfig::max_pending_bytes`], `0` if
+    /// [`RedisConfig::max_pending`] commands are waiting, and `usize::MAX`
+    /// with no bound. A command is taken whenever this is not `0`.
+    ///
+    /// With [`on_writable`](Self::on_writable) it paces a producer to the
+    /// server: send while there is room, then ask to be called.
+    ///
+    /// ```no_run
+    /// use hopf_redis::{Command, RedisClient};
+    ///
+    /// fn publish(client: RedisClient, mut messages: std::vec::IntoIter<Vec<u8>>) {
+    ///     while client.write_room() > 0 {
+    ///         let Some(message) = messages.next() else { return };
+    ///         let command = Command::new("PUBLISH").arg("events").arg(message);
+    ///         client.send(&command, |reply| drop(reply));
+    ///     }
+    ///     let again = client.clone();
+    ///     client.on_writable(move || publish(again, messages));
+    /// }
+    /// ```
+    pub fn write_room(&self) -> usize {
+        if self.is_closed() {
+            return 0;
+        }
+        room(&self.inner.config, &self.inner.state.lock().unwrap())
+    }
+
+    /// Call `callback`, on the client's reactor, when there is room for more
+    /// commands: at once if there is now, and otherwise when replies have
+    /// brought what is waiting down to half the bound. A client that closes
+    /// calls those waiting; one already closed never calls back.
+    pub fn on_writable(&self, callback: impl FnOnce() + Send + 'static) {
+        if !self.is_closed() {
+            self.when_writable(Box::new(callback));
+        }
+    }
+
+    /// [`on_writable`](Self::on_writable) for a producer that was already
+    /// waiting: one that finds the client closed is called, not forgotten.
+    pub(crate) fn when_writable(&self, callback: Writable) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            // Looked at under the lock: closing takes it before waking those
+            // who wait.
+            if !self.is_closed() && room(&self.inner.config, &st) == 0 {
+                st.writable.push(callback);
+                return;
+            }
+        }
+        self.inner.reactor.execute(callback);
+    }
+
+    /// Whether the client takes no more commands.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst) || self.inner.retiring.load(Ordering::SeqCst)
     }
 
     /// Send `command` and call `callback` with the reply, which must be a single
@@ -1356,7 +1466,8 @@ fn submit_timed(
         // take minutes to write.
         let by_activity = streaming || matches!(bytes, Encoded::Streamed(_));
         let cmd = Cmd::new(sink, by_activity, limit);
-        prepared.push(Waiting { qid, bytes, cmd, held });
+        let cost = COMMAND_COST + bytes.held_len();
+        prepared.push(Waiting { qid, bytes, cmd, held, cost });
     }
     // A streaming command is sent alone (or behind an `ASKING`), and its caller
     // is given it.
@@ -1392,7 +1503,12 @@ fn submit_timed(
         // What the connection sends for itself while it handshakes is not the
         // callers' to count: only their commands use up the room.
         let in_hand = if st.phase == Phase::Handshaking { 0 } else { st.pending.len() } + st.waiting.len();
-        if max > 0 && in_hand + prepared.len() > max {
+        let max_bytes = inner.config.max_pending_bytes;
+        // A transaction already open is let finish: to refuse one command of
+        // it would leave the rest to run without it.
+        let out_of_room = max_bytes > 0 && st.held_bytes >= max_bytes && !st.in_multi;
+        let cost: usize = prepared.iter().map(|w| w.cost).sum();
+        if out_of_room || (max > 0 && in_hand + prepared.len() > max) {
             Next::Fail(prepared, RedisError::Overloaded)
         } else {
             if st.phase != Phase::Idle || st.retry_at.is_none_or(|at| at <= Instant::now()) {
@@ -1416,8 +1532,10 @@ fn submit_timed(
                         st.pending.push_back(Sent {
                             kind: Kind::User(w.cmd),
                             held: w.held,
+                            cost: w.cost,
                         });
                     }
+                    st.held_bytes += cost;
                     // A block that is draining, or a streamed command being written,
                     // carries on to what was just queued by itself.
                     if st.drain_wait || st.active.is_some() || std::mem::replace(&mut st.flush_scheduled, true) {
@@ -1427,6 +1545,7 @@ fn submit_timed(
                     }
                 }
                 Phase::Connecting | Phase::Handshaking => {
+                    st.held_bytes += cost;
                     st.waiting.extend(prepared);
                     Next::Queued
                 }
@@ -1438,6 +1557,7 @@ fn submit_timed(
                             .unwrap_or_else(|| RedisError::Connect("the server is unreachable".into()));
                         Next::Fail(prepared, why)
                     } else {
+                        st.held_bytes += cost;
                         st.waiting.extend(prepared);
                         match begin_dial(&mut st) {
                             Some(id) => Next::Dial(id),
@@ -1570,6 +1690,20 @@ pub(crate) enum Encoded {
 }
 
 impl Encoded {
+    /// The bytes of it that are held in memory.
+    fn held_len(&self) -> usize {
+        match self {
+            Encoded::Plain(bytes) => bytes.len(),
+            Encoded::Streamed(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    Part::Bytes(b, _) => b.len(),
+                    Part::Stream { .. } => 0,
+                })
+                .sum(),
+        }
+    }
+
     /// The name of the command, in upper case.
     fn name(&self) -> Option<Vec<u8>> {
         match self {
@@ -1689,6 +1823,18 @@ fn drain_writes(inner: &Arc<Inner>, conn_id: u64, ep: &mut dyn Endpoint, from_dr
         st.flush_scheduled = false;
     }
     loop {
+        // Nothing more is given to a connection that has no room: it would
+        // only queue it, up to the limit at which it is closed.
+        if ep.write_room() == 0 && ep.is_open() {
+            let queued = {
+                let st = inner.state.lock().unwrap();
+                st.conn_id == conn_id && (st.active.is_some() || st.wq.head.len() > st.wq.from || !st.wq.rest.is_empty())
+            };
+            if queued {
+                wait_for_drain(inner, conn_id, ep);
+                return;
+            }
+        }
         enum Step {
             Send(Vec<u8>, usize),
             Active(Box<Active>),
@@ -1778,8 +1924,12 @@ fn start_streamed(inner: &Arc<Inner>, streamed: Streamed) -> Option<Box<Active>>
     let fail = |why: Option<RedisError>| {
         // Its reply will never come: take its place in the queue away.
         let mut st = inner.state.lock().unwrap();
-        st.pending.retain(|s| !matches!(&s.kind, Kind::User(c) if Arc::ptr_eq(c, &cmd)));
+        let at = st.pending.iter().position(|s| matches!(&s.kind, Kind::User(c) if Arc::ptr_eq(c, &cmd)));
+        if let Some(gone) = at.and_then(|at| st.pending.remove(at)) {
+            st.held_bytes = st.held_bytes.saturating_sub(gone.cost);
+        }
         drop(st);
+        wake_writers(inner);
         if let Some(e) = why {
             end_cmd(inner, &cmd, Outcome::Failed(e));
         }
@@ -1935,9 +2085,12 @@ fn expire(inner: &Arc<Inner>, cmd: &Arc<Cmd>, qid: u64) {
     {
         let mut st = inner.state.lock().unwrap();
         if let Some(pos) = st.waiting.iter().position(|w| w.qid == qid) {
-            st.waiting.remove(pos);
+            if let Some(gone) = st.waiting.remove(pos) {
+                st.held_bytes = st.held_bytes.saturating_sub(gone.cost);
+            }
         }
     }
+    wake_writers(inner);
     end_cmd(inner, cmd, Outcome::Failed(RedisError::Timeout));
     // Part of a streamed argument is on the wire and the rest will not follow:
     // the connection cannot be used again, so it is closed.
@@ -2082,6 +2235,7 @@ fn connect_failed(inner: &Arc<Inner>, conn_id: u64, error: RedisError) {
     for w in waiting {
         end_cmd(inner, &w.cmd, Outcome::Failed(error.clone()));
     }
+    wake_writers(inner);
     pubsub::schedule_redial(inner);
 }
 
@@ -2142,6 +2296,7 @@ pub(crate) fn lost(inner: &Arc<Inner>, conn_id: u64, reason: &str) {
     for w in waiting {
         end_cmd(inner, &w.cmd, Outcome::Failed(why.clone()));
     }
+    wake_writers(inner);
     if inner.sub.is_some() {
         if was_ready {
             pubsub::sub_lost(inner, &why);
@@ -2432,6 +2587,7 @@ impl Conn {
                 st.pending.push_back(Sent {
                     kind: Kind::Internal(*step),
                     held: false,
+                    cost: 0,
                 });
             }
             st.last_rx = Instant::now();
@@ -2474,6 +2630,7 @@ impl Conn {
                 st.pending.push_back(Sent {
                     kind: Kind::User(w.cmd),
                     held: w.held,
+                    cost: w.cost,
                 });
             }
         };
@@ -2502,8 +2659,13 @@ impl Conn {
             if st.conn_id != self.conn_id {
                 return;
             }
-            st.pending.pop_front()
+            let sent = st.pending.pop_front();
+            if let Some(sent) = &sent {
+                st.held_bytes = st.held_bytes.saturating_sub(sent.cost);
+            }
+            sent
         };
+        wake_writers(&inner);
         let Some(sent) = sent else {
             // A reply for nothing: the stream has lost step with us.
             lost(&inner, self.conn_id, "the server sent a reply nobody asked for");
@@ -2571,6 +2733,7 @@ impl Conn {
         self.inner.state.lock().unwrap().pending.push_back(Sent {
             kind: Kind::Internal(step),
             held: false,
+            cost: 0,
         });
         endpoint.send(bytes);
     }

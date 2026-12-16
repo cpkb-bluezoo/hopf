@@ -11,6 +11,9 @@ use hopf_dns::DnsResolver;
 
 use crate::resp::RespLimits;
 
+/// The default of [`RedisConfig::max_pending_bytes`]: 16 MiB.
+pub const DEFAULT_MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
 /// How to reach one Redis or Valkey server, and what to say to it on
 /// connecting. Built with [`RedisConfig::new`] and the methods below.
 #[derive(Clone)]
@@ -28,6 +31,7 @@ pub struct RedisConfig {
     pub(crate) connect_timeout: Duration,
     pub(crate) command_timeout: Option<Duration>,
     pub(crate) max_pending: usize,
+    pub(crate) max_pending_bytes: usize,
     pub(crate) limits: RespLimits,
     pub(crate) max_field: usize,
     pub(crate) backoff_initial: Duration,
@@ -53,6 +57,7 @@ impl RedisConfig {
             connect_timeout: Duration::from_secs(5),
             command_timeout: Some(Duration::from_secs(10)),
             max_pending: 0,
+            max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             limits: RespLimits::default(),
             max_field: crate::DEFAULT_MAX_FIELD,
             backoff_initial: Duration::from_millis(100),
@@ -136,6 +141,25 @@ impl RedisConfig {
     /// default, is no limit.
     pub fn max_pending(mut self, max: usize) -> Self {
         self.max_pending = max;
+        self
+    }
+
+    /// How much may be waiting to be sent or answered, in bytes, before more
+    /// commands fail with
+    /// [`RedisError::Overloaded`](crate::RedisError::Overloaded). Each command
+    /// counts as its encoded length (streamed arguments aside, which are never
+    /// held) and a fixed 256 bytes for what the client keeps of it. A command
+    /// is taken whenever there is any room, so one larger than the limit can
+    /// still be sent, and the commands of a `MULTI` transaction already open
+    /// are taken whatever the room.
+    ///
+    /// A producer keeps within it with
+    /// [`RedisClient::write_room`](crate::RedisClient::write_room) and
+    /// [`RedisClient::on_writable`](crate::RedisClient::on_writable). Default
+    /// [`DEFAULT_MAX_PENDING_BYTES`](crate::DEFAULT_MAX_PENDING_BYTES); `0` is
+    /// no limit.
+    pub fn max_pending_bytes(mut self, max: usize) -> Self {
+        self.max_pending_bytes = max;
         self
     }
 
