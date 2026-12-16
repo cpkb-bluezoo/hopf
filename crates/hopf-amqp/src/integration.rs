@@ -317,15 +317,16 @@ fn publish_consume_roundtrip_with_forced_plain_mechanism() {
 
 #[derive(Default, Clone)]
 struct TxState {
+    /// The queue held the message before the commit was asked for.
+    leaked: bool,
     committed: bool,
-    delivered_after_commit: bool,
+    delivered: bool,
     error: Option<String>,
 }
 
 struct TxDriver {
     queue: String,
     state: Arc<Mutex<TxState>>,
-    published: bool,
 }
 
 impl AmqpClientDriver for TxDriver {
@@ -342,15 +343,7 @@ impl AmqpClientDriver for TxDriver {
     fn on_exchange_declare_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
 
     fn on_tx_select_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
-        client.queue_declare(
-            channel,
-            &self.queue,
-            false,
-            false,
-            true,
-            true,
-            &FieldTable::new(),
-        );
+        client.queue_declare(channel, &self.queue, false, false, true, true, &FieldTable::new());
     }
 
     fn on_queue_declare_ok(
@@ -361,28 +354,50 @@ impl AmqpClientDriver for TxDriver {
         _: u32,
         _: u32,
     ) {
-        client.basic_consume(channel, queue, "", false, true, false, &FieldTable::new());
+        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), Bytes::from_static(b"tx-message"));
+        // Ask the queue for it before committing. The broker takes what is on
+        // a channel in order, so the publish has been dealt with by then.
+        client.basic_get(channel, queue, true);
     }
 
-    fn on_consume_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, _: &str) {
-        // Published inside the still-open transaction: must not be
-        // delivered to the consumer until tx_commit.
-        client.basic_publish(
-            channel,
-            "",
-            &self.queue,
-            false,
-            false,
-            &BasicProperties::new(),
-            Bytes::from_static(b"tx-message"),
-        );
-        self.published = true;
+    fn on_get_empty(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
+        if self.state.lock().unwrap().committed {
+            return;
+        }
         client.tx_commit(channel);
     }
 
-    fn on_tx_commit_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {
+    fn on_tx_commit_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
         self.state.lock().unwrap().committed = true;
+        client.basic_get(channel, &self.queue, true);
     }
+
+    fn on_get_ok(
+        &mut self,
+        client: &mut dyn AmqpClientControl,
+        channel: u16,
+        _: u64,
+        _: bool,
+        _: &str,
+        _: &str,
+        _: u32,
+        _: &BasicProperties,
+        _: u64,
+    ) {
+        {
+            let mut s = self.state.lock().unwrap();
+            if !s.committed {
+                s.leaked = true;
+                drop(s);
+                client.tx_commit(channel);
+                return;
+            }
+            s.delivered = true;
+        }
+        client.connection_close(200, "tx integration done");
+    }
+
+    fn on_consume_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16, _: &str) {}
 
     fn on_delivery_start(
         &mut self,
@@ -399,13 +414,7 @@ impl AmqpClientDriver for TxDriver {
 
     fn on_delivery_data(&mut self, _: u16, _: &[u8]) {}
 
-    fn on_delivery_complete(&mut self, client: &mut dyn AmqpClientControl, _channel: u16) {
-        let mut s = self.state.lock().unwrap();
-        // If this fires before `committed`, tx isolation is broken.
-        s.delivered_after_commit = s.committed;
-        drop(s);
-        client.connection_close(200, "tx integration done");
-    }
+    fn on_delivery_complete(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
 
     fn on_error(&mut self, err: &io::Error) {
         self.state.lock().unwrap().error = Some(err.to_string());
@@ -424,12 +433,11 @@ impl AmqpClientHandlerFactory for TxFactory {
         Box::new(TxDriver {
             queue: self.queue.clone(),
             state: Arc::clone(&self.state),
-            published: false,
         })
     }
 }
 
-/// A message published inside a transaction must only reach a consumer
+/// A message published inside a transaction must only reach the queue
 /// once the transaction commits (RFC: AMQP 0-9-1 §1.9, `tx` class).
 #[test]
 fn tx_commit_gates_delivery() {
@@ -453,11 +461,11 @@ fn tx_commit_gates_delivery() {
         &state,
         15,
         |s| &s.error,
-        |s| s.delivered_after_commit,
+        |s| s.delivered,
         "tx commit + delivery",
     );
     assert!(s.committed);
-    assert!(s.delivered_after_commit, "message delivered before commit");
+    assert!(!s.leaked, "the message reached the queue before the commit");
 }
 
 #[derive(Default, Clone)]
