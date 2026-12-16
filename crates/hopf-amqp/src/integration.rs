@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hopf_core::Bytes;
 use hopf_core::{Runtime, RuntimeConfig};
 
 use crate::client::{
@@ -85,7 +86,7 @@ impl AmqpClientDriver for IntegDriver {
             false,
             false,
             &props,
-            b"hopf-amqp integration",
+            Bytes::from_static(b"hopf-amqp integration"),
         );
         self.state.lock().unwrap().published = true;
     }
@@ -373,7 +374,7 @@ impl AmqpClientDriver for TxDriver {
             false,
             false,
             &BasicProperties::new(),
-            b"tx-message",
+            Bytes::from_static(b"tx-message"),
         );
         self.published = true;
         client.tx_commit(channel);
@@ -509,7 +510,7 @@ impl AmqpClientDriver for GetDriver {
             false,
             false,
             &BasicProperties::new(),
-            b"get-message",
+            Bytes::from_static(b"get-message"),
         );
         // No publisher confirms on this channel — fixed delay stands in for
         // "publish has reached the broker" before polling for it.
@@ -660,7 +661,7 @@ impl AmqpClientDriver for RecoverDriver {
             false,
             false,
             &BasicProperties::new(),
-            b"recover-message",
+            Bytes::from_static(b"recover-message"),
         );
         client.basic_consume(channel, queue, "", false, false, false, &FieldTable::new());
     }
@@ -908,7 +909,7 @@ impl AmqpClientDriver for RecoveryDriver {
             // with no code on our side re-running that choreography.
             let mut props = BasicProperties::new();
             props.content_type = Some("text/plain".into());
-            client.basic_publish(channel, "", &self.queue, false, false, &props, b"post-recovery");
+            client.basic_publish(channel, "", &self.queue, false, false, &props, Bytes::from_static(b"post-recovery"));
         }
     }
 
@@ -1017,6 +1018,26 @@ struct StreamingPublishDriver {
     state: Arc<Mutex<StreamingPublishState>>,
     expected_body: Vec<u8>,
     received: Vec<u8>,
+    /// What the connection has not taken yet.
+    to_send: Bytes,
+}
+
+impl StreamingPublishDriver {
+    /// Give the body in pieces for as long as they are taken whole. Their size
+    /// is unrelated to the broker's negotiated frame_max, which the client
+    /// splits them by.
+    fn feed(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
+        while !self.to_send.is_empty() {
+            let mut piece = self.to_send.slice(..self.to_send.len().min(4096));
+            let offered = piece.len();
+            client.basic_publish_body(channel, &mut piece);
+            let _taken = self.to_send.split_to(offered - piece.len());
+            if !piece.is_empty() {
+                // `on_writable` follows.
+                return;
+            }
+        }
+    }
 }
 
 impl AmqpClientDriver for StreamingPublishDriver {
@@ -1048,13 +1069,12 @@ impl AmqpClientDriver for StreamingPublishDriver {
         client.basic_publish_start(
             channel, "", &self.queue, false, false, &props, self.expected_body.len() as u64,
         );
-        // Chunk size deliberately doesn't divide the body length evenly,
-        // and is unrelated to the broker's negotiated frame_max — the
-        // point of streaming is that neither has to line up with the
-        // other; basic_publish_body re-splits internally as needed.
-        for chunk in self.expected_body.clone().chunks(4096) {
-            client.basic_publish_body(channel, chunk);
-        }
+        self.to_send = Bytes::copy_from_slice(&self.expected_body);
+        self.feed(client, channel);
+    }
+
+    fn on_writable(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
+        self.feed(client, channel);
     }
 
     fn on_delivery_start(
@@ -1100,15 +1120,15 @@ impl AmqpClientHandlerFactory for StreamingPublishFactory {
             // Deliberately larger than any reasonable frame_max, so
             // basic_publish_body's internal splitting is actually
             // exercised over multiple wire frames per chunk too.
-            expected_body: test_body(200_000),
+            expected_body: test_body(4 << 20),
+            to_send: Bytes::new(),
             received: Vec::new(),
         })
     }
 }
 
-/// Publishes a 200KB body via `basic_publish_start`/`basic_publish_body`
-/// in 4096-byte pieces (neither aligned with the broker's frame_max nor
-/// evenly dividing the body length) and verifies the consumer reassembles
+/// Publishes a 4 MiB body via `basic_publish_start`/`basic_publish_body`, at
+/// the pace the connection takes it, and verifies the consumer reassembles
 /// exactly the original bytes.
 #[test]
 fn streaming_publish_reassembles_to_original_bytes() {
@@ -1299,8 +1319,8 @@ fn direct_exchange_routes_only_matching_binding_key() {
                 bindings: vec![(q1.clone(), "key1".into()), (q2.clone(), "key2".into())],
                 state: Arc::clone(&state),
                 publish: Arc::new(move |channel, client| {
-                    client.basic_publish(channel, &ex_for_publish, "key1", false, false, &BasicProperties::new(), b"for-q1");
-                    client.basic_publish(channel, &ex_for_publish, "key2", false, false, &BasicProperties::new(), b"for-q2");
+                    client.basic_publish(channel, &ex_for_publish, "key1", false, false, &BasicProperties::new(), Bytes::from_static(b"for-q1"));
+                    client.basic_publish(channel, &ex_for_publish, "key2", false, false, &BasicProperties::new(), Bytes::from_static(b"for-q2"));
                 }),
             }),
         )
@@ -1341,7 +1361,7 @@ fn fanout_exchange_delivers_to_all_bound_queues() {
                 bindings: vec![(q1.clone(), String::new()), (q2.clone(), String::new())],
                 state: Arc::clone(&state),
                 publish: Arc::new(move |channel, client| {
-                    client.basic_publish(channel, &ex_for_publish, "ignored", false, false, &BasicProperties::new(), b"broadcast");
+                    client.basic_publish(channel, &ex_for_publish, "ignored", false, false, &BasicProperties::new(), Bytes::from_static(b"broadcast"));
                 }),
             }),
         )
@@ -1384,11 +1404,11 @@ fn topic_exchange_wildcard_routing() {
                 state: Arc::clone(&state),
                 publish: Arc::new(move |channel, client| {
                     // Matches q1 only ("orange.*").
-                    client.basic_publish(channel, &ex_for_publish, "orange.fox", false, false, &BasicProperties::new(), b"m1");
+                    client.basic_publish(channel, &ex_for_publish, "orange.fox", false, false, &BasicProperties::new(), Bytes::from_static(b"m1"));
                     // Matches q2 only ("*.rabbit").
-                    client.basic_publish(channel, &ex_for_publish, "lazy.rabbit", false, false, &BasicProperties::new(), b"m2");
+                    client.basic_publish(channel, &ex_for_publish, "lazy.rabbit", false, false, &BasicProperties::new(), Bytes::from_static(b"m2"));
                     // Matches neither binding.
-                    client.basic_publish(channel, &ex_for_publish, "quick.fox", false, false, &BasicProperties::new(), b"m3");
+                    client.basic_publish(channel, &ex_for_publish, "quick.fox", false, false, &BasicProperties::new(), Bytes::from_static(b"m3"));
                 }),
             }),
         )
@@ -1436,7 +1456,7 @@ impl AmqpClientDriver for ExchangeDeleteDriver {
             // Second channel, opened after the exchange was deleted —
             // publishing to a gone exchange must close *this* channel with
             // 404 (NOT_FOUND), not tear down the whole connection.
-            client.basic_publish(channel, &self.exchange, "", false, false, &BasicProperties::new(), b"should not route");
+            client.basic_publish(channel, &self.exchange, "", false, false, &BasicProperties::new(), Bytes::from_static(b"should not route"));
         }
     }
 
@@ -1557,7 +1577,7 @@ impl AmqpClientDriver for QueueUnbindDriver {
     }
 
     fn on_consume_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, _: &str) {
-        client.basic_publish(channel, &self.exchange, "", false, false, &BasicProperties::new(), b"before-unbind");
+        client.basic_publish(channel, &self.exchange, "", false, false, &BasicProperties::new(), Bytes::from_static(b"before-unbind"));
     }
 
     fn on_delivery_start(&mut self, _: u16, _: &str, _: u64, _: bool, _: &str, _: &str, _: &BasicProperties, _: u64) {}
@@ -1570,7 +1590,7 @@ impl AmqpClientDriver for QueueUnbindDriver {
 
     fn on_queue_unbind_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
         self.state.lock().unwrap().unbound = true;
-        client.basic_publish(channel, &self.exchange, "", false, false, &BasicProperties::new(), b"after-unbind");
+        client.basic_publish(channel, &self.exchange, "", false, false, &BasicProperties::new(), Bytes::from_static(b"after-unbind"));
         // No consumer path will fire for this one (the binding is gone) —
         // poll with basic.get instead, once the publish has had time to
         // reach the broker.
@@ -1680,7 +1700,7 @@ impl AmqpClientDriver for QueuePurgeDriver {
         for i in 0..5 {
             client.basic_publish(
                 channel, "", queue, false, false, &BasicProperties::new(),
-                format!("purge-me-{i}").as_bytes(),
+                format!("purge-me-{i}").into(),
             );
         }
         // No publisher confirms on this channel — a fixed delay stands in
@@ -1787,7 +1807,7 @@ impl AmqpClientDriver for QosDriver {
         for i in 0..3 {
             client.basic_publish(
                 channel, "", &self.queue, false, false, &BasicProperties::new(),
-                format!("qos-{i}").as_bytes(),
+                format!("qos-{i}").into(),
             );
         }
         // No publisher confirms on this channel — a fixed delay stands in
@@ -1912,7 +1932,7 @@ impl AmqpClientDriver for NackDriver {
     fn on_exchange_declare_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
 
     fn on_queue_declare_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, queue: &str, _: u32, _: u32) {
-        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), b"nack-me");
+        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), Bytes::from_static(b"nack-me"));
         client.basic_consume(channel, queue, "", false, false, false, &FieldTable::new());
     }
 
@@ -2028,7 +2048,7 @@ impl AmqpClientDriver for RejectDriver {
     fn on_exchange_declare_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
 
     fn on_queue_declare_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, queue: &str, _: u32, _: u32) {
-        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), b"reject-me");
+        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), Bytes::from_static(b"reject-me"));
         client.basic_consume(channel, queue, "", false, false, false, &FieldTable::new());
     }
 
@@ -2133,7 +2153,7 @@ impl AmqpClientDriver for MandatoryReturnDriver {
         // construction, whatever the routing key.
         client.basic_publish(
             channel, &self.exchange, "nobody.listens", true, false,
-            &BasicProperties::new(), b"mandatory-unroutable",
+            &BasicProperties::new(), Bytes::from_static(b"mandatory-unroutable"),
         );
     }
 
@@ -2394,7 +2414,7 @@ impl AmqpClientDriver for PropertiesDriver {
     fn on_exchange_declare_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
 
     fn on_queue_declare_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, queue: &str, _: u32, _: u32) {
-        client.basic_publish(channel, "", queue, false, false, &self.sent, b"props-body");
+        client.basic_publish(channel, "", queue, false, false, &self.sent, Bytes::from_static(b"props-body"));
         client.basic_consume(channel, queue, "", false, true, false, &FieldTable::new());
     }
 
@@ -2539,7 +2559,7 @@ impl AmqpClientDriver for TtlPublisherDriver {
         s.declared = true;
         s.published = true;
         drop(s);
-        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), b"expire-me");
+        client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), Bytes::from_static(b"expire-me"));
         client.connection_close(200, "ttl publisher done");
     }
 
@@ -2716,8 +2736,8 @@ impl AmqpClientDriver for MultiChannelDriver {
         let q1 = self.queues.get(&1).expect("channel 1 queue").clone();
         let q2 = self.queues.get(&2).expect("channel 2 queue").clone();
         for i in 0..3u32 {
-            client.basic_publish(1, "", &q1, false, false, &BasicProperties::new(), format!("ch1-{i}").as_bytes());
-            client.basic_publish(2, "", &q2, false, false, &BasicProperties::new(), format!("ch2-{i}").as_bytes());
+            client.basic_publish(1, "", &q1, false, false, &BasicProperties::new(), format!("ch1-{i}").into());
+            client.basic_publish(2, "", &q2, false, false, &BasicProperties::new(), format!("ch2-{i}").into());
         }
     }
 
@@ -2944,7 +2964,7 @@ impl AmqpClientDriver for LargePublishDriver {
         // than any reasonable negotiated frame_max — the non-streaming
         // path (unlike basic_publish_start/basic_publish_body) has to do
         // its own internal content-frame splitting in one shot.
-        client.basic_publish(channel, "", &self.queue, false, false, &props, &self.expected_body);
+        client.basic_publish(channel, "", &self.queue, false, false, &props, Bytes::copy_from_slice(&self.expected_body));
     }
 
     fn on_delivery_start(&mut self, _: u16, _: &str, _: u64, _: bool, _: &str, _: &str, _: &BasicProperties, body_len: u64) {
@@ -3104,7 +3124,7 @@ impl AmqpClientDriver for MultiChannelRecoveryDriver {
             // and confirm it still reaches the queue bound to it.
             let mut props = BasicProperties::new();
             props.content_type = Some("text/plain".into());
-            client.basic_publish(channel, &self.exchange, "", false, false, &props, b"post-recovery");
+            client.basic_publish(channel, &self.exchange, "", false, false, &props, Bytes::from_static(b"post-recovery"));
         }
     }
 

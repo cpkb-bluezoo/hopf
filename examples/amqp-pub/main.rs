@@ -76,7 +76,7 @@ impl AmqpClientDriver for PubDriver {
             false,
             false,
             &props,
-            &self.payload,
+            std::mem::take(&mut self.payload).into(),
         );
     }
 

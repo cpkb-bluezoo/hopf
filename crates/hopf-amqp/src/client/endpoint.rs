@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hopf_auth::{create_client, SaslClient, SaslClientStep, SaslMechanism};
-use hopf_core::{Endpoint, ProtocolHandler, SharedTlsConnector, TimerHandle};
+use hopf_core::{Bytes, Endpoint, ProtocolHandler, SharedTlsConnector, TimerHandle};
 
 use crate::codec::encode::{
-    encode_content, encode_content_body_chunk, encode_content_header, encode_heartbeat,
+    encode_content_header, encode_heartbeat,
     encode_method, encode_protocol_header,
 };
 use crate::codec::methods::{
@@ -35,6 +35,7 @@ use crate::codec::types::{
 use crate::codec::{AmqpError, BasicProperties};
 
 use super::handlers::{AmqpClientControl, AmqpClientDriver, AmqpClientHandlerFactory, BasicReturnInfo};
+use super::outgoing::Outgoing;
 
 /// The client's outbound heartbeat: a timer that sends a heartbeat frame
 /// every negotiated interval and then schedules the next one.
@@ -189,6 +190,8 @@ pub struct AmqpClientEndpoint {
     /// In-flight content reassembly, keyed by channel (see
     /// [`PendingChannelContent`]).
     pending: HashMap<u16, PendingChannelContent>,
+    /// What is waiting to be sent.
+    outgoing: Outgoing,
 }
 
 impl AmqpClientEndpoint {
@@ -217,11 +220,21 @@ impl AmqpClientEndpoint {
             closed: false,
             next_publish_tag: HashMap::new(),
             pending: HashMap::new(),
+            outgoing: Outgoing::default(),
         }
     }
 
     fn send_method(&mut self, endpoint: &mut dyn Endpoint, channel: u16, class_id: u16, method_id: u16, args: &[u8]) {
-        endpoint.send(&encode_method(channel, class_id, method_id, args));
+        self.outgoing.frames(endpoint, channel, encode_method(channel, class_id, method_id, args));
+    }
+
+    /// Carry on sending, and tell the driver of the room there is, if the
+    /// connection has said it has some.
+    fn service_outgoing(&mut self, endpoint: &mut dyn Endpoint) {
+        for channel in self.outgoing.service(endpoint, self.negotiated_frame_max) {
+            self.with_driver_control(endpoint, |d, c| d.on_writable(c, channel));
+        }
+        self.outgoing.arm(endpoint);
     }
 
     fn with_driver_control<F>(&mut self, endpoint: &mut dyn Endpoint, f: F)
@@ -531,12 +544,15 @@ impl AmqpClientEndpoint {
                             return;
                         }
                     };
+                    // The broker takes nothing more on the channel but this.
+                    self.outgoing.drop_channel(channel);
                     self.send_method(endpoint, channel, class::CHANNEL, channel_ids::CLOSE_OK, &[]);
                     self.with_driver_control(endpoint, |d, c| {
                         d.on_channel_close(c, channel, close.reply_code, &close.reply_text);
                     });
                 }
                 channel_ids::CLOSE_OK => {
+                    self.outgoing.drop_channel(channel);
                     self.with_driver_control(endpoint, |d, c| {
                         d.on_channel_close(c, channel, reply::SUCCESS, "OK");
                     });
@@ -908,6 +924,41 @@ struct ControlAdapter<'a> {
     endpoint: &'a mut dyn Endpoint,
 }
 
+impl ControlAdapter<'_> {
+    /// Send `basic.publish` and the content header. `false` if they could not
+    /// be encoded, which ends the connection.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_head(
+        &mut self,
+        channel: u16,
+        exchange: &str,
+        routing_key: &str,
+        mandatory: bool,
+        immediate: bool,
+        properties: &BasicProperties,
+        body_len: u64,
+    ) -> bool {
+        let head = encode_basic_publish(exchange, routing_key, mandatory, immediate).and_then(|args| {
+            let mut frames = encode_method(channel, class::BASIC, basic::PUBLISH, &args);
+            frames.extend(encode_content_header(channel, body_len, properties)?);
+            Ok(frames)
+        });
+        match head {
+            Ok(frames) => {
+                self.inner.outgoing.frames(self.endpoint, channel, frames);
+                if let Some(tag) = self.inner.next_publish_tag.get_mut(&channel) {
+                    *tag = tag.saturating_add(1);
+                }
+                true
+            }
+            Err(e) => {
+                self.inner.fail_io(self.endpoint, &e.to_string());
+                false
+            }
+        }
+    }
+}
+
 impl AmqpClientControl for ControlAdapter<'_> {
     fn channel_open(&mut self, channel_id: u16) {
         if channel_id == 0 || channel_id > self.inner.negotiated_channel_max {
@@ -1098,28 +1149,11 @@ impl AmqpClientControl for ControlAdapter<'_> {
         mandatory: bool,
         immediate: bool,
         properties: &BasicProperties,
-        body: &[u8],
+        body: Bytes,
     ) {
-        match encode_basic_publish(exchange, routing_key, mandatory, immediate) {
-            Ok(args) => {
-                self.inner.send_method(
-                    self.endpoint,
-                    channel,
-                    class::BASIC,
-                    basic::PUBLISH,
-                    &args,
-                );
-                match encode_content(channel, properties, body, self.inner.negotiated_frame_max) {
-                    Ok(frames) => {
-                        self.endpoint.send(&frames);
-                        if let Some(tag) = self.inner.next_publish_tag.get_mut(&channel) {
-                            *tag = tag.saturating_add(1);
-                        }
-                    }
-                    Err(e) => self.inner.fail_io(self.endpoint, &e.to_string()),
-                }
-            }
-            Err(e) => self.inner.fail_io(self.endpoint, &e.to_string()),
+        if self.publish_head(channel, exchange, routing_key, mandatory, immediate, properties, body.len() as u64) {
+            let frame_max = self.inner.negotiated_frame_max;
+            self.inner.outgoing.body(self.endpoint, channel, body, frame_max);
         }
     }
 
@@ -1133,26 +1167,22 @@ impl AmqpClientControl for ControlAdapter<'_> {
         properties: &BasicProperties,
         body_len: u64,
     ) {
-        match encode_basic_publish(exchange, routing_key, mandatory, immediate) {
-            Ok(args) => {
-                self.inner.send_method(self.endpoint, channel, class::BASIC, basic::PUBLISH, &args);
-                match encode_content_header(channel, body_len, properties) {
-                    Ok(header) => {
-                        self.endpoint.send(&header);
-                        if let Some(tag) = self.inner.next_publish_tag.get_mut(&channel) {
-                            *tag = tag.saturating_add(1);
-                        }
-                    }
-                    Err(e) => self.inner.fail_io(self.endpoint, &e.to_string()),
-                }
-            }
-            Err(e) => self.inner.fail_io(self.endpoint, &e.to_string()),
+        if self.publish_head(channel, exchange, routing_key, mandatory, immediate, properties, body_len) {
+            self.inner.outgoing.streamed(channel, body_len);
         }
     }
 
-    fn basic_publish_body(&mut self, channel: u16, chunk: &[u8]) {
-        let frames = encode_content_body_chunk(channel, chunk, self.inner.negotiated_frame_max);
-        self.endpoint.send(&frames);
+    fn basic_publish_body(&mut self, channel: u16, data: &mut Bytes) {
+        let frame_max = self.inner.negotiated_frame_max;
+        self.inner.outgoing.feed(self.endpoint, channel, data, frame_max);
+    }
+
+    fn write_room(&self, channel: u16) -> usize {
+        self.inner.outgoing.write_room(self.endpoint.write_room(), channel)
+    }
+
+    fn on_writable(&mut self, channel: u16) {
+        self.inner.outgoing.want(self.endpoint, channel);
     }
 
     fn basic_qos(&mut self, channel: u16, prefetch_size: u32, prefetch_count: u16, global: bool) {
@@ -1277,13 +1307,10 @@ impl AmqpClientControl for ControlAdapter<'_> {
             method_id: 0,
         };
         match args.encode() {
-            Ok(a) => self.inner.send_method(
-                self.endpoint,
-                0,
-                class::CONNECTION,
-                connection::CLOSE,
-                &a,
-            ),
+            Ok(a) => {
+                let frame = encode_method(0, class::CONNECTION, connection::CLOSE, &a);
+                self.inner.outgoing.close(self.endpoint, frame);
+            }
             Err(e) => self.inner.fail_io(self.endpoint, &e.to_string()),
         }
     }
@@ -1331,6 +1358,8 @@ impl ProtocolHandler for AmqpClientEndpoint {
     }
 
     fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+        // Entered with nothing new when the connection has room again.
+        self.service_outgoing(endpoint);
         hopf_core::with_slice(buf, |data| {
             // Take ownership of parser temporarily to avoid borrow conflicts.
             let mut parser = std::mem::replace(
@@ -1355,6 +1384,7 @@ impl ProtocolHandler for AmqpClientEndpoint {
 
     fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {
         self.cancel_timers();
+        self.outgoing.clear();
         if let Some(ref mut d) = self.driver {
             d.on_disconnected();
         }
@@ -1370,6 +1400,7 @@ impl ProtocolHandler for AmqpClientEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::encode::encode_content_body_chunk;
 
     #[test]
     fn default_prefers_plain_over_amqplain() {

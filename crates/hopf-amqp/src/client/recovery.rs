@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hopf_core::Bytes;
 use hopf_core::retry::{RetryPolicy, RetryState};
 use hopf_core::Runtime;
 
@@ -501,7 +502,7 @@ impl AmqpClientControl for TrackingControl<'_> {
         mandatory: bool,
         immediate: bool,
         properties: &BasicProperties,
-        body: &[u8],
+        body: Bytes,
     ) {
         self.inner
             .basic_publish(channel, exchange, routing_key, mandatory, immediate, properties, body);
@@ -522,8 +523,16 @@ impl AmqpClientControl for TrackingControl<'_> {
         );
     }
 
-    fn basic_publish_body(&mut self, channel: u16, chunk: &[u8]) {
-        self.inner.basic_publish_body(channel, chunk);
+    fn basic_publish_body(&mut self, channel: u16, data: &mut Bytes) {
+        self.inner.basic_publish_body(channel, data);
+    }
+
+    fn write_room(&self, channel: u16) -> usize {
+        self.inner.write_room(channel)
+    }
+
+    fn on_writable(&mut self, channel: u16) {
+        self.inner.on_writable(channel);
     }
 
     fn basic_qos(&mut self, channel: u16, prefetch_size: u32, prefetch_count: u16, global: bool) {
@@ -857,6 +866,11 @@ impl AmqpClientDriver for RecoveringDriver {
         self.shared.with_user_driver(|d| d.on_flow_ok(&mut tracked, channel, active));
     }
 
+    fn on_writable(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
+        let mut tracked = TrackingControl { inner: client, topology: &self.shared.topology };
+        self.shared.with_user_driver(|d| d.on_writable(&mut tracked, channel));
+    }
+
     fn on_flow(&mut self, client: &mut dyn AmqpClientControl, channel: u16, active: bool) {
         let mut tracked = TrackingControl { inner: client, topology: &self.shared.topology };
         self.shared.with_user_driver(|d| d.on_flow(&mut tracked, channel, active));
@@ -1164,9 +1178,11 @@ mod tests {
             fn queue_purge(&mut self, _: u16, _: &str) {}
             fn queue_delete(&mut self, _: u16, _: &str, _: bool, _: bool) {}
             fn confirm_select(&mut self, _: u16) {}
-            fn basic_publish(&mut self, _: u16, _: &str, _: &str, _: bool, _: bool, _: &BasicProperties, _: &[u8]) {}
+            fn basic_publish(&mut self, _: u16, _: &str, _: &str, _: bool, _: bool, _: &BasicProperties, _: Bytes) {}
             fn basic_publish_start(&mut self, _: u16, _: &str, _: &str, _: bool, _: bool, _: &BasicProperties, _: u64) {}
-            fn basic_publish_body(&mut self, _: u16, _: &[u8]) {}
+            fn basic_publish_body(&mut self, _: u16, _: &mut Bytes) {}
+            fn write_room(&self, _: u16) -> usize { 0 }
+            fn on_writable(&mut self, _: u16) {}
             fn basic_qos(&mut self, _: u16, _: u32, _: u16, _: bool) {}
             fn basic_consume(&mut self, _: u16, queue: &str, consumer_tag: &str, _: bool, _: bool, _: bool, _: &FieldTable) {
                 self.0.push(format!("basic_consume({queue},{consumer_tag})"));
@@ -1327,9 +1343,11 @@ mod tests {
         fn queue_purge(&mut self, _: u16, _: &str) {}
         fn queue_delete(&mut self, _: u16, _: &str, _: bool, _: bool) {}
         fn confirm_select(&mut self, _: u16) {}
-        fn basic_publish(&mut self, _: u16, _: &str, _: &str, _: bool, _: bool, _: &BasicProperties, _: &[u8]) {}
+        fn basic_publish(&mut self, _: u16, _: &str, _: &str, _: bool, _: bool, _: &BasicProperties, _: Bytes) {}
         fn basic_publish_start(&mut self, _: u16, _: &str, _: &str, _: bool, _: bool, _: &BasicProperties, _: u64) {}
-        fn basic_publish_body(&mut self, _: u16, _: &[u8]) {}
+        fn basic_publish_body(&mut self, _: u16, _: &mut Bytes) {}
+            fn write_room(&self, _: u16) -> usize { 0 }
+            fn on_writable(&mut self, _: u16) {}
         fn basic_qos(&mut self, _: u16, _: u32, _: u16, _: bool) {}
         fn basic_consume(&mut self, _: u16, queue: &str, consumer_tag: &str, _: bool, _: bool, _: bool, _: &FieldTable) {
             self.log.lock().unwrap().push(format!("basic_consume({queue},{consumer_tag})"));

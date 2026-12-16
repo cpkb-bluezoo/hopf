@@ -12,6 +12,7 @@
 //! ```no_run
 //! use std::sync::Arc;
 //! use hopf_core::{Runtime, RuntimeConfig};
+//! use hopf_core::Bytes;
 //! use hopf_amqp::client::{AmqpClient, AmqpClientControl, AmqpClientDriver, AmqpClientHandlerFactory};
 //! use hopf_amqp::codec::{BasicProperties, FieldTable};
 //!
@@ -26,7 +27,7 @@
 //!     fn on_channel_close(&mut self, _: &mut dyn AmqpClientControl, _: u16, _: u16, _: &str) {}
 //!     fn on_exchange_declare_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
 //!     fn on_queue_declare_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, queue: &str, _: u32, _: u32) {
-//!         client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), b"hi");
+//!         client.basic_publish(channel, "", queue, false, false, &BasicProperties::new(), Bytes::from_static(b"hi"));
 //!     }
 //!     fn on_consume_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16, _: &str) {}
 //!     fn on_delivery_start(&mut self, _: u16, _: &str, _: u64, _: bool, _: &str, _: &str, _: &BasicProperties, _: u64) {}
@@ -48,6 +49,7 @@ mod endpoint;
 mod error;
 mod facade;
 mod handlers;
+mod outgoing;
 mod recovery;
 #[cfg(test)]
 mod session_tests;

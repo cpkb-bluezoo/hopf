@@ -9,6 +9,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hopf_core::Bytes;
 use hopf_core::testing::Peer;
 
 use super::endpoint::{AmqpClientEndpoint, AmqpClientParams};
@@ -54,6 +55,9 @@ impl Driver {
 impl AmqpClientDriver for Driver {
     fn on_connection_open(&mut self, c: &mut dyn AmqpClientControl) {
         self.note(c, "open".into());
+    }
+    fn on_writable(&mut self, c: &mut dyn AmqpClientControl, ch: u16) {
+        self.note(c, format!("writable:{ch}"));
     }
     fn on_channel_open(&mut self, c: &mut dyn AmqpClientControl, ch: u16) {
         self.note(c, format!("channel_open:{ch}"));
@@ -1018,7 +1022,7 @@ fn a_publish_is_a_method_a_header_and_body_frames() {
             if e == "open" {
                 let mut props = BasicProperties::new();
                 props.content_type = Some("text/plain".into());
-                c.basic_publish(1, "ex", "rk", false, false, &props, b"hello");
+                c.basic_publish(1, "ex", "rk", false, false, &props, Bytes::from_static(b"hello"));
             }
         },
         131_072,
@@ -1038,7 +1042,7 @@ fn a_big_publish_is_split_to_the_negotiated_frame_size() {
     let sent = publisher(
         |e, c| {
             if e == "open" {
-                c.basic_publish(1, "", "q", false, false, &BasicProperties::new(), &[7u8; 10_000]);
+                c.basic_publish(1, "", "q", false, false, &BasicProperties::new(), vec![7u8; 10_000].into());
             }
         },
         4096,
@@ -1061,8 +1065,8 @@ fn a_streamed_publish_sends_the_header_then_each_chunk() {
         |e, c| {
             if e == "open" {
                 c.basic_publish_start(1, "", "q", false, false, &BasicProperties::new(), 6);
-                c.basic_publish_body(1, b"abc");
-                c.basic_publish_body(1, b"def");
+                c.basic_publish_body(1, &mut Bytes::from_static(b"abc"));
+                c.basic_publish_body(1, &mut Bytes::from_static(b"def"));
             }
         },
         131_072,
@@ -1070,6 +1074,181 @@ fn a_streamed_publish_sends_the_header_then_each_chunk() {
     let out = decode(&sent);
     assert_eq!(out[1], Out::Header { ch: 1, size: 6 });
     assert_eq!(out[2..], [Out::Body { ch: 1, len: 3 }, Out::Body { ch: 1, len: 3 }]);
+}
+
+/// A connection closes itself once too much is queued on it, so a body must
+/// be given to it only as it takes it.
+#[test]
+fn a_large_publish_waits_for_room_on_the_connection() {
+    const BODY: usize = 8 << 20;
+    let (mut peer, _events) = connect_with(
+        params(),
+        Box::new(|e, c| {
+            if e == "open" {
+                c.basic_publish(1, "", "q", false, false, &BasicProperties::new(), vec![7u8; BODY].into());
+            }
+        }),
+    );
+    peer.run_bytes(&start("PLAIN"));
+    peer.run_bytes(&tune(2047, 131_072, 0));
+    let mut sent = peer.run_bytes(&open_ok());
+    let mut all = Vec::new();
+    while !sent.is_empty() {
+        assert!(sent.len() <= hopf_core::WRITE_HIGH_WATER + 1024, "{} bytes queued at once", sent.len());
+        all.append(&mut sent);
+        peer.drain();
+        sent = peer.take_bytes();
+    }
+    let body: usize = decode(&all)
+        .into_iter()
+        .map(|o| match o {
+            Out::Body { len, .. } => len,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(body, BODY);
+}
+
+/// Everything the client sends from `connection.open-ok` on, taking it from the
+/// connection until it stops.
+fn all_sent(react: impl FnMut(&str, &mut dyn AmqpClientControl) + Send + 'static) -> (Vec<Out>, Vec<String>) {
+    let (mut peer, events) = connect_with(params(), Box::new(react));
+    peer.run_bytes(&start("PLAIN"));
+    peer.run_bytes(&tune(2047, 131_072, 0));
+    let mut sent = peer.run_bytes(&open_ok());
+    let mut all = Vec::new();
+    loop {
+        assert!(sent.len() <= hopf_core::WRITE_HIGH_WATER + 1024, "{} bytes queued at once", sent.len());
+        all.append(&mut sent);
+        peer.drain();
+        sent = peer.take_bytes();
+        if sent.is_empty() {
+            break;
+        }
+    }
+    (decode(&all), seen(&events))
+}
+
+/// The bodies and methods on each channel, in order, with the length of each
+/// run of body frames added up.
+fn story(out: &[Out]) -> Vec<String> {
+    let mut story: Vec<String> = Vec::new();
+    let mut run: Option<(u16, usize)> = None;
+    for item in out {
+        match item {
+            Out::Body { ch, len } if run.is_some_and(|(c, _)| c == *ch) => run.as_mut().unwrap().1 += len,
+            _ => {
+                if let Some((ch, len)) = run.take() {
+                    story.push(format!("{ch} body {len}"));
+                }
+                match item {
+                    Out::Body { ch, len } => run = Some((*ch, *len)),
+                    Out::Header { ch, size } => story.push(format!("{ch} header {size}")),
+                    Out::Method { ch, class, method, .. } => story.push(format!("{ch} {class}.{method}")),
+                    Out::Heartbeat => {}
+                }
+            }
+        }
+    }
+    if let Some((ch, len)) = run {
+        story.push(format!("{ch} body {len}"));
+    }
+    story
+}
+
+/// Gives `body` for as long as it is taken.
+fn give(c: &mut dyn AmqpClientControl, ch: u16, body: &mut Bytes) {
+    c.basic_publish_body(ch, body);
+}
+
+#[test]
+fn a_streamed_body_takes_only_what_fits_and_asks_for_the_rest() {
+    const BODY: usize = 1 << 20;
+    let mut body = Bytes::from(vec![7u8; BODY]);
+    let (out, events) = all_sent(move |e, c| {
+        if e == "open" {
+            c.basic_publish_start(1, "", "q", false, false, &BasicProperties::new(), BODY as u64);
+            give(c, 1, &mut body);
+            assert!(!body.is_empty(), "the whole of it was taken at once");
+        } else if e == "writable:1" {
+            give(c, 1, &mut body);
+        }
+    });
+    let story = story(&out);
+    assert_eq!(story[2..], [format!("1 body {BODY}")]);
+    assert!(events.iter().filter(|e| *e == "writable:1").count() > 4, "{events:?}");
+}
+
+#[test]
+fn what_follows_a_body_on_its_channel_waits_for_it() {
+    const BODY: usize = 1 << 20;
+    let (out, _) = all_sent(|e, c| {
+        if e == "open" {
+            let props = BasicProperties::new();
+            c.basic_publish(1, "", "q", false, false, &props, vec![1u8; BODY].into());
+            assert_eq!(c.write_room(1), 0, "the body is still going");
+            c.basic_ack(1, 1, false);
+            c.basic_publish(1, "", "q", false, false, &props, Bytes::from_static(b"next"));
+            // Another channel is not held back by it.
+            c.basic_ack(2, 2, false);
+        }
+    });
+    let all = story(&out);
+    let publish = format!("{}.{}", class::BASIC, basic::PUBLISH);
+    let ack = format!("{}.{}", class::BASIC, basic::ACK);
+    let at = |line: String| all.iter().position(|s| *s == line).unwrap_or_else(|| panic!("{line}: {all:?}"));
+    assert!(at(format!("2 {ack}")) < at("1 header 4".into()), "{all:?}");
+    // Channel 1 by itself is in order, with nothing inside the first body.
+    let first: Vec<Out> = out
+        .into_iter()
+        .filter(|o| match o {
+            Out::Method { ch, .. } | Out::Header { ch, .. } | Out::Body { ch, .. } => *ch == 1,
+            Out::Heartbeat => false,
+        })
+        .collect();
+    assert_eq!(
+        story(&first),
+        [
+            format!("1 {publish}"),
+            format!("1 header {BODY}"),
+            format!("1 body {BODY}"),
+            format!("1 {ack}"),
+            format!("1 {publish}"),
+            "1 header 4".to_string(),
+            "1 body 4".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn closing_the_connection_sends_what_the_client_still_holds_first() {
+    const BODY: usize = 1 << 20;
+    let (out, _) = all_sent(|e, c| {
+        if e == "open" {
+            c.basic_publish(1, "", "q", false, false, &BasicProperties::new(), vec![1u8; BODY].into());
+            c.connection_close(200, "bye");
+        }
+    });
+    let story = story(&out);
+    assert_eq!(story[2], format!("1 body {BODY}"));
+    assert_eq!(story[3], format!("0 {}.{}", class::CONNECTION, connection::CLOSE));
+}
+
+#[test]
+fn a_producer_is_told_when_there_is_room_to_publish_again() {
+    let mut left = 500;
+    let (out, _) = all_sent(move |e, c| {
+        if e == "open" || e == "writable:1" {
+            while left > 0 && c.write_room(1) > 0 {
+                c.basic_publish(1, "", "q", false, false, &BasicProperties::new(), vec![1u8; 1024].into());
+                left -= 1;
+            }
+            if left > 0 {
+                c.on_writable(1);
+            }
+        }
+    });
+    assert_eq!(out.iter().filter(|o| matches!(o, Out::Header { .. })).count(), 500);
 }
 
 #[test]

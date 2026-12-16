@@ -136,6 +136,24 @@
 <tr><td><code>.resolver(Arc&lt;DnsResolver&gt;)</code></td><td>made on connect</td><td></td></tr>
 </tbody>
 </table>
+<h3 id="pacing">Publishing at the broker's pace</h3>
+<p>A body goes to the connection only as the connection has room for it, so a broker that falls behind slows the publisher instead of growing the connection's queue.</p>
+<ul>
+<li><strong>A body you hold.</strong> <code>basic_publish</code> takes <code>Bytes</code> of any size and sends it in frames as room appears, without copying it.</li>
+<li><strong>A body made as it goes.</strong> <code>basic_publish_start</code> declares the length; <code>basic_publish_body(channel, &amp;mut data)</code> takes from the front of <code>data</code> as much as fits and leaves the rest. The message ends when the declared length has been taken.</li>
+<li><strong>Being told.</strong> <code>AmqpClientDriver::on_writable</code> is called when there is room again, after a part was not wholly taken or after <code>on_writable(channel)</code>. <code>write_room(channel)</code> is <code>0</code> while an earlier body is still being sent.</li>
+</ul>
+<pre><code>fn on_writable(&amp;mut self, client: &amp;mut dyn AmqpClientControl, channel: u16) {
+    while self.left &gt; 0 &amp;&amp; client.write_room(channel) &gt; 0 {
+        client.basic_publish(channel, "", "events", false, false, &amp;self.properties, self.message.clone());
+        self.left -= 1;
+    }
+    if self.left &gt; 0 {
+        client.on_writable(channel);
+    }
+}</code></pre>
+<p>AMQP allows nothing else on a channel between the frames of one body, so what is sent on a channel while a body is incomplete, an acknowledgement for instance, waits until it is complete. A streamed body that cannot be completed can only be abandoned by closing the connection. <code>connection_close</code> sends the bodies the client holds first.</p>
+
 <h3 id="recovery">Automatic recovery</h3>
 <p><code>AmqpRecoveringClient::new(client, rt)</code> wraps an <code>AmqpClient</code> and reconnects whenever the connection drops, with exponential backoff (<code>RecoveryPolicy::exponential_backoff()</code>: 1 s doubling to 30 s, unlimited attempts; <code>with_initial_delay</code>, <code>with_max_delay</code>, <code>with_max_attempts</code>). On each reconnect it redeclares every exchange, queue and binding and re-registers every consumer in the order they were first issued. <code>on_connection_open</code> fires only on the first connection; later ones are reported to a <code>RecoveryListener</code> (<code>on_connection_lost</code>, <code>on_reconnecting</code>, <code>on_recovered</code>, <code>on_recovery_failed</code>). The broker's <code>*-ok</code> replies to the replay reach the driver again, so driver callbacks with side effects should be idempotent. <code>connect(factory)</code> returns an <code>AmqpRecoveringHandle</code>; dropping it or calling <code>close()</code> stops further reconnects but does not close a live connection (use <code>AmqpClientControl::connection_close</code> for that).</p>
 

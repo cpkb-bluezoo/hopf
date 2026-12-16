@@ -2,6 +2,8 @@
 
 //! AMQP client handler factory and driver traits.
 
+use hopf_core::Bytes;
+
 use crate::codec::{BasicProperties, FieldTable};
 
 /// Creates the connection driver for each new AMQP client connection.
@@ -79,6 +81,12 @@ pub trait AmqpClientControl {
     fn confirm_select(&mut self, channel: u16);
 
     /// Publish a message (opaque body + basic properties).
+    ///
+    /// The body is sent as the connection has room for it, without being
+    /// copied, so it may be of any size. What is sent on the channel after it
+    /// goes after it. To bound what waits, publish while
+    /// [`Self::write_room`] is not `0` and then ask for
+    /// [`Self::on_writable`].
     #[allow(clippy::too_many_arguments)]
     fn basic_publish(
         &mut self,
@@ -88,17 +96,18 @@ pub trait AmqpClientControl {
         mandatory: bool,
         immediate: bool,
         properties: &BasicProperties,
-        body: &[u8],
+        body: Bytes,
     );
 
     /// Start a streaming publish: sends `basic.publish` plus the content
-    /// header declaring `body_len` bytes to follow. Feed the body via one
-    /// or more [`Self::basic_publish_body`] calls whose chunk lengths sum
-    /// to exactly `body_len` (a mismatch produces a malformed message the
-    /// broker will reject) — this is the streaming counterpart to
-    /// [`Self::basic_publish`] for large bodies the caller doesn't want to
-    /// materialize as one contiguous buffer (e.g. reading a large file in
-    /// fixed-size chunks).
+    /// header declaring `body_len` bytes to follow. The body is given with
+    /// [`Self::basic_publish_body`], and the message ends when `body_len`
+    /// bytes of it have been taken.
+    ///
+    /// AMQP allows nothing else on a channel in the middle of a body, so what
+    /// is sent on this channel before the body is complete, an acknowledgement
+    /// for instance, waits until it is. A body that cannot be completed can
+    /// only be abandoned by closing the connection.
     #[allow(clippy::too_many_arguments)]
     fn basic_publish_start(
         &mut self,
@@ -111,11 +120,23 @@ pub trait AmqpClientControl {
         body_len: u64,
     );
 
-    /// Feed the next chunk of a streaming publish started with
-    /// [`Self::basic_publish_start`]. `chunk` is split into wire frames at
-    /// the negotiated frame size automatically — it doesn't need to align
-    /// with any particular boundary. An empty `chunk` is a harmless no-op.
-    fn basic_publish_body(&mut self, channel: u16, chunk: &[u8]);
+    /// Give the next part of a body started with
+    /// [`Self::basic_publish_start`]. As much is taken from the front of
+    /// `data` as there is room for, without copying it, split into frames of
+    /// the negotiated size; what is left in `data` has not been taken. If some
+    /// of the body is left over,
+    /// [`AmqpClientDriver::on_writable`] is called when there is room to give
+    /// it again.
+    fn basic_publish_body(&mut self, channel: u16, data: &mut Bytes);
+
+    /// How many bytes of message `channel` can take now: the room the
+    /// connection has, or `0` while an earlier body is still being sent.
+    fn write_room(&self, channel: u16) -> usize;
+
+    /// Ask for [`AmqpClientDriver::on_writable`] to be called once `channel`
+    /// has room: at the next turn of the connection if it has some already. Ask
+    /// only when there is something to send.
+    fn on_writable(&mut self, channel: u16);
 
     /// Set QoS / prefetch.
     fn basic_qos(&mut self, channel: u16, prefetch_size: u32, prefetch_count: u16, global: bool);
@@ -376,6 +397,13 @@ pub trait AmqpClientDriver: Send {
     /// Reply to a client-initiated [`AmqpClientControl::flow`] request.
     fn on_flow_ok(&mut self, client: &mut dyn AmqpClientControl, channel: u16, active: bool) {
         let _ = (client, channel, active);
+    }
+
+    /// There is room on `channel`, asked for with
+    /// [`AmqpClientControl::on_writable`] or because
+    /// [`AmqpClientControl::basic_publish_body`] did not take all it was given.
+    fn on_writable(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
+        let _ = (client, channel);
     }
 
     /// Broker-initiated `channel.flow` — the endpoint always auto-replies
