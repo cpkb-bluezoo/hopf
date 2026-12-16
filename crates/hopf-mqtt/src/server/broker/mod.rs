@@ -232,11 +232,18 @@ impl BrokerState {
     pub fn unregister(&self, id: SubscriberId) {
         self.topics.write().unwrap().unsubscribe_all(id);
         self.store.clear_offline(id);
-        if let Some(sub) = self.subscribers.write().unwrap().remove(&id) {
-            let mut sessions = self.sessions.write().unwrap();
-            if sessions.get(&sub.client_id) == Some(&id) {
-                sessions.remove(&sub.client_id);
-            }
+        // A statement of its own, so that the lock is released here.
+        let removed = self.subscribers.write().unwrap().remove(&id);
+        if let Some(sub) = removed {
+            self.forget_client(&sub.client_id, id);
+        }
+    }
+
+    /// Remove `client_id`'s entry if it still names the session `id`.
+    fn forget_client(&self, client_id: &str, id: SubscriberId) {
+        let mut sessions = self.sessions.write().unwrap();
+        if sessions.get(client_id) == Some(&id) {
+            sessions.remove(client_id);
         }
     }
 
@@ -307,10 +314,8 @@ impl BrokerState {
         self.subscribers.write().unwrap().remove(&id);
         self.topics.write().unwrap().unsubscribe_all(id);
         self.store.clear_offline(id);
-        let mut sessions = self.sessions.write().unwrap();
-        if sessions.get(&client_id) == Some(&id) {
-            sessions.remove(&client_id);
-        }
+        // No lock may be held from here: publishing takes others.
+        self.forget_client(&client_id, id);
         // Session lifetime ended — publish any Will still waiting on delay
         // (MQTT: Will Delay capped by Session Expiry means the Will fires
         // when the session expires if it hasn't already).
@@ -924,6 +929,62 @@ mod tests {
         let epoch2 = broker.orphan(id);
         broker.expire_orphan(&broker, id, epoch2, test_runtime(), noop_handle());
         assert!(broker.topics.write().unwrap().matching_subscribers("x/y").is_empty());
+    }
+
+    /// A session that expires with a delayed Will publishes it while other
+    /// connections are closing.
+    #[test]
+    fn a_will_sent_on_expiry_does_not_deadlock_with_a_closing_session() {
+        let broker = Arc::new(BrokerState::new());
+        let watcher = live(&broker, "watcher", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtMostOnce);
+        let (expiring, _, _) =
+            broker.register("expiring", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
+        let (closing, _, _) =
+            broker.register("closing", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
+        let epoch = broker.orphan(expiring);
+        broker.park_delayed_will(
+            "expiring",
+            Will {
+                topic: "t".to_string(),
+                payload: b"gone".to_vec(),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                properties: Properties::new(),
+            },
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let wait_until = |done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "stuck");
+                std::thread::yield_now();
+            }
+        };
+        let (finished, both) = std::sync::mpsc::channel();
+
+        // Holds the expiry back just before it publishes the Will.
+        let wills = broker.delayed_wills.lock().unwrap();
+        let (b, done, runtime) = (Arc::clone(&broker), finished.clone(), test_runtime());
+        std::thread::spawn(move || {
+            b.expire_orphan(&b, expiring, epoch, runtime, noop_handle());
+            done.send(()).unwrap();
+        });
+        wait_until(&|| match broker.sessions.try_read() {
+            Ok(sessions) => !sessions.contains_key("expiring"),
+            Err(_) => true,
+        });
+        let b = Arc::clone(&broker);
+        let closer = std::thread::spawn(move || {
+            b.unregister(closing);
+            finished.send(()).unwrap();
+        });
+        // It has either finished or is stuck holding the subscribers.
+        wait_until(&|| closer.is_finished() || broker.subscribers.try_read().is_err());
+        drop(wills);
+
+        for _ in 0..2 {
+            both.recv_timeout(std::time::Duration::from_secs(5)).expect("deadlocked");
+        }
+        assert_eq!(taken(&broker, watcher), [b"gone".to_vec()]);
     }
 
     #[test]
