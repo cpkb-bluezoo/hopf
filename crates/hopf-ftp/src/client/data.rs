@@ -7,12 +7,13 @@
 //! to the caller-supplied receiver/handle as it arrives — [`TransferState`]
 //! never assembles a whole transfer in memory.
 
-use std::io;
+use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
 
-use hopf_core::{BindingId, ConnHandle, Endpoint, ProtocolHandler, Runtime, SecurityInfo};
+use bytes::Bytes;
+use hopf_core::{BindingId, ConnHandle, Endpoint, ProtocolHandler, Runtime, SecurityInfo, StorageExecutor};
 
-use super::{FtpStorHandle, MessageReceiveCallback, StorCallback, StorReady, StouCallback};
+use super::{FtpStorHandle, FtpStorWriter, FtpWritable, MessageReceiveCallback, StorCallback, StorReady, StouCallback};
 
 // ---------------------------------------------------------------------------
 // Shared transfer state
@@ -22,7 +23,7 @@ use super::{FtpStorHandle, MessageReceiveCallback, StorCallback, StorReady, Stou
 pub(crate) enum TransferMode {
     /// RETR / LIST / NLST — content streamed directly to the receiver.
     Receive(Box<dyn MessageReceiveCallback>),
-    /// STOR / APPE — content pushed by the caller through a [`FtpStorHandle`].
+    /// STOR / APPE — content pushed by the caller through a [`FtpStorWriter`].
     Stor(StorCallback),
     /// STOU — as STOR, but the completion callback also gets the
     /// server-assigned filename.
@@ -59,6 +60,9 @@ pub(crate) struct TransferState {
     /// Set by the data handler's `error()` — takes precedence over a plain
     /// `Ok(())` completion, but not over `aborted`.
     data_error: Option<io::Error>,
+    /// STOR/APPE/STOU only: the caller has said the content is complete. A
+    /// data connection that closes before then has not carried the upload.
+    upload_ended: bool,
 }
 
 impl TransferState {
@@ -89,6 +93,7 @@ impl TransferState {
             assigned_name: String::new(),
             aborted: false,
             data_error: None,
+            upload_ended: false,
         }
     }
 
@@ -208,11 +213,89 @@ impl ProtocolHandler for FtpDataRetrHandler {
 }
 
 // ---------------------------------------------------------------------------
+// STOR writer
+// ---------------------------------------------------------------------------
+
+/// An upload's writer, for as long as its data connection is in hand.
+struct StorWriter<'a> {
+    endpoint: &'a mut dyn Endpoint,
+    handle: FtpStorHandle,
+}
+
+impl StorWriter<'_> {
+    /// Can anything more be written?
+    fn open(&self) -> bool {
+        self.endpoint.is_open()
+            && !self.endpoint.is_closing()
+            && !self.handle.transfer.lock().unwrap().upload_ended
+    }
+}
+
+impl FtpStorWriter for StorWriter<'_> {
+    fn body_content(&mut self, data: &mut Bytes) {
+        if !self.open() {
+            return;
+        }
+        let n = self.endpoint.write_room().min(data.len());
+        if n > 0 {
+            self.endpoint.send_bytes(data.split_to(n));
+        }
+    }
+
+    fn on_writable(&mut self, callback: FtpWritable) {
+        if !self.open() {
+            return;
+        }
+        let handle = self.handle.clone();
+        self.endpoint.on_write_ready(Some(Box::new(move |endpoint| {
+            callback(&mut StorWriter { endpoint, handle })
+        })));
+    }
+
+    fn end_message(&mut self) {
+        if !self.open() {
+            return;
+        }
+        self.handle.transfer.lock().unwrap().upload_ended = true;
+        self.endpoint.close();
+    }
+
+    fn send_from(&mut self, source: Box<dyn Read + Send>) {
+        if !self.open() {
+            return;
+        }
+        let transfer = Arc::clone(&self.handle.transfer);
+        let storage = Arc::clone(&self.handle.storage);
+        storage.send_from(self.endpoint, source, move |endpoint, result| {
+            {
+                let mut g = transfer.lock().unwrap();
+                g.upload_ended = true;
+                if let Err(e) = result {
+                    g.data_error = Some(e);
+                }
+            }
+            endpoint.close();
+        });
+    }
+
+    fn handle(&self) -> FtpStorHandle {
+        self.handle.clone()
+    }
+}
+
+/// Runs `write` with the writer of `handle`'s upload, on the data connection's
+/// thread.
+pub(crate) fn with_writer(handle: FtpStorHandle, write: FtpWritable) {
+    let conn = handle.conn.clone();
+    conn.with_endpoint(move |endpoint| write(&mut StorWriter { endpoint, handle }));
+}
+
+// ---------------------------------------------------------------------------
 // STOR data handler
 // ---------------------------------------------------------------------------
 
 /// Arms a data connection for upload and, once both it and the server's
-/// `125`/`150` are ready, hands the caller a [`FtpStorHandle`] to push
+/// `125`/`150` are ready, hands the caller a [`FtpStorWriter`] to push
 /// content through.
 pub(crate) struct FtpDataStorHandler {
     transfer: Arc<Mutex<TransferState>>,
@@ -221,24 +304,28 @@ pub(crate) struct FtpDataStorHandler {
     /// is not pushed before the handshake completes.
     expect_tls: bool,
     armed: bool,
+    /// Where an upload's source is read.
+    storage: Arc<StorageExecutor>,
 }
 
 impl FtpDataStorHandler {
     /// Plaintext or outbound-TLS dial — arm as soon as TCP is up.
-    pub fn new(transfer: Arc<Mutex<TransferState>>) -> Self {
+    pub fn new(transfer: Arc<Mutex<TransferState>>, storage: Arc<StorageExecutor>) -> Self {
         Self {
             transfer,
             expect_tls: false,
             armed: false,
+            storage,
         }
     }
 
     /// TLS-from-accept (active mode + `PROT P`) — arm after handshake.
-    pub fn new_expect_tls(transfer: Arc<Mutex<TransferState>>) -> Self {
+    pub fn new_expect_tls(transfer: Arc<Mutex<TransferState>>, storage: Arc<StorageExecutor>) -> Self {
         Self {
             transfer,
             expect_tls: true,
             armed: false,
+            storage,
         }
     }
 
@@ -252,7 +339,8 @@ impl FtpDataStorHandler {
         let armed = g.try_arm();
         drop(g);
         if let Some((ready, conn)) = armed {
-            ready(FtpStorHandle::new(conn));
+            let transfer = Arc::clone(&self.transfer);
+            with_writer(FtpStorHandle { conn, transfer, storage: Arc::clone(&self.storage) }, ready);
         }
     }
 }
@@ -278,6 +366,12 @@ impl ProtocolHandler for FtpDataStorHandler {
 
     fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {
         let mut g = self.transfer.lock().unwrap();
+        if !g.upload_ended && g.data_error.is_none() {
+            g.data_error = Some(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the data connection closed before the upload ended",
+            ));
+        }
         g.data_done = true;
         g.maybe_complete();
     }
@@ -571,6 +665,10 @@ mod tests {
         assert_eq!(ends, 1);
     }
 
+    fn storage() -> Arc<StorageExecutor> {
+        Arc::new(StorageExecutor::new(hopf_core::StorageConfig::default()))
+    }
+
     #[test]
     fn an_upload_is_armed_only_once_the_server_has_said_150() {
         let armed = Arc::new(AtomicBool::new(false));
@@ -579,14 +677,16 @@ mod tests {
             Box::new(move |_handle| armed2.store(true, Ordering::SeqCst)),
             Box::new(|_| {}),
         )));
-        let mut peer = Peer::connect(FtpDataStorHandler::new(Arc::clone(&state)), |_| false);
+        let mut peer = Peer::connect(FtpDataStorHandler::new(Arc::clone(&state), storage()), |_| false);
         assert!(!armed.load(Ordering::SeqCst), "the 150 has not arrived");
         assert!(state.lock().unwrap().data_conn.is_some());
 
         state.lock().unwrap().start_ok = true;
         let ready = state.lock().unwrap().try_arm();
         let (ready, conn) = ready.expect("both halves are present");
-        ready(FtpStorHandle::new(conn));
+        let transfer = Arc::clone(&state);
+        with_writer(FtpStorHandle { conn, transfer, storage: storage() }, ready);
+        peer.pump();
         assert!(armed.load(Ordering::SeqCst));
         // Whatever the server sends on an upload's data channel is dropped.
         peer.run("ignored");
@@ -601,7 +701,7 @@ mod tests {
             Box::new(|_| {}),
         )));
         state.lock().unwrap().start_ok = true;
-        let _peer = Peer::connect(FtpDataStorHandler::new(Arc::clone(&state)), |_| false);
+        let _peer = Peer::connect(FtpDataStorHandler::new(Arc::clone(&state), storage()), |_| false);
         assert!(armed.load(Ordering::SeqCst));
     }
 
@@ -614,9 +714,70 @@ mod tests {
             Box::new(|_| {}),
         )));
         state.lock().unwrap().start_ok = true;
-        let _peer = Peer::connect(FtpDataStorHandler::new_expect_tls(Arc::clone(&state)), |_| false);
+        let _peer = Peer::connect(FtpDataStorHandler::new_expect_tls(Arc::clone(&state), storage()), |_| false);
         assert!(!armed.load(Ordering::SeqCst), "no content before the handshake");
         assert!(state.lock().unwrap().data_conn.is_none());
+    }
+
+    /// An upload whose writer `ready` is given, with what it is told at the
+    /// end.
+    fn upload(ready: StorReady) -> (Peer<FtpDataStorHandler>, Arc<Mutex<Option<io::Result<()>>>>) {
+        let ended = Arc::new(Mutex::new(None));
+        let ended2 = Arc::clone(&ended);
+        let mut state = TransferState::stor(ready, Box::new(move |r| *ended2.lock().unwrap() = Some(r)));
+        state.start_ok = true;
+        state.ctrl_done = true;
+        let state = Arc::new(Mutex::new(state));
+        let peer = Peer::connect(FtpDataStorHandler::new(state, storage()), |_| false);
+        (peer, ended)
+    }
+
+    #[test]
+    fn body_content_takes_only_what_there_is_room_for() {
+        let left = Arc::new(Mutex::new(0));
+        let left2 = Arc::clone(&left);
+        let (mut peer, _ended) = upload(Box::new(move |writer| {
+            let mut data = Bytes::from(vec![b'x'; 3 * hopf_core::WRITE_HIGH_WATER]);
+            writer.body_content(&mut data);
+            *left2.lock().unwrap() = data.len();
+        }));
+        let sent = peer.take_bytes().len();
+        assert!(sent > 0);
+        assert_eq!(sent + *left.lock().unwrap(), 3 * hopf_core::WRITE_HIGH_WATER);
+        assert!(*left.lock().unwrap() > 0, "it took more than there was room for");
+    }
+
+    #[test]
+    fn an_upload_is_written_as_there_is_room_and_then_ended() {
+        fn write(writer: &mut dyn FtpStorWriter, mut data: Bytes) {
+            writer.body_content(&mut data);
+            if data.is_empty() {
+                writer.end_message();
+            } else {
+                writer.on_writable(Box::new(move |writer| write(writer, data)));
+            }
+        }
+        let whole = 3 * hopf_core::WRITE_HIGH_WATER;
+        let (mut peer, ended) = upload(Box::new(move |writer| write(writer, Bytes::from(vec![b'y'; whole]))));
+        let mut sent = peer.take_bytes().len();
+        for _ in 0..16 {
+            peer.drain();
+            sent += peer.take_bytes().len();
+        }
+        assert_eq!(sent, whole);
+        assert!(peer.is_closed());
+        peer.disconnect();
+        assert!(ended.lock().unwrap().as_ref().expect("never completed").is_ok());
+    }
+
+    #[test]
+    fn a_data_connection_lost_before_the_upload_ended_fails_it() {
+        let (mut peer, ended) = upload(Box::new(|writer| {
+            writer.body_content(&mut Bytes::from_static(b"some of it"));
+        }));
+        peer.disconnect();
+        let result = ended.lock().unwrap().take().expect("never completed");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[test]

@@ -19,7 +19,7 @@
 use std::io::{self, Read};
 
 use super::error::FtpError;
-use super::{FtpPipeline, FtpSessionWrite, FtpStorHandle, MessageReceiveCallback, StorCallback};
+use super::{FtpPipeline, FtpSessionWrite, FtpStorWriter, MessageReceiveCallback, StorCallback};
 
 // ---------------------------------------------------------------------------
 // FtpGet
@@ -74,9 +74,10 @@ impl FtpPipeline for FtpGet {
 /// Pipeline that uploads one file: `USER/PASS` → `TYPE I` → data setup →
 /// `STOR path` → `QUIT`.
 ///
-/// Content is read from `reader` in bounded chunks and pushed through the
-/// data connection as it becomes available — the whole file is never held
-/// in memory at once. The result (or I/O error) is delivered to `callback`.
+/// Content is read from `reader` on a storage thread, a block at a time and
+/// only as fast as the server takes it, so the file is never held in memory.
+/// The result (or I/O error, including one reading `reader`) is delivered to
+/// `callback`.
 /// Data-channel mode follows the [`super::FtpClient`] configuration.
 pub struct FtpPut {
     path: String,
@@ -100,25 +101,13 @@ impl FtpPut {
     }
 }
 
-/// Bounded read chunk size for [`FtpPut`] uploads.
-const PUT_CHUNK_SIZE: usize = 8192;
-
 impl FtpPipeline for FtpPut {
     fn start(&mut self, session: &mut dyn FtpSessionWrite, _abort: super::FtpAbortHandle) {
         session.type_image();
-        if let (Some(mut reader), Some(cb)) = (self.reader.take(), self.callback.take()) {
+        if let (Some(reader), Some(cb)) = (self.reader.take(), self.callback.take()) {
             session.stor(
                 &self.path,
-                Box::new(move |handle: FtpStorHandle| {
-                    let mut buf = [0u8; PUT_CHUNK_SIZE];
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => handle.feed(&buf[..n]),
-                        }
-                    }
-                    handle.finish();
-                }),
+                Box::new(move |writer: &mut dyn FtpStorWriter| writer.send_from(reader)),
                 cb,
             );
         }

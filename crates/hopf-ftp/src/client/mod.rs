@@ -10,7 +10,7 @@
 //! # Quick example
 //!
 //! ```no_run
-//! use std::io;
+//! use std::io::{self, Read};
 //! use std::sync::Arc;
 //! use hopf_core::{Runtime, RuntimeConfig};
 //! use hopf_ftp::{FtpClient, FtpGet, MessageReceiveCallback};
@@ -45,15 +45,16 @@ pub use error::{FtpError, FtpResult};
 pub use pipeline::{FtpGet, FtpPut};
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use hopf_core::{
     subsystem_log, ConnHandle, LogLevel, ProtocolHandler, Runtime, SharedTlsAcceptor,
-    SharedTlsConnector, TcpConnectorConfig, UnixConnectorConfig,
+    SharedTlsConnector, StorageExecutor, TcpConnectorConfig, UnixConnectorConfig,
 };
 use hopf_dns::{parse_literal_ip, DnsResolver};
 
@@ -110,27 +111,55 @@ pub trait MessageReceiveCallback: Send {
     fn end_message(&mut self, result: io::Result<()>);
 }
 
-/// Handle for pushing a STOR / APPE / STOU upload's content once the data
-/// connection is armed (delivered via the `ready` callback passed to
-/// [`FtpSessionWrite::stor`] and friends). Safe to call from any thread.
+/// Writes the content of a STOR / APPE / STOU upload, at the pace the server
+/// takes it. It is given to the `ready` callback passed to
+/// [`FtpSessionWrite::stor`] and friends, and to the callbacks registered
+/// through it, all of which run on the data connection's thread.
+///
+/// Content that is a [`Read`](std::io::Read), such as a file, is handed to
+/// [`Self::send_from`]. Content made some other way is written with
+/// [`Self::body_content`], waiting with [`Self::on_writable`] when there is no
+/// more room, and ended with [`Self::end_message`].
+pub trait FtpStorWriter {
+    /// Takes from the front of `data` as much as there is room for, without
+    /// copying it. What is left in `data` has not been taken.
+    fn body_content(&mut self, data: &mut Bytes);
+
+    /// Runs `callback` once, when there is room for more. It is dropped unrun
+    /// if the connection closes first, which the completion callback reports.
+    fn on_writable(&mut self, callback: FtpWritable);
+
+    /// The content is complete: the data connection closes once what was
+    /// taken has been sent.
+    fn end_message(&mut self);
+
+    /// Sends everything `source` has and ends the upload, reading a block on a
+    /// storage thread only once the one before it has been queued. If it cannot
+    /// be read to the end, the completion callback is given the error. Nothing
+    /// else should be written meanwhile.
+    fn send_from(&mut self, source: Box<dyn Read + Send>);
+
+    /// A handle to write from elsewhere, for content produced later or on
+    /// another thread.
+    fn handle(&self) -> FtpStorHandle;
+}
+
+/// Callback registered with [`FtpStorWriter::on_writable`].
+pub type FtpWritable = Box<dyn FnOnce(&mut dyn FtpStorWriter) + Send>;
+
+/// Reaches the [`FtpStorWriter`] of an upload from any thread.
 #[derive(Clone)]
 pub struct FtpStorHandle {
-    conn: ConnHandle,
+    pub(crate) conn: ConnHandle,
+    pub(crate) transfer: Arc<Mutex<data::TransferState>>,
+    pub(crate) storage: Arc<StorageExecutor>,
 }
 
 impl FtpStorHandle {
-    pub(crate) fn new(conn: ConnHandle) -> Self {
-        Self { conn }
-    }
-
-    /// Push one chunk of upload content.
-    pub fn feed(&self, chunk: &[u8]) {
-        self.conn.send(chunk.to_vec());
-    }
-
-    /// Signal that the upload is complete (half-closes the data connection).
-    pub fn finish(&self) {
-        self.conn.close();
+    /// Runs `write` with the upload's writer on the data connection's thread.
+    /// It is dropped unrun if the connection has closed.
+    pub fn with_writer(&self, write: impl FnOnce(&mut dyn FtpStorWriter) + Send + 'static) {
+        data::with_writer(self.clone(), Box::new(write));
     }
 }
 
@@ -141,7 +170,7 @@ pub type StorCallback = Box<dyn FnOnce(io::Result<()>) + Send>;
 pub type StouCallback = Box<dyn FnOnce(io::Result<String>) + Send>;
 /// Callback invoked once the data connection is armed and ready to accept
 /// upload content, for STOR / APPE / STOU.
-pub type StorReady = Box<dyn FnOnce(FtpStorHandle) + Send>;
+pub type StorReady = Box<dyn FnOnce(&mut dyn FtpStorWriter) + Send>;
 /// Callback for an arbitrary command's outcome: `Ok(text)` with the
 /// success reply's text (e.g. `PWD`'s quoted path), or `Err` on a
 /// mismatched/rejected reply code. Registering a callback via
@@ -252,12 +281,12 @@ pub trait FtpSessionWrite: Send {
     /// `REST offset`, expecting `350`, before `RETR`).
     fn retr_from(&mut self, path: &str, offset: u64, receiver: Box<dyn MessageReceiveCallback>);
     /// Queue a STOR; `ready` is called once the data connection is
-    /// armed with a [`FtpStorHandle`] to push content through, `callback`
+    /// armed with a [`FtpStorWriter`] to push content through, `callback`
     /// receives `Ok(())` on success.
     fn stor(&mut self, path: &str, ready: StorReady, callback: StorCallback);
     /// Queue a STOR resuming from `offset` (RFC 959 §4.1.3 — sends
     /// `REST offset`, expecting `350`, before `STOR`); the content pushed
-    /// through the resulting [`FtpStorHandle`] must start at `offset`, not
+    /// through the resulting [`FtpStorWriter`] must start at `offset`, not
     /// the whole file.
     fn stor_from(&mut self, path: &str, offset: u64, ready: StorReady, callback: StorCallback);
     /// Queue a LIST; `receiver` is driven with the directory listing

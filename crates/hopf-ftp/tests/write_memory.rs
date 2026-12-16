@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use hopf_core::{Runtime, RuntimeConfig};
 use hopf_auth::PasswordTrustPolicy;
-use hopf_ftp::{FtpConfig, FtpService};
+use hopf_ftp::{FtpClient, FtpConfig, FtpPut, FtpService};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -120,4 +120,95 @@ fn a_large_file_is_sent_to_a_slow_client_in_constant_memory() {
     while !got.contains("226") {
         got.push_str(&reply(&mut ctrl));
     }
+}
+
+/// A server that takes an upload slowly (about 16 MB a second) and says how
+/// much arrived.
+fn slow_server() -> (SocketAddr, std::sync::mpsc::Receiver<usize>) {
+    use std::io::BufRead;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (got, arrived) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut ctrl, _) = listener.accept().unwrap();
+        let mut lines = std::io::BufReader::new(ctrl.try_clone().unwrap()).lines();
+        let mut passive = None;
+        ctrl.write_all(b"220 slow\r\n").unwrap();
+        while let Some(Ok(line)) = lines.next() {
+            let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+            let answer = match verb.as_str() {
+                "USER" => "331 password\r\n".to_string(),
+                "PASS" => "230 in\r\n".to_string(),
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    passive = Some(data);
+                    format!("227 Entering Passive Mode (127,0,0,1,{},{})\r\n", port >> 8, port & 0xff)
+                }
+                "STOR" => {
+                    let (mut data, _) = passive.take().unwrap().accept().unwrap();
+                    ctrl.write_all(b"150 go\r\n").unwrap();
+                    let mut received = 0usize;
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        let n = data.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        received += n;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    got.send(received).unwrap();
+                    "226 done\r\n".to_string()
+                }
+                "QUIT" => "221 bye\r\n".to_string(),
+                _ => "200 ok\r\n".to_string(),
+            };
+            if ctrl.write_all(answer.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    (addr, arrived)
+}
+
+/// `left` octets of `u`, made as they are read.
+struct Generated {
+    left: usize,
+}
+
+impl Read for Generated {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.left.min(buf.len());
+        buf[..n].fill(b'u');
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_large_upload_to_a_slow_server_is_sent_in_constant_memory() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (addr, arrived) = slow_server();
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+    let (done, result) = std::sync::mpsc::channel();
+    let put = FtpPut::new("big.bin", Box::new(Generated { left: SIZE }), move |r| {
+        done.send(r).unwrap();
+    });
+
+    let base = LIVE.load(Ordering::SeqCst);
+    PEAK.store(base, Ordering::SeqCst);
+    FtpClient::new(addr.ip().to_string())
+        .port(addr.port())
+        .credentials("u", "p")
+        .prefer_epsv(false)
+        .connect(&rt, Box::new(put))
+        .unwrap();
+    let result = result.recv_timeout(Duration::from_secs(60)).expect("the upload never ended");
+    let growth = PEAK.load(Ordering::SeqCst).saturating_sub(base);
+    eprintln!("STOR of {} MiB: {} KiB growth", SIZE >> 20, growth / 1024);
+    result.expect("the upload failed");
+    assert_eq!(arrived.recv_timeout(Duration::from_secs(10)).unwrap(), SIZE);
+    assert!(growth < 16 * 1024 * 1024, "{} KiB of heap for {} MiB", growth / 1024, SIZE >> 20);
 }

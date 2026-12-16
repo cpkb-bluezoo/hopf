@@ -18,8 +18,8 @@ mod server;
 
 pub use client::{
     CmdCallback, FtpAbortHandle, FtpClient, FtpClientDataMode, FtpClientTimeouts, FtpError, FtpGet,
-    FtpPipeline, FtpPut, FtpResult, FtpSessionWrite, FtpStorHandle, MessageReceiveCallback,
-    StorCallback, StorReady, StouCallback,
+    FtpPipeline, FtpPut, FtpResult, FtpSessionWrite, FtpStorHandle, FtpStorWriter, FtpWritable,
+    MessageReceiveCallback, StorCallback, StorReady, StouCallback,
 };
 pub use client::reply::{
     format_eprt_arg, format_port_arg, parse_epsv_port, parse_pasv_addr, parse_pwd_path,

@@ -20,7 +20,7 @@ use crate::{
     BasicFtpFileSystem, DirectoryChange, FtpAbortHandle, FtpAuthResult, FtpClient,
     FtpClientTimeouts, FtpConnectionHandler, FtpConnectionHandlerFactory, FtpConnectionMetadata,
     FtpError, FtpFileInfo, FtpFileOpResult, FtpFileSystem, FtpGet, FtpOperation, FtpPipeline,
-    FtpPut, FtpSessionWrite, FtpStorHandle, FtpConfig, FtpService, MessageReceiveCallback,
+    FtpPut, FtpSessionWrite, FtpStorWriter, FtpConfig, FtpService, MessageReceiveCallback,
     StorReady, TransferObserver, UniqueName,
 };
 
@@ -55,12 +55,9 @@ impl MessageReceiveCallback for CollectReceiver {
 }
 
 /// Test-only `ready` callback that pushes a whole in-memory buffer through
-/// a [`FtpStorHandle`] once armed.
+/// the upload's writer once armed.
 fn stor_ready_with(data: Vec<u8>) -> StorReady {
-    Box::new(move |handle: FtpStorHandle| {
-        handle.feed(&data);
-        handle.finish();
-    })
+    Box::new(move |writer: &mut dyn FtpStorWriter| writer.send_from(Box::new(io::Cursor::new(data))))
 }
 
 fn start_server(root: &std::path::Path) -> (Arc<Runtime>, SocketAddr) {
@@ -1502,4 +1499,37 @@ fn retr_abandoned_by_the_client_is_reported_aborted() {
     // And the session goes on.
     let r = raw_cmd(&mut ctrl, "NOOP\r\n");
     assert!(r.starts_with("200"), "{r}");
+}
+
+/// An upload whose content cannot be read to the end has not been made: the
+/// caller is told, not given a success for part of a file.
+#[test]
+fn an_upload_whose_source_fails_is_reported_failed() {
+    struct Broken(usize);
+    impl io::Read for Broken {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::other("the source broke"));
+            }
+            let n = self.0.min(buf.len());
+            buf[..n].fill(b'b');
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (rt, bound) = start_server(dir.path());
+    let (done, result) = std::sync::mpsc::channel();
+    let put = FtpPut::new("part.bin", Box::new(Broken(100_000)), move |r| {
+        done.send(r).unwrap();
+    });
+    FtpClient::new(bound.ip().to_string())
+        .port(bound.port())
+        .credentials("u", "p")
+        .prefer_epsv(false)
+        .connect(&rt, Box::new(put))
+        .unwrap();
+    let result = result.recv_timeout(Duration::from_secs(20)).expect("the upload never ended");
+    assert!(result.is_err(), "part of a file was reported as uploaded");
 }

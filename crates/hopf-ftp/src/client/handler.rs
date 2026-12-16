@@ -461,7 +461,14 @@ impl FtpControlHandler {
                         g.try_arm()
                     };
                     if let Some((ready, conn)) = armed {
-                        ready(super::FtpStorHandle::new(conn));
+                        super::data::with_writer(
+                            super::FtpStorHandle {
+                                conn,
+                                transfer: Arc::clone(&transfer),
+                                storage: Arc::clone(self.rt.storage()),
+                            },
+                            ready,
+                        );
                     }
                     self.lexer.expect(FtpReplyShape::XferEnd);
                     self.state = ControlState::AwaitXferEnd { transfer };
@@ -648,9 +655,10 @@ impl FtpControlHandler {
     ) -> io::Result<()> {
         let is_stor = matches!(verb, "STOR" | "APPE" | "STOU");
         let transfer_clone = Arc::clone(&transfer);
+        let storage = Arc::clone(self.rt.storage());
         let mut cfg = TcpConnectorConfig::new(addr, move || {
             if is_stor {
-                Box::new(FtpDataStorHandler::new(Arc::clone(&transfer_clone)))
+                Box::new(FtpDataStorHandler::new(Arc::clone(&transfer_clone), Arc::clone(&storage)))
                     as Box<dyn ProtocolHandler>
             } else {
                 Box::new(FtpDataRetrHandler::new(Arc::clone(&transfer_clone)))
@@ -722,6 +730,7 @@ impl FtpControlHandler {
         let expect_tls = self.prot_active;
         let transfer_for_factory = Arc::clone(&transfer);
         let rt_for_factory = Arc::clone(&self.rt);
+        let storage_for_factory = Arc::clone(self.rt.storage());
         // Binding id is filled after add_tcp_listener; the factory closes over
         // a cell updated before any accept can run.
         let binding_cell: Arc<Mutex<Option<BindingId>>> = Arc::new(Mutex::new(None));
@@ -734,11 +743,15 @@ impl FtpControlHandler {
                 .expect("active data accept before binding id was stored");
             let inner: Box<dyn ProtocolHandler> = if is_stor {
                 if expect_tls {
-                    Box::new(FtpDataStorHandler::new_expect_tls(Arc::clone(
-                        &transfer_for_factory,
-                    )))
+                    Box::new(FtpDataStorHandler::new_expect_tls(
+                        Arc::clone(&transfer_for_factory),
+                        Arc::clone(&storage_for_factory),
+                    ))
                 } else {
-                    Box::new(FtpDataStorHandler::new(Arc::clone(&transfer_for_factory)))
+                    Box::new(FtpDataStorHandler::new(
+                        Arc::clone(&transfer_for_factory),
+                        Arc::clone(&storage_for_factory),
+                    ))
                 }
             } else {
                 Box::new(FtpDataRetrHandler::new(Arc::clone(&transfer_for_factory)))
