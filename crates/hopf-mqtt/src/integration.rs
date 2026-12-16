@@ -405,7 +405,8 @@ fn real_client_publishes_and_subscribes_against_real_server() {
     impl MqttClientDriver for PubDriver {
         fn on_connack(&mut self, client: &mut dyn MqttClientControl, _session_present: bool, reason_code: u8, _properties: &Properties) {
             assert_eq!(reason_code, 0);
-            client.publish("client/topic", b"hello from the real client", crate::codec::QoS::AtMostOnce, false, &Properties::new());
+            let body = hopf_core::Bytes::from_static(b"hello from the real client");
+            client.publish("client/topic", body, crate::codec::QoS::AtMostOnce, false, &Properties::new()).unwrap();
         }
         fn on_message_start(&mut self, _topic: &str, _qos: crate::codec::QoS, _retain: bool, _packet_id: u16, _properties: &Properties, _payload_len: u32) {}
         fn on_message_data(&mut self, _data: &[u8]) {}
@@ -968,4 +969,145 @@ fn read_ws_frame(stream: &mut TcpStream) -> Vec<u8> {
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload).unwrap();
     payload
+}
+
+/// Against the real broker on a real connection: a payload given in parts and
+/// then many small ones, each only as the connection takes it, with keep-alive
+/// pings in between.
+#[test]
+fn paced_publishes_and_pings_over_a_real_connection() {
+    use crate::client::{MqttClient, MqttClientControl, MqttClientDriver, MqttClientHandlerFactory};
+    use hopf_core::Bytes;
+    use std::sync::Mutex;
+
+    // Within the largest packet the broker and the client take by default.
+    const LARGE: usize = 900 * 1024;
+    const SMALL: usize = 500;
+
+    #[derive(Default)]
+    struct Seen {
+        /// The length of each message received.
+        received: Vec<usize>,
+        large_intact: bool,
+        pings: usize,
+        error: Option<String>,
+    }
+
+    fn large() -> Vec<u8> {
+        (0..LARGE).map(|i| (i % 251) as u8).collect()
+    }
+
+    struct Driver {
+        rest: Option<Bytes>,
+        started: bool,
+        sent: usize,
+        body: Vec<u8>,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    impl Driver {
+        fn produce(&mut self, client: &mut dyn MqttClientControl) {
+            if let Some(rest) = self.rest.as_mut() {
+                if !std::mem::replace(&mut self.started, true) {
+                    client.publish_start("paced/large", LARGE as u64, crate::codec::QoS::AtMostOnce, false, &Properties::new()).unwrap();
+                }
+                client.publish_body(rest);
+                if !rest.is_empty() {
+                    return;
+                }
+                self.rest = None;
+            }
+            while self.sent < SMALL && client.write_room() > 0 {
+                let body = Bytes::from_static(&[7; 100]);
+                client.publish("paced/small", body, crate::codec::QoS::AtMostOnce, false, &Properties::new()).unwrap();
+                self.sent += 1;
+            }
+            if self.sent < SMALL {
+                client.on_writable();
+            }
+        }
+    }
+
+    impl MqttClientDriver for Driver {
+        fn on_connack(&mut self, client: &mut dyn MqttClientControl, _: bool, reason_code: u8, _: &Properties) {
+            assert_eq!(reason_code, 0);
+            client.subscribe(&[crate::codec::SubscribeFilter {
+                topic_filter: "paced/#".into(),
+                max_qos: crate::codec::QoS::AtMostOnce,
+                no_local: false,
+                retain_as_published: false,
+                retain_handling: 0,
+            }]);
+        }
+        fn on_suback(&mut self, client: &mut dyn MqttClientControl, _: u16, _: &[u8]) {
+            self.produce(client);
+        }
+        fn on_writable(&mut self, client: &mut dyn MqttClientControl) {
+            self.produce(client);
+        }
+        fn on_message_start(&mut self, _: &str, _: crate::codec::QoS, _: bool, _: u16, _: &Properties, _: u32) {
+            self.body.clear();
+        }
+        fn on_message_data(&mut self, data: &[u8]) {
+            self.body.extend_from_slice(data);
+        }
+        fn on_message_complete(&mut self, _: &mut dyn MqttClientControl) {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.received.is_empty() {
+                seen.large_intact = self.body == large();
+            }
+            seen.received.push(self.body.len());
+        }
+        fn on_unsuback(&mut self, _: &mut dyn MqttClientControl, _: u16, _: &[u8]) {}
+        fn on_publish_acked(&mut self, _: &mut dyn MqttClientControl, _: u16) {}
+        fn on_publish_failed(&mut self, _: &mut dyn MqttClientControl, _: u16, _: u8, _: &Properties) {}
+        fn on_ping_resp(&mut self, _: &mut dyn MqttClientControl) {
+            self.seen.lock().unwrap().pings += 1;
+        }
+        fn on_server_disconnect(&mut self, _: u8, _: &Properties) {}
+        fn on_error(&mut self, err: &std::io::Error) {
+            self.seen.lock().unwrap().error = Some(err.to_string());
+        }
+        fn on_disconnected(&mut self) {}
+    }
+
+    struct Factory(Arc<Mutex<Seen>>);
+    impl MqttClientHandlerFactory for Factory {
+        fn create(&self) -> Box<dyn MqttClientDriver> {
+            Box::new(Driver {
+                rest: Some(Bytes::from(large())),
+                started: false,
+                sent: 0,
+                body: Vec::new(),
+                seen: Arc::clone(&self.0),
+            })
+        }
+    }
+
+    let rt = Arc::new(Runtime::start(RuntimeConfig { worker_threads: 2, ..Default::default() }).unwrap());
+    let broker = Arc::new(BrokerState::new());
+    let service = MqttService::new(MqttConfig::new("127.0.0.1:0".parse().unwrap(), broker).allow_anonymous());
+    let addr = service.start(Arc::clone(&rt)).unwrap();
+
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    MqttClient::from_addr(addr, "paced")
+        .keep_alive(Duration::from_secs(1))
+        .connect(&rt, Arc::new(Factory(Arc::clone(&seen))))
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        {
+            let s = seen.lock().unwrap();
+            assert_eq!(s.error, None);
+            if s.received.len() > SMALL && s.pings >= 2 {
+                assert_eq!(s.received[0], LARGE);
+                assert!(s.large_intact);
+                assert!(s.received[1..].iter().all(|&n| n == 100));
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{} messages, {} pings", s.received.len(), s.pings);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

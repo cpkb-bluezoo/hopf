@@ -61,6 +61,7 @@ mod endpoint;
 mod error;
 mod facade;
 mod handlers;
+mod outgoing;
 mod timeout;
 
 pub use endpoint::{MqttClientEndpoint, MqttClientParams};

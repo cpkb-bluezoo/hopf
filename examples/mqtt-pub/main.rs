@@ -12,13 +12,13 @@ use std::env;
 use std::io;
 use std::sync::Arc;
 
-use hopf_core::{Runtime, RuntimeConfig};
+use hopf_core::{Bytes, Runtime, RuntimeConfig};
 use hopf_mqtt::client::{MqttClient, MqttClientControl, MqttClientDriver, MqttClientHandlerFactory};
 use hopf_mqtt::codec::{Properties, QoS, SubscribeFilter};
 
 struct PubSubDriver {
     topic: String,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 impl MqttClientDriver for PubSubDriver {
@@ -39,7 +39,10 @@ impl MqttClientDriver for PubSubDriver {
 
     fn on_suback(&mut self, client: &mut dyn MqttClientControl, _packet_id: u16, reason_codes: &[u8]) {
         eprintln!("subscribed (reason codes {reason_codes:?}); publishing to {}", self.topic);
-        client.publish(&self.topic, &self.payload, QoS::AtLeastOnce, false, &Properties::new());
+        if let Err(e) = client.publish(&self.topic, self.payload.clone(), QoS::AtLeastOnce, false, &Properties::new()) {
+            eprintln!("publish: {e}");
+            client.disconnect(0);
+        }
     }
 
     fn on_message_start(&mut self, topic: &str, qos: QoS, retain: bool, _packet_id: u16, _properties: &Properties, payload_len: u32) {
@@ -82,7 +85,7 @@ impl MqttClientDriver for PubSubDriver {
 
 struct PubSubFactory {
     topic: String,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 impl MqttClientHandlerFactory for PubSubFactory {
@@ -105,7 +108,7 @@ fn main() -> io::Result<()> {
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let topic = args[3].clone();
-    let payload = args[4].clone().into_bytes();
+    let payload = Bytes::from(args[4].clone().into_bytes());
 
     let rt = Arc::new(Runtime::start(RuntimeConfig::default())?);
     let client_id = format!("hopf-mqtt-pub-{}", std::process::id());

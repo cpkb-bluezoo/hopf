@@ -11,14 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hopf_core::{Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, SharedTlsConnector, TimerHandle};
+use hopf_core::{Bytes, Endpoint, LoopBuf, ProtocolHandler, SecurityInfo, SharedTlsConnector, TimerHandle};
 
 use crate::codec::packet::{reason, ConnectPacket, PublishHeader, QoS, SubscribeFilter, Will};
 use crate::codec::parser::{MqttFrameHandler, MqttFrameParser};
 use crate::codec::properties::property;
-use crate::codec::{encode, MqttError, Properties, ProtocolVersion};
+use crate::codec::{encode, varint, MqttError, Properties, ProtocolVersion};
 
+use super::error::{MqttClientError, MqttClientResult};
 use super::handlers::{MqttClientControl, MqttClientDriver, MqttClientHandlerFactory};
+use super::outgoing::Outgoing;
 
 /// The client's keep-alive: a timer that sends a PINGREQ every keep-alive
 /// interval, and a deadline for the PINGRESP that answers each one.
@@ -36,6 +38,9 @@ struct KeepAlive {
     interval: Duration,
     pingresp_timeout: Duration,
     stopped: AtomicBool,
+    /// A PINGREQ is to be sent. The handler sends it, which alone knows
+    /// whether a PUBLISH is part way out.
+    due: AtomicBool,
     timers: Mutex<KeepAliveTimers>,
 }
 
@@ -53,6 +58,7 @@ impl KeepAlive {
             interval,
             pingresp_timeout,
             stopped: AtomicBool::new(false),
+            due: AtomicBool::new(false),
             timers: Mutex::default(),
         });
         Self::schedule_ping(&keep_alive, ep);
@@ -75,8 +81,8 @@ impl KeepAlive {
                     if next.stopped.load(Ordering::Acquire) || !ep.is_open() || ep.is_closing() {
                         return;
                     }
-                    ep.send(&encode::encode_pingreq());
-                    Self::schedule_pingresp(&next, ep);
+                    next.due.store(true, Ordering::Release);
+                    ep.poke_handler();
                     Self::schedule_ping(&next, ep);
                 });
             }),
@@ -111,6 +117,11 @@ impl KeepAlive {
         if self.stopped.load(Ordering::Acquire) {
             Self::cancel(&mut timers);
         }
+    }
+
+    /// Whether a PINGREQ has fallen due since last asked.
+    fn take_due(&self) -> bool {
+        self.due.swap(false, Ordering::AcqRel)
     }
 
     /// The PINGRESP has arrived: its deadline no longer applies.
@@ -195,6 +206,7 @@ pub struct MqttClientEndpoint {
     /// Running from CONNACK until the connection ends; `None` before that
     /// and when the keep-alive is zero.
     keepalive: Option<Arc<KeepAlive>>,
+    outgoing: Outgoing,
     next_packet_id: u16,
     pending_publish_header: Option<PublishHeader>,
     /// AUTH challenge received while the driver was taken (re-delivered on
@@ -223,6 +235,7 @@ impl MqttClientEndpoint {
             connack_timer: None,
             pingresp_timeout: params.pingresp_timeout,
             keepalive: None,
+            outgoing: Outgoing::default(),
             next_packet_id: 1,
             pending_publish_header: None,
             pending_auth: None,
@@ -285,6 +298,41 @@ impl MqttClientEndpoint {
         self.keepalive = Some(KeepAlive::start(ep, self.keep_alive, self.pingresp_timeout));
     }
 
+    /// Carry on sending, send the PINGREQ that is due, tell the driver of the
+    /// room there is, and close if DISCONNECT has gone.
+    fn service_outgoing(&mut self, ep: &mut dyn Endpoint) {
+        self.outgoing.woken();
+        self.outgoing.drain(ep);
+        if self.keepalive.as_ref().is_some_and(|k| k.take_due()) {
+            self.outgoing.ping(ep);
+        }
+        if let Some(err) = self.outgoing.take_failure() {
+            if let Some(mut driver) = self.driver.take() {
+                driver.on_error(&err);
+                self.driver = Some(driver);
+            }
+            self.cancel_all_timers();
+            self.outgoing.clear();
+            ep.fail(err);
+            return;
+        }
+        if self.outgoing.take_writable(ep.write_room()) {
+            if let Some(mut driver) = self.driver.take() {
+                driver.on_writable(&mut ClientCtx { handler: self, endpoint: ep });
+                self.driver = Some(driver);
+            }
+        }
+        // The answer is timed from when the PINGREQ goes, which may be a while
+        // after it fell due.
+        if self.outgoing.take_pinged() {
+            if let Some(k) = &self.keepalive {
+                KeepAlive::schedule_pingresp(k, ep);
+            }
+        }
+        self.outgoing.close_if_sent(ep);
+        self.outgoing.arm(ep);
+    }
+
     fn cancel_all_timers(&mut self) {
         if let Some(t) = self.connack_timer.take() {
             t.cancel();
@@ -311,6 +359,9 @@ impl ProtocolHandler for MqttClientEndpoint {
         let mut ctx = ClientCtx { handler: self, endpoint: ep };
         parser.receive(buf, &mut ctx);
         self.parser = parser;
+        // Entered with nothing new when the connection has room again, or a
+        // PINGREQ is due.
+        self.service_outgoing(ep);
     }
 
     fn security_established(&mut self, ep: &mut dyn Endpoint, _info: &SecurityInfo) {
@@ -322,6 +373,7 @@ impl ProtocolHandler for MqttClientEndpoint {
 
     fn disconnected(&mut self, _ep: &mut dyn Endpoint) {
         self.cancel_all_timers();
+        self.outgoing.clear();
         if self.closed {
             return;
         }
@@ -334,6 +386,7 @@ impl ProtocolHandler for MqttClientEndpoint {
 
     fn error(&mut self, _ep: &mut dyn Endpoint, err: &io::Error) {
         self.cancel_all_timers();
+        self.outgoing.clear();
         self.closed = true;
         if let Some(mut driver) = self.driver.take() {
             driver.on_error(err);
@@ -355,6 +408,44 @@ struct ClientCtx<'h, 'e> {
 }
 
 impl ClientCtx<'_, '_> {
+    /// The header of a PUBLISH with a payload of `payload_len` bytes, and its
+    /// packet id.
+    fn publish_header(
+        &mut self,
+        topic: &str,
+        payload_len: u64,
+        qos: QoS,
+        retain: bool,
+        properties: &Properties,
+    ) -> MqttClientResult<(u16, Vec<u8>)> {
+        if self.handler.outgoing.is_closing() {
+            return Err(MqttClientError::Config("publish after disconnect".into()));
+        }
+        // What the packet's remaining length has to count.
+        let mut remaining = 2 + topic.len() as u64;
+        if qos != QoS::AtMostOnce {
+            remaining += 2;
+        }
+        if self.handler.version.is_v5() {
+            let len = properties.encoded_len();
+            remaining += (varint::encoded_len(len as u32) + len) as u64;
+        }
+        if topic.len() > usize::from(u16::MAX) || payload_len > u64::from(varint::MAX_VALUE).saturating_sub(remaining) {
+            return Err(MqttClientError::Config("message too large for an MQTT packet".into()));
+        }
+        let packet_id = if qos == QoS::AtMostOnce { 0 } else { self.handler.next_packet_id() };
+        let fields = encode::PublishFields {
+            topic,
+            qos,
+            dup: false,
+            retain,
+            packet_id,
+            props: properties,
+            version: self.handler.version,
+        };
+        Ok((packet_id, encode::encode_publish_header(&fields, payload_len)))
+    }
+
     /// Tell the driver how the broker answered one of our publishes: a
     /// reason code of 0x80 or more is a refusal (MQTT 5.0 section 2.4).
     fn publish_answered(&mut self, packet_id: u16, reason_code: u8, properties: &Properties) {
@@ -370,38 +461,59 @@ impl ClientCtx<'_, '_> {
 }
 
 impl MqttClientControl for ClientCtx<'_, '_> {
-    fn publish(&mut self, topic: &str, payload: &[u8], qos: QoS, retain: bool, properties: &Properties) -> u16 {
-        let packet_id = if qos == QoS::AtMostOnce { 0 } else { self.handler.next_packet_id() };
-        let wire = encode::encode_publish(&encode::PublishFields { topic, qos, dup: false, retain, packet_id, props: properties, version: self.handler.version }, payload);
-        self.endpoint.send(&wire);
-        packet_id
+    fn publish(&mut self, topic: &str, payload: Bytes, qos: QoS, retain: bool, properties: &Properties) -> MqttClientResult<u16> {
+        let (packet_id, header) = self.publish_header(topic, payload.len() as u64, qos, retain, properties)?;
+        self.handler.outgoing.publish(self.endpoint, header, payload);
+        self.handler.outgoing.arm(self.endpoint);
+        Ok(packet_id)
+    }
+
+    fn publish_start(&mut self, topic: &str, payload_len: u64, qos: QoS, retain: bool, properties: &Properties) -> MqttClientResult<u16> {
+        let (packet_id, header) = self.publish_header(topic, payload_len, qos, retain, properties)?;
+        self.handler.outgoing.publish_streamed(self.endpoint, header, payload_len);
+        self.handler.outgoing.arm(self.endpoint);
+        Ok(packet_id)
+    }
+
+    fn publish_body(&mut self, data: &mut Bytes) {
+        self.handler.outgoing.feed(self.endpoint, data);
+        self.handler.outgoing.arm(self.endpoint);
+    }
+
+    fn write_room(&self) -> usize {
+        self.handler.outgoing.write_room(self.endpoint.write_room())
+    }
+
+    fn on_writable(&mut self) {
+        self.handler.outgoing.want();
+        self.handler.outgoing.arm(self.endpoint);
     }
 
     fn subscribe(&mut self, filters: &[SubscribeFilter]) -> u16 {
         let packet_id = self.handler.next_packet_id();
         let wire = encode::encode_subscribe(packet_id, filters, &Properties::new(), self.handler.version);
-        self.endpoint.send(&wire);
+        self.handler.outgoing.packet(self.endpoint, wire);
         packet_id
     }
 
     fn unsubscribe(&mut self, topic_filters: &[String]) -> u16 {
         let packet_id = self.handler.next_packet_id();
         let wire = encode::encode_unsubscribe(packet_id, topic_filters, &Properties::new(), self.handler.version);
-        self.endpoint.send(&wire);
+        self.handler.outgoing.packet(self.endpoint, wire);
         packet_id
     }
 
     fn auth(&mut self, reason_code: u8, properties: &Properties) {
         let wire = encode::encode_auth(reason_code, properties);
-        self.endpoint.send(&wire);
+        self.handler.outgoing.packet(self.endpoint, wire);
     }
 
     fn disconnect(&mut self, reason_code: u8) {
         // Always sent: without it a 3.1.1 broker sees an abnormal close and
         // publishes the Will (the encoder drops the reason code for 3.1.1).
         let wire = encode::encode_disconnect(reason_code, &Properties::new(), self.handler.version);
-        self.endpoint.send(&wire);
-        self.endpoint.close();
+        self.handler.outgoing.disconnect(self.endpoint, wire);
+        self.handler.outgoing.arm(self.endpoint);
     }
 }
 
@@ -447,11 +559,11 @@ impl MqttFrameHandler for ClientCtx<'_, '_> {
             QoS::AtMostOnce => {}
             QoS::AtLeastOnce => {
                 let wire = encode::encode_puback(header.packet_id, reason::SUCCESS, &Properties::new(), self.handler.version);
-                self.endpoint.send(&wire);
+                self.handler.outgoing.urgent(self.endpoint, wire);
             }
             QoS::ExactlyOnce => {
                 let wire = encode::encode_pubrec(header.packet_id, reason::SUCCESS, &Properties::new(), self.handler.version);
-                self.endpoint.send(&wire);
+                self.handler.outgoing.urgent(self.endpoint, wire);
             }
         }
         if let Some(mut driver) = self.handler.driver.take() {
@@ -473,14 +585,14 @@ impl MqttFrameHandler for ClientCtx<'_, '_> {
         // Our own outbound QoS 2 publish: broker acked receipt, complete
         // the handshake by releasing it.
         let wire = encode::encode_pubrel(packet_id, reason::SUCCESS, &Properties::new(), self.handler.version);
-        self.endpoint.send(&wire);
+        self.handler.outgoing.urgent(self.endpoint, wire);
     }
 
     fn pubrel(&mut self, packet_id: u16, _reason_code: u8, _properties: Properties) {
         // Broker completing its own QoS 2 publish to us; we already
         // PUBREC'd and told the driver in `end_publish`.
         let wire = encode::encode_pubcomp(packet_id, reason::SUCCESS, &Properties::new(), self.handler.version);
-        self.endpoint.send(&wire);
+        self.handler.outgoing.urgent(self.endpoint, wire);
     }
 
     fn pubcomp(&mut self, packet_id: u16, reason_code: u8, properties: Properties) {

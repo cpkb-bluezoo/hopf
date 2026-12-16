@@ -16,6 +16,8 @@ use crate::codec::packet::reason;
 #[derive(Clone)]
 enum Action {
     Publish(&'static str, &'static [u8], QoS),
+    /// Publish so many bytes to `t` at QoS 0.
+    PublishLarge(usize),
     Subscribe(&'static str),
     Unsubscribe(&'static str),
     Auth(u8),
@@ -27,9 +29,17 @@ struct Shared {
     events: Vec<String>,
     actions: Vec<Action>,
     ids: Vec<u16>,
+    /// Run when a PINGRESP arrives and when there is room to publish.
+    producer: Option<Producer>,
 }
 
+type Producer = Box<dyn FnMut(&mut dyn MqttClientControl) + Send>;
+
 type State = Arc<Mutex<Shared>>;
+
+fn large(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
 
 /// Records every callback; runs the queued [`Action`]s at the next one.
 struct Driver(State);
@@ -39,11 +49,24 @@ impl Driver {
         self.0.lock().unwrap().events.push(e);
     }
 
+    fn produce(&self, c: &mut dyn MqttClientControl) {
+        let producer = self.0.lock().unwrap().producer.take();
+        if let Some(mut producer) = producer {
+            producer(c);
+            self.0.lock().unwrap().producer.get_or_insert(producer);
+        }
+    }
+
     fn act(&self, c: &mut dyn MqttClientControl) {
         let todo = std::mem::take(&mut self.0.lock().unwrap().actions);
         for a in todo {
             let id = match a {
-                Action::Publish(t, p, q) => c.publish(t, p, q, false, &Properties::new()),
+                Action::Publish(t, p, q) => {
+                    c.publish(t, Bytes::from_static(p), q, false, &Properties::new()).expect("publish")
+                }
+                Action::PublishLarge(n) => {
+                    c.publish("t", large(n).into(), QoS::AtMostOnce, false, &Properties::new()).expect("publish")
+                }
                 Action::Subscribe(f) => c.subscribe(&[filter(f)]),
                 Action::Unsubscribe(f) => c.unsubscribe(&[f.to_string()]),
                 Action::Auth(r) => {
@@ -94,6 +117,10 @@ impl MqttClientDriver for Driver {
     fn on_ping_resp(&mut self, c: &mut dyn MqttClientControl) {
         self.log("pingresp".into());
         self.act(c);
+        self.produce(c);
+    }
+    fn on_writable(&mut self, c: &mut dyn MqttClientControl) {
+        self.produce(c);
     }
     fn on_server_disconnect(&mut self, code: u8, _p: &Properties) {
         self.log(format!("server-disconnect {code}"));
@@ -677,4 +704,320 @@ fn auth_challenges_reach_the_driver_and_it_can_answer() {
     let out = peer.run_bytes(&encode::encode_auth(reason::CONTINUE_AUTHENTICATION, &no_props()));
     assert_eq!(events(&state), [format!("auth {}", reason::CONTINUE_AUTHENTICATION)]);
     assert_eq!(out, encode::encode_auth(reason::CONTINUE_AUTHENTICATION, &no_props()));
+}
+
+// -- pacing ------------------------------------------------------------------
+
+#[test]
+fn a_large_publish_is_sent_as_the_connection_takes_it() {
+    let (mut peer, state) = up(V3);
+    state.lock().unwrap().actions = vec![Action::PublishLarge(1024 * 1024)];
+    let mut out = peer.run_bytes(&encode::encode_pingresp());
+    assert!(out.len() <= 128 * 1024, "{} bytes queued on a connection nothing is reading", out.len());
+    let expected = publish_wire("t", &large(1024 * 1024), QoS::AtMostOnce, 0, V3);
+    for _ in 0..100 {
+        if out.len() >= expected.len() {
+            break;
+        }
+        peer.drain();
+        out.extend(peer.take_bytes());
+    }
+    assert!(out == expected, "{} bytes of {}", out.len(), expected.len());
+}
+
+/// Run `f` as the application, at each PINGRESP and when there is room.
+fn on_produce(state: &State, f: impl FnMut(&mut dyn MqttClientControl) + Send + 'static) {
+    state.lock().unwrap().producer = Some(Box::new(f));
+}
+
+/// Set the application off.
+fn poke(peer: &mut Peer<MqttClientEndpoint>) -> Vec<u8> {
+    peer.run_bytes(&encode::encode_pingresp())
+}
+
+/// Let the connection take what is queued until nothing more comes.
+fn drain(peer: &mut Peer<MqttClientEndpoint>, out: &mut Vec<u8>) {
+    for _ in 0..1000 {
+        peer.drain();
+        let more = peer.take_bytes();
+        if more.is_empty() {
+            return;
+        }
+        out.extend(more);
+    }
+    panic!("output without end");
+}
+
+fn big_wire() -> Vec<u8> {
+    publish_wire("t", &large(1024 * 1024), QoS::AtMostOnce, 0, V3)
+}
+
+fn publish_big(c: &mut dyn MqttClientControl) {
+    c.publish("t", large(1024 * 1024).into(), QoS::AtMostOnce, false, &no_props()).expect("publish");
+}
+
+/// Runs `first` once.
+fn once(state: &State, first: impl FnOnce(&mut dyn MqttClientControl) + Send + 'static) {
+    let mut first = Some(first);
+    on_produce(state, move |c| {
+        if let Some(first) = first.take() {
+            first(c);
+        }
+    });
+}
+
+#[test]
+fn a_payload_given_in_parts_is_taken_as_there_is_room_for_it() {
+    let (mut peer, state) = up(V3);
+    let untaken = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&untaken);
+    let mut rest = Some(Bytes::from(large(1024 * 1024)));
+    let mut started = false;
+    on_produce(&state, move |c| {
+        let Some(data) = rest.as_mut() else { return };
+        if !std::mem::replace(&mut started, true) {
+            c.publish_start("t", data.len() as u64, QoS::AtMostOnce, false, &no_props()).expect("start");
+        }
+        c.publish_body(data);
+        seen.lock().unwrap().push(data.len());
+        if data.is_empty() {
+            rest = None;
+        }
+    });
+    let mut out = poke(&mut peer);
+    assert!(out.len() <= 128 * 1024, "{} bytes queued", out.len());
+    assert!(untaken.lock().unwrap()[0] > 900_000, "took what there was no room for");
+    drain(&mut peer, &mut out);
+    assert_eq!(untaken.lock().unwrap().last(), Some(&0), "not told of room");
+    assert!(out == big_wire(), "{} bytes", out.len());
+}
+
+#[test]
+fn there_is_no_room_while_a_payload_is_going_and_the_driver_is_told_when_there_is() {
+    let (mut peer, state) = up(V3);
+    let rooms = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&rooms);
+    let mut calls = 0;
+    on_produce(&state, move |c| {
+        calls += 1;
+        let before = c.write_room();
+        if calls == 1 {
+            publish_big(c);
+            c.on_writable();
+        }
+        seen.lock().unwrap().push((before, c.write_room()));
+    });
+    let mut out = poke(&mut peer);
+    assert_eq!(rooms.lock().unwrap().len(), 1, "told of room there is not");
+    assert_eq!(rooms.lock().unwrap()[0].1, 0);
+    drain(&mut peer, &mut out);
+    assert_eq!(rooms.lock().unwrap().len(), 2);
+    assert!(rooms.lock().unwrap()[1].0 > 0);
+}
+
+#[test]
+fn an_acknowledgement_waits_for_the_payload_going_out_and_no_longer() {
+    let (mut peer, state) = up(V3);
+    once(&state, |c| {
+        publish_big(c);
+        c.publish("t", Bytes::from_static(b"next"), QoS::AtMostOnce, false, &no_props()).expect("publish");
+    });
+    let mut out = poke(&mut peer);
+    out.extend(peer.run_bytes(&publish_wire("in", b"hi", QoS::AtLeastOnce, 9, V3)));
+    drain(&mut peer, &mut out);
+    let mut expected = big_wire();
+    expected.extend(encode::encode_puback(9, reason::SUCCESS, &no_props(), V3));
+    expected.extend(publish_wire("t", b"next", QoS::AtMostOnce, 0, V3));
+    assert!(out == expected, "{} bytes of {}", out.len(), expected.len());
+}
+
+#[test]
+fn a_pingreq_waits_for_the_payload_going_out_and_is_timed_from_when_it_goes() {
+    let (mut peer, state) = up(V3);
+    once(&state, publish_big);
+    let mut out = poke(&mut peer);
+    peer.advance(Duration::from_secs(30));
+    peer.advance(Duration::from_secs(20));
+    assert!(!peer.is_closed(), "timed out a PINGREQ that has not gone");
+    assert!(!pingresp_pending(&peer));
+    drain(&mut peer, &mut out);
+    let mut expected = big_wire();
+    expected.extend(encode::encode_pingreq());
+    assert!(out == expected, "{} bytes of {}", out.len(), expected.len());
+    assert!(pingresp_pending(&peer));
+}
+
+#[test]
+fn disconnect_follows_the_payloads_already_published() {
+    let (mut peer, state) = up(V3);
+    let after = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&after);
+    once(&state, move |c| {
+        publish_big(c);
+        c.disconnect(0);
+        let refused = c.publish("t", Bytes::new(), QoS::AtMostOnce, false, &no_props()).is_err();
+        *seen.lock().unwrap() = Some((c.write_room(), refused));
+    });
+    let mut out = poke(&mut peer);
+    assert_eq!(*after.lock().unwrap(), Some((0, true)));
+    assert!(!peer.is_closed(), "closed with a payload still to go");
+    drain(&mut peer, &mut out);
+    let mut expected = big_wire();
+    expected.extend(encode::encode_disconnect(0, &no_props(), V3));
+    assert!(out == expected, "{} bytes of {}", out.len(), expected.len());
+    assert!(peer.is_closed());
+}
+
+#[test]
+fn disconnect_drops_a_payload_not_yet_begun_and_says_goodbye() {
+    let (mut peer, state) = up(V3);
+    once(&state, |c| {
+        c.publish_start("t", 100, QoS::AtMostOnce, false, &no_props()).expect("start");
+        c.disconnect(0);
+    });
+    assert_eq!(poke(&mut peer), encode::encode_disconnect(0, &no_props(), V3));
+    assert!(peer.is_closed());
+}
+
+/// There is nowhere in a PUBLISH to put a DISCONNECT.
+#[test]
+fn disconnect_part_way_through_a_payload_only_closes() {
+    let (mut peer, state) = up(V3);
+    once(&state, |c| {
+        c.publish_start("t", 100, QoS::AtMostOnce, false, &no_props()).expect("start");
+        c.publish_body(&mut Bytes::from_static(b"some of it"));
+        c.disconnect(0);
+    });
+    let out = poke(&mut peer);
+    let whole = publish_wire("t", &[0; 100], QoS::AtMostOnce, 0, V3);
+    let mut expected = whole[..whole.len() - 100].to_vec();
+    expected.extend_from_slice(b"some of it");
+    assert_eq!(out, expected);
+    assert!(peer.is_closed());
+}
+
+#[test]
+fn a_payload_over_the_size_of_a_packet_is_refused() {
+    let (mut peer, state) = up(V3);
+    let refused = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&refused);
+    once(&state, move |c| {
+        *seen.lock().unwrap() = c.publish_start("t", 268_435_455, QoS::AtMostOnce, false, &no_props()).is_err();
+    });
+    assert!(poke(&mut peer).is_empty());
+    assert!(*refused.lock().unwrap());
+}
+
+/// What is published while a streamed payload is unfinished waits for it, so
+/// a producer that publishes while there is room must find none after that.
+#[test]
+fn there_is_no_room_for_more_once_something_waits_behind_a_streamed_payload() {
+    let (mut peer, state) = up(V3);
+    let published = Arc::new(Mutex::new(0));
+    let seen = Arc::clone(&published);
+    once(&state, move |c| {
+        c.publish_start("t", 100, QoS::AtMostOnce, false, &no_props()).expect("start");
+        while c.write_room() > 0 && *seen.lock().unwrap() < 50 {
+            c.publish("t", Bytes::from_static(b"behind"), QoS::AtMostOnce, false, &no_props()).expect("publish");
+            *seen.lock().unwrap() += 1;
+        }
+    });
+    poke(&mut peer);
+    assert_eq!(*published.lock().unwrap(), 1);
+}
+
+/// The streamed payload is still wanted, whatever waits behind it, and an
+/// acknowledgement waiting behind it does not take away its room.
+#[test]
+fn a_streamed_payload_goes_on_with_other_things_waiting_behind_it() {
+    let (mut peer, state) = up(V3);
+    let rooms = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&rooms);
+    let mut rest = Some(Bytes::from(large(1024 * 1024)));
+    let mut step = 0;
+    on_produce(&state, move |c| {
+        step += 1;
+        let Some(data) = rest.as_mut() else { return };
+        if step == 1 {
+            c.publish_start("t", data.len() as u64, QoS::AtMostOnce, false, &no_props()).expect("start");
+            c.publish_body(data);
+        } else {
+            seen.lock().unwrap().push(c.write_room());
+            c.publish_body(data);
+        }
+        if step == 1 {
+            c.publish("t", Bytes::from_static(b"next"), QoS::AtMostOnce, false, &no_props()).expect("publish");
+        }
+        if data.is_empty() {
+            rest = None;
+        }
+    });
+    let mut out = poke(&mut peer);
+    drain(&mut peer, &mut out);
+    let mut expected = big_wire();
+    expected.extend(publish_wire("t", b"next", QoS::AtMostOnce, 0, V3));
+    assert!(out == expected, "{} bytes of {}", out.len(), expected.len());
+}
+
+#[test]
+fn an_acknowledgement_waiting_leaves_the_streamed_payload_its_room() {
+    let (mut peer, state) = up(V3);
+    once(&state, |c| {
+        c.publish_start("t", 100, QoS::AtMostOnce, false, &no_props()).expect("start");
+        c.publish_body(&mut Bytes::from_static(b"some of it"));
+    });
+    poke(&mut peer);
+    peer.run_bytes(&publish_wire("in", b"hi", QoS::AtLeastOnce, 9, V3));
+    let room = Arc::new(Mutex::new(0));
+    let seen = Arc::clone(&room);
+    once(&state, move |c| *seen.lock().unwrap() = c.write_room());
+    poke(&mut peer);
+    assert!(*room.lock().unwrap() > 0);
+}
+
+/// A PINGREQ that cannot be sent has no PINGRESP to time, so a broker that
+/// stops reading part way through a payload has to be noticed otherwise.
+#[test]
+fn a_payload_going_nowhere_for_a_keep_alive_interval_times_the_connection_out() {
+    let (mut peer, state) = up(V3);
+    once(&state, publish_big);
+    poke(&mut peer);
+    peer.advance(Duration::from_secs(30));
+    assert!(!peer.is_closed());
+    peer.advance(Duration::from_secs(30));
+    assert!(peer.is_closed(), "waited for ever for a connection that takes nothing");
+    assert_eq!(events(&state), ["pingresp", "error TimedOut"]);
+}
+
+#[test]
+fn a_payload_going_slowly_does_not_time_the_connection_out() {
+    let (mut peer, state) = up(V3);
+    once(&state, publish_big);
+    poke(&mut peer);
+    for _ in 0..5 {
+        peer.advance(Duration::from_secs(30));
+        peer.drain();
+        peer.take_bytes();
+        assert!(!peer.is_closed());
+    }
+}
+
+/// There are only so many packet ids, so a broker can never be owed more
+/// acknowledgements than that.
+#[test]
+fn a_broker_that_is_owed_too_many_acknowledgements_is_dropped() {
+    let (mut peer, state) = up(V3);
+    once(&state, publish_big);
+    poke(&mut peer);
+    let message = publish_wire("in", b"", QoS::AtLeastOnce, 9, V3);
+    for _ in 0..200 {
+        if peer.is_closed() {
+            break;
+        }
+        state.lock().unwrap().events.clear();
+        // Without taking the output, so that the payload stays where it is.
+        peer.write_and_receive_once(&message.repeat(1000));
+    }
+    assert!(peer.is_closed(), "acknowledgements queued without limit");
+    assert!(events(&state).iter().any(|e| e == "error InvalidData"), "{:?}", events(&state).last());
 }

@@ -12,7 +12,11 @@
 //! driver legitimately needs to do (publish, subscribe, unsubscribe,
 //! disconnect).
 
+use hopf_core::Bytes;
+
 use crate::codec::{Properties, QoS, SubscribeFilter};
+
+use super::error::MqttClientResult;
 
 /// Creates the connection driver for each new MQTT client connection.
 pub trait MqttClientHandlerFactory: Send + Sync {
@@ -25,7 +29,44 @@ pub trait MqttClientHandlerFactory: Send + Sync {
 pub trait MqttClientControl {
     /// Publish a message. Returns the packet id used (0 for QoS 0, which
     /// has no acknowledgment).
-    fn publish(&mut self, topic: &str, payload: &[u8], qos: QoS, retain: bool, properties: &Properties) -> u16;
+    ///
+    /// The payload is sent as the connection has room for it, without being
+    /// copied. Messages go in the order they are published. To bound what
+    /// waits, publish while [`Self::write_room`] is not `0` and then ask for
+    /// [`Self::on_writable`].
+    ///
+    /// Fails if the packet would be over MQTT's size limit (256 MiB), or
+    /// after [`Self::disconnect`].
+    fn publish(&mut self, topic: &str, payload: Bytes, qos: QoS, retain: bool, properties: &Properties) -> MqttClientResult<u16>;
+
+    /// Start a publish whose payload, of `payload_len` bytes, is given a part
+    /// at a time with [`Self::publish_body`]. The message ends when that many
+    /// bytes have been taken. Returns the packet id, as [`Self::publish`]
+    /// does.
+    ///
+    /// MQTT allows nothing inside a PUBLISH, so what else is sent meanwhile,
+    /// an acknowledgement or a keep-alive ping for instance, waits until the
+    /// payload is complete; give it at least as often as the keep-alive
+    /// interval, or the connection is timed out. A payload that cannot be
+    /// completed can only be abandoned by disconnecting.
+    fn publish_start(&mut self, topic: &str, payload_len: u64, qos: QoS, retain: bool, properties: &Properties) -> MqttClientResult<u16>;
+
+    /// Give the next part of a payload started with [`Self::publish_start`].
+    /// As much is taken from the front of `data` as there is room for, without
+    /// copying it; what is left in `data` has not been taken. If some of the
+    /// payload is left over, [`MqttClientDriver::on_writable`] is called when
+    /// there is room to give it again.
+    fn publish_body(&mut self, data: &mut Bytes);
+
+    /// How many bytes of message can be taken now: the room the connection
+    /// has, or `0` while an earlier payload is still being sent, or once
+    /// something waits behind one the driver has not finished giving.
+    fn write_room(&self) -> usize;
+
+    /// Ask for [`MqttClientDriver::on_writable`] to be called once there is
+    /// room: at the next turn of the connection if there is some already. Ask
+    /// only when there is something to send.
+    fn on_writable(&mut self);
 
     /// Subscribe to one or more topic filters in a single SUBSCRIBE packet.
     /// Returns the packet id (correlates with [`MqttClientDriver::on_suback`]).
@@ -40,6 +81,11 @@ pub trait MqttClientControl {
     fn auth(&mut self, reason_code: u8, properties: &Properties);
 
     /// Send DISCONNECT and close gracefully (no Will Message published).
+    ///
+    /// Payloads given to [`Self::publish`] are sent first. A message started
+    /// with [`Self::publish_start`] and not finished is dropped, with what was
+    /// to follow it; if part of it has gone, the connection is closed without
+    /// DISCONNECT, so the broker publishes the Will.
     fn disconnect(&mut self, reason_code: u8);
 }
 
@@ -87,6 +133,11 @@ pub trait MqttClientDriver: Send {
     /// is over - the endpoint sends no PUBREL after a refusing PUBREC - and
     /// [`on_publish_acked`](Self::on_publish_acked) is not called for it.
     fn on_publish_failed(&mut self, client: &mut dyn MqttClientControl, packet_id: u16, reason_code: u8, properties: &Properties);
+
+    /// There is room to publish, asked for with
+    /// [`MqttClientControl::on_writable`] or because
+    /// [`MqttClientControl::publish_body`] did not take all it was given.
+    fn on_writable(&mut self, _client: &mut dyn MqttClientControl) {}
 
     /// PINGRESP received (keepalive round-trip confirmed).
     fn on_ping_resp(&mut self, client: &mut dyn MqttClientControl);

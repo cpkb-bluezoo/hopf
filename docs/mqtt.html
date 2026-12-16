@@ -86,6 +86,7 @@
 <li><a href="#server-quick-start">Server quick start</a></li>
 <li><a href="#connect-handler-spi">Connect handler SPI</a></li>
 <li><a href="#client">Client</a></li>
+<li><a href="#publishing">Publishing at the broker's pace</a></li>
 <li><a href="#websocket-bridge">WebSocket bridge</a></li>
 <li><a href="#examples">Examples</a></li>
 <li><a href="#metrics">Metrics</a></li>
@@ -188,7 +189,7 @@ WebSocket (mqtt) ───┘                                                   
 }</code></pre></div>
 <p><code>MqttConnectionMetadata</code> carries peer/local/tls, optional <code>client_id</code>, and (when OTel traces are enabled) a W3C <code>traceparent</code>. Swap in custom policy with <code>MqttService::with_handler_factory</code>. Offline / inflight message storage is pluggable via <code>BrokerState::with_store</code> (<code>InMemoryMessageStore</code> default, <code>FileBackedMessageStore</code> optional).</p>
 <h2 id="client">Client</h2>
-<p>Async, non-blocking client on the <code>hopf-core</code> <code>Runtime</code> / <code>ProtocolHandler</code> SPI, with DNS resolution via <code>hopf-dns</code>. Unlike the staged POP3/IMAP client drivers, MQTT has only one phase once CONNACK arrives, so <code>MqttClientDriver</code> is a flat set of callbacks over <code>MqttClientControl</code> (publish/subscribe/unsubscribe/disconnect). QoS 1/2 acknowledgement of incoming messages and the PUBREC→PUBREL leg of the client's own QoS 2 publishes are handled automatically by the endpoint. A QoS 1/2 publish of the client's own ends in exactly one of <code>on_publish_acked</code> (PUBACK, or PUBCOMP for QoS 2) or <code>on_publish_failed(client, packet_id, reason_code, properties)</code>, which MQTT 5.0 brokers trigger by refusing it with a reason code of 0x80 or more in PUBACK, PUBREC or PUBCOMP (no PUBREL follows a refusing PUBREC). <code>disconnect()</code> sends DISCONNECT on 3.1.1 as well as 5.0, so a clean close never makes the broker publish the Will. The keep-alive timer sends PINGREQ on its own and fails the connection only when a PINGRESP does not arrive in time.</p>
+<p>Async, non-blocking client on the <code>hopf-core</code> <code>Runtime</code> / <code>ProtocolHandler</code> SPI, with DNS resolution via <code>hopf-dns</code>. Unlike the staged POP3/IMAP client drivers, MQTT has only one phase once CONNACK arrives, so <code>MqttClientDriver</code> is a flat set of callbacks over <code>MqttClientControl</code> (publish/subscribe/unsubscribe/disconnect). QoS 1/2 acknowledgement of incoming messages and the PUBREC→PUBREL leg of the client's own QoS 2 publishes are handled automatically by the endpoint. A QoS 1/2 publish of the client's own ends in exactly one of <code>on_publish_acked</code> (PUBACK, or PUBCOMP for QoS 2) or <code>on_publish_failed(client, packet_id, reason_code, properties)</code>, which MQTT 5.0 brokers trigger by refusing it with a reason code of 0x80 or more in PUBACK, PUBREC or PUBCOMP (no PUBREL follows a refusing PUBREC). <code>disconnect()</code> sends DISCONNECT on 3.1.1 as well as 5.0, after the payloads already published, so a clean close does not make the broker publish the Will. The keep-alive timer sends PINGREQ on its own and fails the connection only when a PINGRESP does not arrive in time.</p>
 <div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">use</span> std::sync::Arc;
 <span class="kw">use</span> hopf_core::{Runtime, RuntimeConfig};
 <span class="kw">use</span> hopf_mqtt::client::MqttClient;
@@ -274,6 +275,29 @@ MqttClient::new(<span class="st">&quot;broker.example.com&quot;</span>, <span cl
 </tbody>
 </table>
 <p>Example binary: <code>cargo run -p mqtt-pub -- 127.0.0.1 1883 demo/topic "hello"</code> (also subscribes and prints anything published back to it).</p>
+<h2 id="publishing">Publishing at the broker's pace</h2>
+<p>A payload is sent as the connection has room for it, without being copied, so a broker that reads slowly slows the producer. Three methods let a producer keep pace:</p>
+<ul>
+<li><code>write_room()</code> - how many bytes of message can be taken now: <code>0</code> while an earlier payload is still being sent, or once something waits behind one the driver has not finished giving</li>
+<li><code>on_writable()</code> - ask to have <code>MqttClientDriver::on_writable</code> called once there is room</li>
+<li><code>publish(..)</code> with a whole payload, or <code>publish_start(..)</code> and then <code>publish_body(&amp;mut data)</code>, which takes from the front of <code>data</code> what there is room for and leaves the rest</li>
+</ul>
+<div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">fn</span> produce(&amp;<span class="kw">mut</span> <span class="kw">self</span>, client: &amp;<span class="kw">mut</span> <span class="kw">dyn</span> MqttClientControl) {
+    <span class="kw">while</span> client.write_room() &gt; <span class="dv">0</span> {
+        <span class="kw">let</span> <span class="cn">Some</span>(payload) = <span class="kw">self</span>.pending.pop_front() <span class="kw">else</span> { <span class="kw">return</span> };
+        <span class="kw">let</span> _ = client.publish(<span class="st">&quot;sensors/1&quot;</span>, payload, QoS::AtMostOnce, <span class="cn">false</span>, &amp;Properties::new());
+    }
+    client.on_writable();
+}</code></pre></div>
+<p>A large payload need not be in memory at once:</p>
+<div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust">client.publish_start(<span class="st">&quot;files/a&quot;</span>, file_length, QoS::AtLeastOnce, <span class="cn">false</span>, &amp;Properties::new())?;
+<span class="co">// then, and again from on_writable:</span>
+client.publish_body(&amp;<span class="kw">mut</span> <span class="kw">self</span>.chunk);   <span class="co">// what is left in chunk has not been taken</span>
+<span class="kw">if</span> <span class="kw">self</span>.chunk.is_empty() {
+    <span class="co">// read the next chunk of the file</span>
+}</code></pre></div>
+<p>MQTT allows nothing inside a PUBLISH. While one is going out, acknowledgements, keep-alive pings and anything else sent wait for it, so give a streamed payload at least as often as the keep-alive interval. If a whole interval passes with a ping waiting and no payload going out, because the broker has stopped reading or the producer has stopped giving, the connection is timed out. <code>publish</code> does not refuse a message for want of room: it holds the payload until it can go, so only a producer that watches <code>write_room</code> is bounded. A payload started with <code>publish_start</code> can only be abandoned by disconnecting; if part of it has gone, the connection is closed without DISCONNECT. The client does not count unacknowledged publishes against the broker's Receive Maximum.</p>
+
 <h2 id="websocket-bridge">WebSocket bridge</h2>
 <p>Feature <code>websocket</code> (umbrella crate feature <code>mqtt-ws</code>). <code>MqttWsFactory</code> / <code>MqttWsHandler</code> drive the <em>same</em> <code>MqttFrameParser</code> and <code>BrokerState</code> as the TCP listener - a WS-connected client and a TCP-connected client publish and subscribe to each other transparently, sharing one <code>Arc&lt;BrokerState&gt;</code> across both listeners (e.g. via <a href="composition.html"><code>hopf_core::Composition</code></a>).</p>
 <div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">use</span> hopf_mqtt::server::DefaultMqttHandlerFactory;
