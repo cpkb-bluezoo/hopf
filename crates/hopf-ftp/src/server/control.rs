@@ -21,7 +21,7 @@ use hopf_otel::{
 use crate::server::ascii::format_ftp_mtime;
 use crate::server::codec::{EprtError, FtpCommand, FtpServerLexer, MAX_COMMAND_LINE};
 use crate::server::data::{
-    DataBridge, FtpDataHandler, OutboundTransfer, StorTransfer, TransferTelemetry,
+    listing, DataBridge, FtpDataHandler, OutboundTransfer, StorTransfer, TransferTelemetry,
 };
 use crate::server::fs::FtpFileOpResult;
 use crate::server::handler::{
@@ -33,7 +33,7 @@ use crate::server::reply::{
 };
 use crate::server::service::FtpConfig;
 use crate::server::session::{DataMode, TransferType};
-use crate::server::utf8::{decode_arg, encode_name, encode_text, PathnameCharsetError};
+use crate::server::utf8::{decode_arg, encode_name, PathnameCharsetError};
 
 /// Control-channel protocol handler.
 pub struct FtpControlHandler {
@@ -1234,12 +1234,18 @@ impl FtpControlHandler {
             self.send_reply(endpoint, 550, "Failed to list directory");
             return;
         };
-        let body = self.format_list_body(&entries, names_only);
+        let utf8 = self.utf8;
         let telemetry = self.begin_transfer_telemetry("listing");
         self.send_reply(endpoint, 150, "Opening data connection");
         self.ensure_bridge()
             .queue_outbound(OutboundTransfer::Listing {
-                body: encode_text(&body, self.utf8),
+                source: listing(entries, utf8, move |e| {
+                    if names_only {
+                        encode_name(&e.name, utf8)
+                    } else {
+                        list_entry_line(e, utf8)
+                    }
+                }),
                 telemetry,
             });
     }
@@ -1298,19 +1304,11 @@ impl FtpControlHandler {
     }
 
     fn format_list_entry(&self, e: &crate::server::fs::FtpFileInfo) -> String {
-        let name = encode_name(&e.name, self.utf8);
-        let t = if e.is_dir { 'd' } else { '-' };
-        format!("{t}rw-r--r-- 1 ftp ftp {:>10} Jan  1 00:00 {name}", e.size)
+        list_entry_line(e, self.utf8)
     }
 
     fn mls_facts(&self, e: &crate::server::fs::FtpFileInfo) -> String {
-        let typ = if e.is_dir { "dir" } else { "file" };
-        let modify = e
-            .modified
-            .map(format_ftp_mtime)
-            .unwrap_or_else(|| "19700101000000".into());
-        let perm = mls_perm(e.is_dir, self.config.read_only);
-        format!("Type={typ};Size={};Modify={modify};Perm={perm};", e.size)
+        mls_facts_line(e, self.config.read_only)
     }
 
     fn cmd_mlsd(&mut self, endpoint: &mut dyn Endpoint, arg: &str) {
@@ -1337,19 +1335,15 @@ impl FtpControlHandler {
             self.send_reply(endpoint, 550, "Failed to list directory");
             return;
         };
-        let mut body = String::new();
-        for e in entries {
-            let name = encode_name(&e.name, self.utf8);
-            body.push_str(&self.mls_facts(&e));
-            body.push(' ');
-            body.push_str(&name);
-            body.push_str("\r\n");
-        }
+        let utf8 = self.utf8;
+        let read_only = self.config.read_only;
         let telemetry = self.begin_transfer_telemetry("listing");
         self.send_reply(endpoint, 150, "Opening data connection");
         self.ensure_bridge()
             .queue_outbound(OutboundTransfer::Listing {
-                body: encode_text(&body, self.utf8),
+                source: listing(entries, utf8, move |e| {
+                    format!("{} {}", mls_facts_line(e, read_only), encode_name(&e.name, utf8))
+                }),
                 telemetry,
             });
     }
@@ -1731,6 +1725,24 @@ fn mls_perm(is_dir: bool, read_only: bool) -> &'static str {
 
 #[allow(dead_code)]
 fn _binding_ty(_: BindingId) {}
+
+/// One line of a LIST: the long format of `ls -l`.
+fn list_entry_line(e: &crate::server::fs::FtpFileInfo, utf8: bool) -> String {
+    let name = encode_name(&e.name, utf8);
+    let t = if e.is_dir { 'd' } else { '-' };
+    format!("{t}rw-r--r-- 1 ftp ftp {:>10} Jan  1 00:00 {name}", e.size)
+}
+
+/// The facts of one entry of an MLSD or MLST (RFC 3659 §7).
+fn mls_facts_line(e: &crate::server::fs::FtpFileInfo, read_only: bool) -> String {
+    let typ = if e.is_dir { "dir" } else { "file" };
+    let modify = e
+        .modified
+        .map(format_ftp_mtime)
+        .unwrap_or_else(|| "19700101000000".into());
+    let perm = mls_perm(e.is_dir, read_only);
+    format!("Type={typ};Size={};Modify={modify};Perm={perm};", e.size)
+}
 
 #[cfg(test)]
 #[path = "control_session_tests.rs"]

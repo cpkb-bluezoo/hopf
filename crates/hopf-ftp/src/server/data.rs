@@ -7,16 +7,15 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use hopf_core::{ConnHandle, Endpoint, ProtocolHandler, StorageError, StorageExecutor};
+use hopf_core::{ConnHandle, Endpoint, Feed, FeedReader, GenReader, ProtocolHandler, StorageError, StorageExecutor};
 use hopf_otel::{RequestTimer, Span, FtpServerMetrics as OtelFtpMetrics};
 
 use crate::server::ascii::{AsciiNewlineDenormalizer, AsciiNewlineNormalizer};
 use crate::server::handler::TransferObserver;
 use crate::server::metrics::FtpServerMetrics;
 use crate::server::reply::reply;
+use crate::server::utf8::encode_text;
 
-/// Bounded read chunk size for streamed RETR transfers.
-const RETR_CHUNK_SIZE: usize = 8192;
 
 /// OTel timing/span for one data transfer; finished from the data plane.
 pub struct TransferTelemetry {
@@ -75,13 +74,92 @@ pub enum OutboundTransfer {
         /// Optional OTel transfer instrumentation.
         telemetry: Option<TransferTelemetry>,
     },
-    /// Preformatted listing.
+    /// A directory listing, made a few lines at a time as the connection has
+    /// room for them (see [`listing`]).
     Listing {
-        /// Bytes.
-        body: Vec<u8>,
+        /// The lines, as they go on the wire.
+        source: Box<dyn Read + Send>,
         /// Optional OTel transfer instrumentation.
         telemetry: Option<TransferTelemetry>,
     },
+}
+
+/// A directory listing from its `entries`: `line` makes the text of one (a
+/// line, without its CRLF) and `utf8` says how it is encoded. It is read a few
+/// kilobytes at a time, so no formatted listing is held or queued.
+pub fn listing<T: Send + 'static>(
+    entries: Vec<T>,
+    utf8: bool,
+    line: impl Fn(&T) -> String + Send + 'static,
+) -> Box<dyn Read + Send> {
+    let mut at = 0;
+    Box::new(GenReader::new(move |out: &mut Vec<u8>| {
+        while at < entries.len() && out.len() < 16 * 1024 {
+            let mut text = line(&entries[at]);
+            text.push_str("\r\n");
+            out.extend_from_slice(&encode_text(&text, utf8));
+            at += 1;
+        }
+        at < entries.len()
+    }))
+}
+
+/// A file as TYPE I sends it: as it is, the observer told of each block.
+struct ObservedRead {
+    inner: Box<dyn Read + Send>,
+    observer: Option<Arc<dyn TransferObserver>>,
+    path: String,
+    total: u64,
+}
+
+impl Read for ObservedRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.total += n as u64;
+            if let Some(obs) = &self.observer {
+                obs.transfer_progress(&self.path, false, &buf[..n], self.total);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// A file as TYPE A sends it: line ends made CRLF, the observer told of what
+/// goes on the wire.
+struct AsciiRetr {
+    norm: AsciiNewlineNormalizer,
+    observer: Option<Arc<dyn TransferObserver>>,
+    path: String,
+    total: u64,
+}
+
+impl AsciiRetr {
+    fn report(&mut self, produced: &[u8]) {
+        if produced.is_empty() {
+            return;
+        }
+        self.total += produced.len() as u64;
+        if let Some(obs) = &self.observer {
+            obs.transfer_progress(&self.path, false, produced, self.total);
+        }
+    }
+}
+
+impl Feed for AsciiRetr {
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        self.norm.feed(input, out);
+        let produced = out[start..].to_vec();
+        self.report(&produced);
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.norm.finish(out);
+        let produced = out[start..].to_vec();
+        self.report(&produced);
+    }
 }
 
 /// Everything the data connection needs to drive one STOR/APPE/STOU upload.
@@ -108,6 +186,14 @@ pub struct DataBridge {
 
 struct DataBridgeState {
     data_handle: Option<ConnHandle>,
+    /// Which data connection `data_handle` is: each one that arms is given the
+    /// next number, so that a connection that closes late is not taken for the
+    /// one a later transfer is using.
+    data_seq: u64,
+    /// How the transfer being sent ends, with whether it was sent and how many
+    /// octets were, and which data connection it is on. It is taken by
+    /// whichever comes first: the end of the source, or the connection closing.
+    inflight: Option<(u64, Box<dyn FnOnce(bool, u64) + Send>)>,
     control_handle: Option<ConnHandle>,
     outbound: Option<OutboundTransfer>,
     stor: Option<StorTransfer>,
@@ -123,6 +209,8 @@ impl DataBridge {
         Arc::new(Self {
             inner: Mutex::new(DataBridgeState {
                 data_handle: None,
+                data_seq: 0,
+                inflight: None,
                 control_handle: None,
                 outbound: None,
                 stor: None,
@@ -187,10 +275,17 @@ impl DataBridge {
         in_progress
     }
 
-    /// Data peer connected.
-    pub fn on_data_connected(self: &Arc<Self>, handle: ConnHandle) {
-        self.inner.lock().unwrap().data_handle = Some(handle);
+    /// Data peer connected. Returns the number to tell [`Self::on_data_closed`]
+    /// with when it closes.
+    pub fn on_data_connected(self: &Arc<Self>, handle: ConnHandle) -> u64 {
+        let seq = {
+            let mut g = self.inner.lock().unwrap();
+            g.data_seq += 1;
+            g.data_handle = Some(handle);
+            g.data_seq
+        };
         self.try_start_outbound();
+        seq
     }
 
     /// Take the queued STOR transfer (data handler, at arm time).
@@ -198,9 +293,35 @@ impl DataBridge {
         self.inner.lock().unwrap().stor.take()
     }
 
-    /// Data peer closed.
-    pub fn on_data_closed(&self) {
-        self.inner.lock().unwrap().data_handle = None;
+    /// The data connection numbered `seq` (0 if it never armed) closed. A
+    /// transfer still being sent on it has not been sent.
+    pub fn on_data_closed(&self, seq: u64) {
+        let ended = {
+            let mut g = self.inner.lock().unwrap();
+            if seq == 0 || seq != g.data_seq {
+                return;
+            }
+            g.data_handle = None;
+            match g.inflight.take() {
+                Some((on, end)) if on == seq => Some(end),
+                other => {
+                    g.inflight = other;
+                    None
+                }
+            }
+        };
+        if let Some(end) = ended {
+            end(false, 0);
+        }
+    }
+
+    /// The source of the transfer on the data connection has been sent, or
+    /// cannot be read.
+    fn outbound_ended(&self, ok: bool, bytes: u64) {
+        let end = self.inner.lock().unwrap().inflight.take();
+        if let Some((_, end)) = end {
+            end(ok, if ok { bytes } else { 0 });
+        }
     }
 
     /// Finish STOR successfully.
@@ -240,7 +361,7 @@ impl DataBridge {
     }
 
     fn try_start_outbound(self: &Arc<Self>) {
-        let (transfer, data, control, storage, metrics) = {
+        let (transfer, data, seq, control, storage, metrics) = {
             let mut g = self.inner.lock().unwrap();
             let transfer = match g.outbound.take() {
                 Some(t) => t,
@@ -256,96 +377,53 @@ impl DataBridge {
             (
                 transfer,
                 data,
+                g.data_seq,
                 g.control_handle.clone(),
                 Arc::clone(&g.storage),
                 Arc::clone(&g.metrics),
             )
         };
         let bridge = Arc::clone(self);
-        let bridge_done = Arc::clone(self);
 
-        match transfer {
+        // What ends the transfer, once and whichever way it ends.
+        let (source, end): (Box<dyn Read + Send>, Box<dyn FnOnce(bool, u64) + Send>) = match transfer {
             OutboundTransfer::Retr {
                 ascii,
-                mut reader,
+                reader,
                 path,
                 observer,
                 telemetry,
             } => {
-                let progress_observer = observer.clone();
-                let progress_path = path.clone();
-                let complete_observer = observer;
-                let complete_path = path;
-                storage.submit_streamed(
-                    data.clone(),
-                    move |conn: &ConnHandle| {
-                        let mut buf = vec![0u8; RETR_CHUNK_SIZE];
-                        let mut norm = AsciiNewlineNormalizer::new();
-                        let mut total = 0u64;
-                        loop {
-                            if !conn.is_probably_open() {
-                                return Err("data connection closed".into());
-                            }
-                            let n = reader.read(&mut buf)?;
-                            if n == 0 {
-                                break;
-                            }
-                            if ascii {
-                                let mut out = Vec::with_capacity(n + 16);
-                                norm.feed(&buf[..n], &mut out);
-                                total += out.len() as u64;
-                                if !out.is_empty() {
-                                    if let Some(obs) = &progress_observer {
-                                        obs.transfer_progress(&progress_path, false, &out, total);
-                                    }
-                                    conn.send(out);
-                                }
-                            } else {
-                                total += n as u64;
-                                if let Some(obs) = &progress_observer {
-                                    obs.transfer_progress(&progress_path, false, &buf[..n], total);
-                                }
-                                conn.send(buf[..n].to_vec());
-                            }
-                        }
-                        if ascii {
-                            let mut tail = Vec::new();
-                            norm.finish(&mut tail);
-                            if !tail.is_empty() {
-                                total += tail.len() as u64;
-                                if let Some(obs) = &progress_observer {
-                                    obs.transfer_progress(&progress_path, false, &tail, total);
-                                }
-                                conn.send(tail);
-                            }
-                        }
-                        if bridge.was_aborted() {
-                            return Err("transfer aborted".into());
-                        }
-                        Ok::<u64, Box<dyn std::error::Error + Send + Sync>>(total)
-                    },
-                    move |result| {
-                        let aborted = bridge_done.was_aborted();
-                        // Every send has been processed by now: a connection
-                        // that is no longer open has dropped part of the file.
-                        let sent = data.is_probably_open();
-                        data.close();
-                        let (ok, n) = match result {
-                            Ok(n) if sent => (true, n),
-                            _ => (false, 0),
-                        };
+                let source: Box<dyn Read + Send> = if ascii {
+                    Box::new(FeedReader::new(
+                        reader,
+                        AsciiRetr {
+                            norm: AsciiNewlineNormalizer::new(),
+                            observer: observer.clone(),
+                            path: path.clone(),
+                            total: 0,
+                        },
+                    ))
+                } else {
+                    Box::new(ObservedRead { inner: reader, observer: observer.clone(), path: path.clone(), total: 0 })
+                };
+                let end_bridge = Arc::clone(self);
+                (
+                    source,
+                    Box::new(move |ok, n| {
+                        let aborted = end_bridge.was_aborted();
                         FtpServerMetrics::add(&metrics.bytes_out, n);
-                        if let Some(obs) = &complete_observer {
-                            obs.transfer_completed(&complete_path, false, n, ok);
+                        if let Some(obs) = &observer {
+                            obs.transfer_completed(&path, false, n, ok);
                         }
                         Self::send_transfer_reply(&control, aborted, ok);
                         if let Some(t) = telemetry {
                             t.finish(ok && !aborted, n);
                         }
-                    },
-                );
+                    }),
+                )
             }
-            OutboundTransfer::Listing { body, telemetry } => {
+            OutboundTransfer::Listing { source, telemetry } => {
                 if bridge.was_aborted() {
                     if let Some(t) = telemetry {
                         t.finish(false, 0);
@@ -353,24 +431,32 @@ impl DataBridge {
                     data.close();
                     return;
                 }
-                let n = body.len() as u64;
-                data.send(body);
-                let sent_on = data.clone();
-                // Runs after the send, which drops the connection if it
-                // cannot hold the listing.
-                data.execute(Box::new(move || {
-                    let aborted = bridge.was_aborted();
-                    let ok = sent_on.is_probably_open();
-                    sent_on.close();
-                    let n = if ok { n } else { 0 };
-                    FtpServerMetrics::add(&metrics.bytes_out, n);
-                    if let Some(t) = telemetry {
-                        t.finish(ok && !aborted, n);
-                    }
-                    Self::send_transfer_reply(&control, aborted, ok);
-                }));
+                let end_bridge = Arc::clone(self);
+                (
+                    source,
+                    Box::new(move |ok, n| {
+                        let aborted = end_bridge.was_aborted();
+                        FtpServerMetrics::add(&metrics.bytes_out, n);
+                        if let Some(t) = telemetry {
+                            t.finish(ok && !aborted, n);
+                        }
+                        Self::send_transfer_reply(&control, aborted, ok);
+                    }),
+                )
             }
-        }
+        };
+        self.inner.lock().unwrap().inflight = Some((seq, end));
+        // Sent as the data connection has room for it: a block is read on a
+        // storage thread only once the one before it has been queued.
+        data.with_endpoint(move |ep| {
+            storage.send_from(ep, source, move |ep, result| {
+                // Every byte is queued by now: a connection that is no longer
+                // open has dropped part of what was sent.
+                let ok = result.is_ok() && ep.is_open();
+                ep.close();
+                bridge.outbound_ended(ok, result.unwrap_or(0));
+            });
+        });
     }
 }
 
@@ -526,6 +612,9 @@ pub struct FtpDataHandler {
     /// observed the ephemeral port.
     expected_peer: IpAddr,
     armed: bool,
+    /// The number [`DataBridge::on_data_connected`] gave this connection, 0
+    /// until it arms.
+    seq: u64,
     /// This connection's own `ConnHandle`, captured at [`Self::arm`] time —
     /// used (issue #224) to dispatch offloaded STOR chunk writes to the
     /// storage pool. Always `Some` once `receive`/`disconnected` can run
@@ -551,6 +640,7 @@ impl FtpDataHandler {
             expect_tls,
             expected_peer,
             armed: false,
+            seq: 0,
             data_handle: None,
             storage,
             stor_state: None,
@@ -607,7 +697,7 @@ impl FtpDataHandler {
         self.armed = true;
         let handle = endpoint.handle();
         self.data_handle = Some(handle.clone());
-        self.bridge.on_data_connected(handle);
+        self.seq = self.bridge.on_data_connected(handle);
         self.take_stor();
     }
 }
@@ -647,8 +737,9 @@ impl ProtocolHandler for FtpDataHandler {
     }
 
     fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {
+        let seq = self.seq;
         let Some(state) = self.stor_state.take() else {
-            self.bridge.on_data_closed();
+            self.bridge.on_data_closed(seq);
             return;
         };
         if self.stor_ascii {
@@ -683,7 +774,7 @@ impl ProtocolHandler for FtpDataHandler {
                 if let Some(t) = telemetry {
                     t.finish(ok, bytes_written);
                 }
-                bridge.on_data_closed();
+                bridge.on_data_closed(seq);
             }),
         );
     }
@@ -704,7 +795,7 @@ impl ProtocolHandler for FtpDataHandler {
             self.bridge.stor_failed();
         }
         endpoint.close();
-        self.bridge.on_data_closed();
+        self.bridge.on_data_closed(self.seq);
     }
 }
 

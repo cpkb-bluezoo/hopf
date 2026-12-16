@@ -1418,8 +1418,9 @@ fn transfer_reply(ctrl: &mut std::net::TcpStream) -> String {
 }
 
 /// Runs `command` in passive mode against a data connection that is not read
-/// until the reply is in, and returns the reply with what then arrives.
-fn passive_transfer_unread(bound: SocketAddr, command: &str) -> (String, usize) {
+/// for a while, then read to the end, and returns what arrived with the reply
+/// that ends the transfer.
+fn passive_transfer_read_late(bound: SocketAddr, command: &str) -> (usize, String) {
     use std::io::Read;
     let mut ctrl = raw_login(bound);
     let r = raw_cmd(&mut ctrl, "TYPE I\r\n");
@@ -1430,33 +1431,33 @@ fn passive_transfer_unread(bound: SocketAddr, command: &str) -> (String, usize) 
         .map(|n| n.parse().unwrap())
         .collect();
     let mut data = std::net::TcpStream::connect(("127.0.0.1", numbers[4] * 256 + numbers[5])).unwrap();
-    data.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     use std::io::Write;
     ctrl.write_all(command.as_bytes()).unwrap();
-    let reply = transfer_reply(&mut ctrl);
+    // The server has more than the connection takes: it waits.
+    std::thread::sleep(Duration::from_millis(500));
     let mut received = Vec::new();
-    let _ = data.read_to_end(&mut received);
-    (reply, received.len())
+    data.read_to_end(&mut received).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    (received.len(), transfer_reply(&mut ctrl))
 }
 
-/// A file cut off because the connection could not take it must not be
-/// reported as transferred.
+/// A file larger than the connection holds is sent as the client takes it, not
+/// cut off: it all arrives, and only then is it reported as transferred.
 #[test]
-fn retr_cut_off_by_the_connection_is_not_reported_complete() {
+fn retr_to_a_client_that_reads_late_arrives_whole() {
     const SIZE: usize = 32 << 20;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("big.bin"), vec![b'x'; SIZE]).unwrap();
     let (_rt, bound) = start_server(dir.path());
 
-    let (reply, received) = passive_transfer_unread(bound, "RETR big.bin\r\n");
-    assert!(
-        received == SIZE || reply.starts_with("426"),
-        "{received} of {SIZE} bytes arrived, yet: {reply}"
-    );
+    let (received, reply) = passive_transfer_read_late(bound, "RETR big.bin\r\n");
+    assert_eq!(received, SIZE);
+    assert!(reply.starts_with("226"), "{reply}");
 }
 
 #[test]
-fn list_cut_off_by_the_connection_is_not_reported_complete() {
+fn list_to_a_client_that_reads_late_arrives_whole() {
     const FILES: usize = 20_000;
     let dir = tempfile::tempdir().unwrap();
     let padding = "n".repeat(230);
@@ -1465,9 +1466,40 @@ fn list_cut_off_by_the_connection_is_not_reported_complete() {
     }
     let (_rt, bound) = start_server(dir.path());
 
-    let (reply, received) = passive_transfer_unread(bound, "LIST\r\n");
-    assert!(
-        received > FILES * 230 || reply.starts_with("426"),
-        "only {received} bytes of the listing arrived, yet: {reply}"
-    );
+    let (received, reply) = passive_transfer_read_late(bound, "LIST\r\n");
+    assert!(received > FILES * 230, "only {received} bytes of the listing arrived");
+    assert!(reply.starts_with("226"), "{reply}");
+}
+
+/// A client that closes the data connection part of the way through is told it
+/// was not transferred: the transfer is waiting for room that never comes, and
+/// is ended by the connection closing.
+#[test]
+fn retr_abandoned_by_the_client_is_reported_aborted() {
+    use std::io::{Read, Write};
+    const SIZE: usize = 32 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![b'x'; SIZE]).unwrap();
+    let (_rt, bound) = start_server(dir.path());
+
+    let mut ctrl = raw_login(bound);
+    let r = raw_cmd(&mut ctrl, "TYPE I\r\n");
+    assert!(r.starts_with("200"), "TYPE I: {r}");
+    let r = raw_cmd(&mut ctrl, "PASV\r\n");
+    let numbers: Vec<u16> = r[r.find('(').unwrap() + 1..r.find(')').unwrap()]
+        .split(',')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let mut data = std::net::TcpStream::connect(("127.0.0.1", numbers[4] * 256 + numbers[5])).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    ctrl.write_all(b"RETR big.bin\r\n").unwrap();
+    let mut some = vec![0u8; 64 * 1024];
+    data.read_exact(&mut some).unwrap();
+    drop(data);
+    ctrl.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let reply = transfer_reply(&mut ctrl);
+    assert!(reply.starts_with("426"), "{reply}");
+    // And the session goes on.
+    let r = raw_cmd(&mut ctrl, "NOOP\r\n");
+    assert!(r.starts_with("200"), "{r}");
 }

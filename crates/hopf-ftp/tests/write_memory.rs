@@ -1,0 +1,123 @@
+// Copyright (C) 2026 Chris Burdess <dog@gnu.org>
+
+//! A file many times the size of the buffers, sent to or taken from a client
+//! that is slow, holds no more heap for being longer. The tests take turns,
+//! since they count every allocation in this binary.
+//!
+//! Run with `cargo test -p hopf-ftp --features integration --test write_memory`.
+#![cfg(feature = "integration")]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hopf_core::{Runtime, RuntimeConfig};
+use hopf_auth::PasswordTrustPolicy;
+use hopf_ftp::{FtpConfig, FtpService};
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
+        PEAK.fetch_max(live, Ordering::SeqCst);
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+        System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+const SIZE: usize = 64 << 20;
+
+fn start_server(root: &std::path::Path) -> (Arc<Runtime>, SocketAddr) {
+    let policy = PasswordTrustPolicy::default().with_user("u", "p");
+    let config = FtpConfig::new("127.0.0.1:0".parse().unwrap(), root, policy.shared());
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+    let bound = FtpService::new(config).start(Arc::clone(&rt)).unwrap();
+    (rt, bound)
+}
+
+fn reply(ctrl: &mut TcpStream) -> String {
+    let mut buf = [0u8; 4096];
+    let n = ctrl.read(&mut buf).unwrap();
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+fn command(ctrl: &mut TcpStream, cmd: &str) -> String {
+    ctrl.write_all(cmd.as_bytes()).unwrap();
+    reply(ctrl)
+}
+
+/// Logs in, selects TYPE I and opens a passive data connection.
+fn session(bound: SocketAddr) -> (TcpStream, TcpStream) {
+    let mut ctrl = TcpStream::connect(bound).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let _ = reply(&mut ctrl);
+    let r = command(&mut ctrl, "USER u\r\n");
+    assert!(r.starts_with("331") || r.starts_with("230"), "{r}");
+    if r.starts_with("331") {
+        let r = command(&mut ctrl, "PASS p\r\n");
+        assert!(r.starts_with("230"), "{r}");
+    }
+    assert!(command(&mut ctrl, "TYPE I\r\n").starts_with("200"));
+    let r = command(&mut ctrl, "PASV\r\n");
+    let n: Vec<u16> = r[r.find('(').unwrap() + 1..r.find(')').unwrap()]
+        .split(',')
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let data = TcpStream::connect(("127.0.0.1", n[4] * 256 + n[5])).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    (ctrl, data)
+}
+
+#[test]
+fn a_large_file_is_sent_to_a_slow_client_in_constant_memory() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(dir.path().join("big.bin")).unwrap());
+        let block = vec![b'x'; 1 << 20];
+        for _ in 0..SIZE >> 20 {
+            file.write_all(&block).unwrap();
+        }
+    }
+    let (_rt, bound) = start_server(dir.path());
+    let (mut ctrl, mut data) = session(bound);
+
+    let base = LIVE.load(Ordering::SeqCst);
+    PEAK.store(base, Ordering::SeqCst);
+    ctrl.write_all(b"RETR big.bin\r\n").unwrap();
+    // Read slowly, to the end: about 16 MB a second, far slower than the disk.
+    let mut received = 0usize;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = data.read(&mut buf).expect("the file stalled");
+        if n == 0 {
+            break;
+        }
+        received += n;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let growth = PEAK.load(Ordering::SeqCst).saturating_sub(base);
+    eprintln!("RETR of {} MiB: {} KiB growth", SIZE >> 20, growth / 1024);
+    assert_eq!(received, SIZE);
+    assert!(growth < 16 * 1024 * 1024, "{} KiB of heap for {} MiB", growth / 1024, SIZE >> 20);
+
+    let mut got = String::new();
+    while !got.contains("226") {
+        got.push_str(&reply(&mut ctrl));
+    }
+}
