@@ -15,9 +15,10 @@ client, MQTT-over-WebSocket bridge, examples). See
   options (No Local, Retain As Published, Retain Handling), Session Expiry
   Interval.
 - QoS 0/1/2, retained messages, wills, topic wildcards, session takeover.
-- Multi-reactor fan-out: publishes cross reactors via
-  [`hopf_core::ConnHandle`](../hopf-core/src/handle.rs), never touching a
-  peer `Endpoint` from another thread directly.
+- Multi-reactor fan-out: a publish joins each subscriber's queue, sharing its
+  payload, and the subscriber's connection is poked through
+  [`hopf_core::ConnHandle`](../hopf-core/src/handle.rs) to send it as it has
+  room. Queues are bounded per session (`BrokerState::with_session_limits`).
 - Staged Connect / Publish / Subscribe handler SPI (Gumdrop shape).
   CONNECT defaults to **deny** until `MqttConfig::with_credentials` or
   `allow_anonymous()`; enhanced AUTH uses

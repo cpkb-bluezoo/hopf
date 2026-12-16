@@ -22,8 +22,8 @@ use hopf_core::{ConnHandle, Runtime, StorageError};
 ///
 /// Public because it appears in [`crate::server::broker::RetainedMessage`]/
 /// [`crate::server::broker::RetainedSnapshot`]'s `path` field and
-/// [`crate::server::broker::BrokerState::deliver_deferred`]/`retain`'s
-/// signatures, which are themselves public API — not intended to be
+/// [`crate::server::broker::BrokerState::retain`]'s signature, which are
+/// themselves public API — not intended to be
 /// constructed by callers outside this crate (the defining module is
 /// private), just observed/passed through.
 #[derive(Clone)]

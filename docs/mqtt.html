@@ -84,6 +84,7 @@
 <li><a href="#versions">Versions and scope</a></li>
 <li><a href="#architecture">Architecture</a></li>
 <li><a href="#server-quick-start">Server quick start</a></li>
+<li><a href="#delivery">Delivery to subscribers</a></li>
 <li><a href="#connect-handler-spi">Connect handler SPI</a></li>
 <li><a href="#client">Client</a></li>
 <li><a href="#publishing">Publishing at the broker's pace</a></li>
@@ -123,8 +124,8 @@
 <pre><code>TCP (1883/8883)  ──┐
                     ├── MqttFrameParser (push, streaming PUBLISH) ── BrokerState (Arc)
 WebSocket (mqtt) ───┘                                                   │
-                                                                          └── ConnHandle::send (fan-out)</code></pre>
-<p><code>BrokerState</code> is shared behind <code>Arc</code> by every connection regardless of transport or reactor. Delivery to a subscriber never touches that subscriber's <code>Endpoint</code> directly from another thread - it goes through <a href="architecture.html"><code>hopf_core::ConnHandle::send</code></a>, which hops to the owning reactor. PUBLISH payloads arrive from the codec in chunks (<code>MqttFrameHandler::publish_data</code>). Each subscriber is sent a PUBLISH as a single write once its payload is complete, because its connection carries the packets of many publishers: QoS 0 payloads are held in memory until then, and QoS 1/2 and retained ones are spooled to disk. Both are bounded by <code>max_publish_payload</code>.</p>
+                                                                          └── a bounded queue per session</code></pre>
+<p><code>BrokerState</code> is shared behind <code>Arc</code> by every connection regardless of transport or reactor. Publishing never touches a subscriber's <code>Endpoint</code> from another thread: the message joins that session's queue and the connection is poked. See <a href="#delivery">Delivery to subscribers</a>.</p>
 <h2 id="server-quick-start">Server quick start</h2>
 <div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">use</span> std::sync::Arc;
 <span class="kw">use</span> hopf_core::{Runtime, RuntimeConfig};
@@ -165,7 +166,7 @@ WebSocket (mqtt) ───┘                                                   
 <tr>
 <td><code>max_publish_payload</code></td>
 <td><strong>1 MiB</strong></td>
-<td>PUBLISH payload cap before fan-out/spool (<code>with_max_publish_payload</code>); intentional internet default</td>
+<td>PUBLISH payload cap, checked before any of it is collected (<code>with_max_publish_payload</code>); intentional internet default</td>
 </tr>
 <tr>
 <td><code>connect_timeout</code></td>
@@ -174,6 +175,18 @@ WebSocket (mqtt) ───┘                                                   
 </tr>
 </tbody>
 </table>
+<h2 id="delivery">Delivery to subscribers</h2>
+<p>A message is handed on once its payload is complete, and every recipient shares that one copy of the payload. Each connection takes messages from its session's queue only as it has room to send them, so a subscriber that reads slowly is sent to slowly, and neither the publisher nor the other subscribers wait for it.</p>
+<p>A session is limited to <strong>10,000 messages</strong> and <strong>16 MiB</strong> of topic, properties and payload, counting what is waiting to be sent, sent at QoS 1 or 2 and not yet acknowledged, or stored while the session is offline. A message for a session that is full is <strong>dropped</strong>, whatever its QoS, even though the publisher has been acknowledged, and counted in <code>BrokerState::dropped_messages</code>. A session with nothing always takes one, however large. Change the limits for all sessions with:</p>
+<div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">let</span> broker = Arc::new(BrokerState::new().with_session_limits(<span class="dv">1000</span>, <span class="dv">4</span> * <span class="dv">1024</span> * <span class="dv">1024</span>));</code></pre></div>
+<ul>
+<li>A client's <strong>Receive Maximum</strong> holds further QoS 1/2 messages back until it acknowledges some.</li>
+<li>Retained messages for a new subscription are read from disk one at a time as they can be sent, and do not count against the limits.</li>
+<li>A retained message is written to disk as it arrives. A publisher that outruns the disk has its connection paused.</li>
+<li>Over WebSocket each frame is built from a copy of the payload.</li>
+<li>The limits are per session: they do not cap the number of sessions or of retained messages.</li>
+</ul>
+
 <h2 id="connect-handler-spi">Handler SPI</h2>
 <p>CONNECT, PUBLISH, and SUBSCRIBE are authorised in separate stages, each by its own handler. Default handlers accept all traffic, or require CONNECT username/password to match a <code>CredentialStore</code> when one is configured. Enhanced AUTH (MQTT 5.0) is driven when CONNECT carries Authentication Method and credentials are configured.</p>
 <div class="sourceCode"><pre class="sourceCode rust"><code class="sourceCode rust"><span class="kw">pub</span> <span class="kw">trait</span> ConnectHandler: Send {
@@ -309,7 +322,7 @@ client.publish_body(&amp;<span class="kw">mut</span> <span class="kw">self</span
 <span class="kw">let</span> ws = WebSocketFactory::new(events, WebSocketConfig::default());
 <span class="co">// wrap `ws` as Arc&lt;dyn ServerHandlerFactory&gt; under CleartextHttpEndpoint / AlpnHttpEndpoint,</span>
 <span class="co">// same as any other hopf-websocket factory - see websocket.html</span></code></pre></div>
-<p>Broker fan-out (<code>BrokerState::publish</code> / <code>deliver_retained</code>) delivers asynchronously, from whichever connection published the message, via <code>ConnHandle::send</code>. A plain <code>ConnHandle</code> writes straight to the raw transport, which would land a bare MQTT packet on the wire unframed and corrupt the WebSocket stream - so the WS bridge registers a <a href="websocket.html"><code>hopf_websocket::framed_ws_conn_handle</code></a>-wrapped handle with the broker instead, which pipes every delivery through WS binary framing first. This is exactly why the WS bridge needed <code>hopf-websocket</code> to expose a per-connection <code>ConnHandle</code> at all - see the <a href="websocket.html#event-handler-spi">WebSocket event handler SPI</a>.</p>
+<p>The WebSocket bridge takes from the same per-session queue, sending each PUBLISH as a binary message as the transport has room (<code>WsSession::write_room</code> and <code>on_writable</code>). It registers a <a href="websocket.html"><code>hopf_websocket::framed_ws_conn_handle</code></a>-wrapped handle with the broker - see the <a href="websocket.html#event-handler-spi">WebSocket event handler SPI</a>.</p>
 <p>Timers (CONNECT timeout, keepalive, Session Expiry, Will Delay, QoS retransmission) use <code>ConnHandle::schedule_timer</code> on the framed handle - the same semantics as the TCP path.</p>
 <h2 id="examples">Examples</h2>
 <div class="sourceCode"><pre class="sourceCode bash"><code class="sourceCode bash"><span class="ex">cargo</span> run -p mqtt -- 127.0.0.1:1883
@@ -337,7 +350,7 @@ client.publish_body(&amp;<span class="kw">mut</span> <span class="kw">self</span
 </table>
 <p>No environment variables.</p>
 <h2 id="metrics">Metrics</h2>
-<p>Process-local <code>MqttServerMetrics</code> (in <code>hopf-mqtt</code>): connections, <code>auth_ok</code> / <code>auth_fail</code>, <code>publishes</code>, and <code>subscribes</code> via <code>MqttService::metrics()</code>.</p>
+<p>Process-local <code>MqttServerMetrics</code> (in <code>hopf-mqtt</code>): connections, <code>auth_ok</code> / <code>auth_fail</code>, <code>publishes</code>, and <code>subscribes</code> via <code>MqttService::metrics()</code>. Messages dropped for full sessions are counted by the broker they were published to: <code>BrokerState::dropped_messages()</code>.</p>
 <p>OTLP/JSONL export (when <code>MqttService::with_telemetry(&amp;pipeline)</code> is used - also <code>MqttWsFactory::with_telemetry</code> for the WebSocket bridge): <code>hopf_otel::MqttServerMetrics</code> emits <code>mqtt.server.connections</code>, <code>mqtt.server.active_connections</code>, <code>mqtt.server.auth</code>, <code>mqtt.server.subscribes</code>, <code>mqtt.server.publishes</code> (qos/outcome), <code>mqtt.server.publish.duration</code> (ms), and <code>mqtt.server.publish.size</code>.</p>
 <p>With traces enabled on the pipeline, <code>MqttConnectionMetadata::traceparent</code> carries the active W3C <code>traceparent</code> for the connection or current client PUBLISH. Handler SPI implementers can pass it to outbound HTTP with <code>hopf_otel::with_traceparent</code>.</p>
 <h2 id="limitations">Limitations</h2>

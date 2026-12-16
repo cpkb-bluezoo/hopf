@@ -33,12 +33,12 @@ use hopf_core::{ConnHandle, LoopBuf, Runtime, TimerHandle};
 use hopf_http::Headers;
 use hopf_websocket::{framed_ws_conn_handle, WsEventHandler, WsEventHandlerFactory, WsFrameError, WsRole, WsSession};
 
-use crate::server::broker::{validate_topic_name, BrokerState, SubscriberId, UNLIMITED_RECEIVE_MAXIMUM};
+use crate::server::broker::{validate_topic_name, BrokerState, Delivery, SubscriberId, UNLIMITED_RECEIVE_MAXIMUM};
 use crate::server::control::{
     connack_properties, DEFAULT_QOS_RETRY_INTERVAL, PublishTelemetry, SERVER_TOPIC_ALIAS_MAXIMUM,
 };
 use crate::server::expiry::effective_will_delay;
-use crate::server::publish_spool::{publish_whole, PendingPublish};
+use crate::server::publish_spool::{publish_whole, PendingPublish, SpoolBacklog};
 use crate::codec::packet::{reason, ConnectPacket, PublishHeader, QoS, SubscribeFilter, Will};
 use crate::codec::parser::{MqttFrameHandler, MqttFrameParser};
 use crate::codec::properties::property;
@@ -167,6 +167,7 @@ impl WsEventHandlerFactory for MqttWsFactory {
             telemetry_started: false,
             busy: Arc::new(AtomicBool::new(false)),
             pending_authorize: Arc::new(Mutex::new(None)),
+            spool_backlog: Arc::default(),
         })
     }
 }
@@ -205,6 +206,8 @@ pub struct MqttWsHandler {
     busy: Arc<AtomicBool>,
     /// See [`PendingWsAuthorizeOutcome`].
     pending_authorize: Arc<Mutex<Option<PendingWsAuthorizeOutcome>>>,
+    /// What this publisher's retained payloads have still to be written.
+    spool_backlog: Arc<Mutex<SpoolBacklog>>,
 }
 
 /// Result of an offloaded plain-CONNECT `ConnectHandler::authorize` call
@@ -446,6 +449,7 @@ impl WsEventHandler for MqttWsHandler {
         }
         self.ring = Some(ring);
         self.parser = parser;
+        send_ws_deliveries(self, session);
         self.rearm_keepalive();
     }
 
@@ -457,6 +461,11 @@ impl WsEventHandler for MqttWsHandler {
     /// outcome is always applied before anything else touches `self`.
     fn poke(&mut self, session: &mut WsSession<'_>) {
         sync_pending_ws_authorize(self, session);
+        send_ws_deliveries(self, session);
+    }
+
+    fn writable(&mut self, session: &mut WsSession<'_>) {
+        send_ws_deliveries(self, session);
     }
 
     fn closed(&mut self, _session: &mut WsSession<'_>, _code: u16, _reason: &str) {
@@ -685,7 +694,8 @@ impl MqttFrameHandler for WsCtx<'_, '_, '_> {
         let bytes = header.payload_len as u64;
         let runtime = Arc::clone(&self.handler.runtime);
         let handle = self.handler.conn.clone();
-        let pending = PendingPublish::begin(self.broker(), subscriber_id, header, runtime, handle);
+        let backlog = Arc::clone(&self.handler.spool_backlog);
+        let pending = PendingPublish::begin(self.broker(), subscriber_id, header, backlog, runtime, handle);
         let SessionState::Connected(session) = &mut self.handler.session else {
             return;
         };
@@ -756,13 +766,31 @@ impl MqttFrameHandler for WsCtx<'_, '_, '_> {
             return;
         }
         if let SessionState::Connected(session) = &self.handler.session {
-            self.broker().ack_delivered(session.subscriber_id);
-            self.broker().store.ack_inflight(session.subscriber_id, packet_id);
+            self.broker().acknowledged(session.subscriber_id, packet_id);
         }
     }
 
-    fn pubrec(&mut self, _packet_id: u16, _reason_code: u8, _properties: Properties) {
-        self.require_connected();
+    fn pubrec(&mut self, packet_id: u16, reason_code: u8, _properties: Properties) {
+        if !self.require_connected() {
+            return;
+        }
+        // The client has a QoS 2 message we forwarded to it: release it.
+        let SessionState::Connected(session) = &self.handler.session else {
+            return;
+        };
+        let (id, version) = (session.subscriber_id, session.version);
+        if version.is_v5() && reason_code >= 0x80 {
+            // Refused, which ends the exchange.
+            self.broker().acknowledged(id, packet_id);
+            return;
+        }
+        let code = if self.broker().released(id, packet_id) || !version.is_v5() {
+            reason::SUCCESS
+        } else {
+            reason::PACKET_IDENTIFIER_NOT_FOUND
+        };
+        let wire = encode::encode_pubrel(packet_id, code, &Properties::new(), version);
+        self.session.send_binary(&wire);
     }
 
     fn pubrel(&mut self, packet_id: u16, _reason_code: u8, _properties: Properties) {
@@ -786,8 +814,7 @@ impl MqttFrameHandler for WsCtx<'_, '_, '_> {
             return;
         }
         if let SessionState::Connected(session) = &self.handler.session {
-            self.broker().ack_delivered(session.subscriber_id);
-            self.broker().store.ack_inflight(session.subscriber_id, packet_id);
+            self.broker().acknowledged(session.subscriber_id, packet_id);
         }
     }
 
@@ -826,9 +853,7 @@ impl MqttFrameHandler for WsCtx<'_, '_, '_> {
                             };
                             if send_retained {
                                 for (topic, msg) in self.broker().retained_matching(&filter.topic_filter) {
-                                    self.broker().deliver_retained(
-                                        subscriber_id, &topic, &msg, granted_qos, &self.handler.runtime,
-                                    );
+                                    self.broker().deliver_retained(subscriber_id, &topic, &msg, granted_qos);
                                 }
                             }
                         }
@@ -1048,6 +1073,41 @@ fn finish_ws_connect_after_auth(
     pc.extras.apply(&mut connack_props, version);
     let wire = encode::encode_connack(session_present, 0, &connack_props, version);
     session.send_binary(&wire);
+    handler.config.broker.go_live(subscriber_id);
+    send_ws_deliveries(handler, session);
+}
+
+/// The most queued for a WebSocket session before asking again what room
+/// there is.
+const WS_SEND_BATCH: usize = 64 * 1024;
+
+/// Send what is queued for this session, as far as the connection has room,
+/// and ask to be called again if there is more.
+fn send_ws_deliveries(handler: &mut MqttWsHandler, session: &mut WsSession<'_>) {
+    let SessionState::Connected(connected) = &handler.session else {
+        return;
+    };
+    let id = connected.subscriber_id;
+    let broker = Arc::clone(&handler.config.broker);
+    let mut room = session.write_room().min(WS_SEND_BATCH);
+    while room > 0 {
+        match broker.next_delivery(id, usize::MAX) {
+            Some(Delivery::Send { header, payload }) => {
+                let mut packet = header;
+                packet.extend_from_slice(&payload);
+                session.send_binary(&packet);
+                room = room.saturating_sub(packet.len());
+            }
+            Some(Delivery::Load(due)) => {
+                broker.load_retained(id, due, &handler.runtime, handler.conn.clone());
+                break;
+            }
+            Some(Delivery::NoRoom) | None => break,
+        }
+    }
+    if room == 0 && broker.has_deliveries(id) {
+        session.on_writable();
+    }
 }
 
 /// Cheap process-unique suffix for an assigned client id — avoids pulling

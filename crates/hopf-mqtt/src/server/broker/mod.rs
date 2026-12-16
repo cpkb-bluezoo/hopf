@@ -5,26 +5,29 @@
 //!
 //! [`BrokerState`] is held behind `Arc` and shared by every connection's
 //! [`crate::server::MqttControlHandler`], regardless of which reactor owns
-//! that connection. Delivery to a subscriber never touches that
-//! subscriber's `Endpoint` directly from another thread — it always goes
-//! through [`hopf_core::ConnHandle::send`], which hops to the owning
-//! reactor internally. Per-subscriber outbound packet-id / in-flight-count
-//! bookkeeping is plain atomic state on the registry entry rather than a
-//! `with_endpoint` round-trip, since `Endpoint` doesn't expose the
-//! connection's `ProtocolHandler` state to reach into.
+//! that connection. Publishing never touches a subscriber's `Endpoint` from
+//! another thread: the message joins that session's queue (see `session`),
+//! sharing its payload with every other recipient, and the connection is
+//! poked. The connection then takes messages from its queue as it has room
+//! to send them, so a subscriber that reads slowly is sent to slowly, and
+//! costs no more than its queue's limits.
 //!
 //! **Session persistence** for the Session Expiry window keeps
 //! [`SubscriberId`], topic subscriptions, and the packet-id counter as an
 //! "orphan" (see [`BrokerState::orphan`]) until resume or
 //! [`BrokerState::expire_orphan`]. QoS ≥ 1 publishes matching an orphaned
-//! subscriber are queued in [`crate::server::store::MqttMessageStore`] and
-//! drained on resume via [`BrokerState::drain_offline`].
+//! subscriber are kept in [`crate::server::store::MqttMessageStore`] and
+//! taken back on resume.
 
 mod retained;
+mod session;
 mod topic;
 
 pub use retained::{RetainedMessage, RetainedSnapshot, RetainedStore};
 pub use topic::{validate_topic_name, MatchOptions, TopicTree};
+pub(crate) use session::{Delivery, RetainedDue};
+
+use session::{cost, Entry, Limits, SessionQueue};
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -33,18 +36,26 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use hopf_core::{ConnHandle, Runtime, StorageError};
+use hopf_core::{Bytes, ConnHandle, Runtime, StorageError, WRITE_HIGH_WATER};
 
 use crate::codec::packet::Will;
 use crate::codec::{Properties, ProtocolVersion, QoS, SubscribeFilter};
-use crate::server::expiry::{expiry_deadline, is_expired};
+use crate::server::expiry::{adjust_remaining_expiry, expiry_deadline, is_expired};
 use crate::server::spool_file::SpoolHandle;
-use crate::server::store::{queued_message, InMemoryMessageStore, MqttMessageStore, QueuedMessage};
+use crate::server::store::{InMemoryMessageStore, MqttMessageStore, QueuedMessage};
 
 /// Effectively-unlimited Receive Maximum (MQTT 5.0 default when the CONNECT
 /// property is absent, and the value used for v3.1.1 connections, which
 /// have no flow control concept).
 pub const UNLIMITED_RECEIVE_MAXIMUM: u16 = u16::MAX;
+
+/// Messages one session may have unless
+/// [`BrokerState::with_session_limits`] says otherwise.
+pub const DEFAULT_MAX_SESSION_MESSAGES: usize = 10_000;
+
+/// Bytes of message one session may have unless
+/// [`BrokerState::with_session_limits`] says otherwise.
+pub const DEFAULT_MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Opaque identifier for one connected (or orphaned) MQTT session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,15 +67,13 @@ struct ConnState {
     conn: Option<ConnHandle>,
     version: ProtocolVersion,
     receive_maximum: u16,
+    queue: SessionQueue,
 }
 
 struct Subscriber {
     state: Mutex<ConnState>,
     client_id: String,
     next_packet_id: AtomicU16,
-    /// Outbound QoS 1/2 messages sent but not yet acked, for Receive
-    /// Maximum enforcement (MQTT 5.0 §3.3.4).
-    in_flight: AtomicU16,
     /// Bumped every time this subscriber is orphaned, so a stale expiry
     /// timer from an earlier orphan episode can't reap a session that has
     /// since been resumed (and possibly orphaned again).
@@ -91,6 +100,9 @@ pub struct BrokerState {
     /// Unclean-disconnect Wills waiting on Will Delay Interval.
     delayed_wills: Mutex<HashMap<String, DelayedWill>>,
     next_will_epoch: AtomicU64,
+    limits: Limits,
+    /// Messages dropped because a session was full.
+    dropped: AtomicU64,
     /// Offline QoS ≥ 1 queues and in-flight retransmission bookkeeping.
     pub store: Arc<dyn MqttMessageStore>,
 }
@@ -105,6 +117,8 @@ impl Default for BrokerState {
             sessions: RwLock::new(HashMap::new()),
             delayed_wills: Mutex::new(HashMap::new()),
             next_will_epoch: AtomicU64::new(0),
+            limits: Limits { messages: DEFAULT_MAX_SESSION_MESSAGES, bytes: DEFAULT_MAX_SESSION_BYTES },
+            dropped: AtomicU64::new(0),
             store: Arc::new(InMemoryMessageStore::new()),
         }
     }
@@ -122,6 +136,22 @@ impl BrokerState {
             store,
             ..Self::default()
         }
+    }
+
+    /// Limit what each session may have waiting to be sent, sent and not yet
+    /// acknowledged, or kept while it is offline: so many messages, and so
+    /// many bytes of topic, properties and payload. A message for a session
+    /// that is full is dropped, and counted in [`Self::dropped_messages`];
+    /// one is always admitted to a session that has nothing.
+    pub fn with_session_limits(mut self, max_messages: usize, max_bytes: usize) -> Self {
+        self.limits = Limits { messages: max_messages, bytes: max_bytes };
+        self
+    }
+
+    /// How many messages have been dropped because a session was full. One
+    /// message dropped for two sessions counts twice.
+    pub fn dropped_messages(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Register a newly-CONNECTed session for `client_id`.
@@ -158,8 +188,7 @@ impl BrokerState {
                         state.conn = Some(conn);
                         state.version = version;
                         state.receive_maximum = receive_maximum;
-                        drop(state);
-                        sub.in_flight.store(0, Ordering::Relaxed);
+                        state.queue.attach();
                         return (existing_id, None, true);
                     }
                 }
@@ -187,10 +216,10 @@ impl BrokerState {
                     conn: Some(conn),
                     version,
                     receive_maximum,
+                    queue: SessionQueue::default(),
                 }),
                 client_id: client_id.to_string(),
                 next_packet_id: AtomicU16::new(1),
-                in_flight: AtomicU16::new(0),
                 expiry_epoch: AtomicU64::new(0),
             },
         );
@@ -214,27 +243,36 @@ impl BrokerState {
     /// Mark a session orphaned (disconnected, but its Session Expiry
     /// interval hasn't elapsed) instead of tearing it down: subscriptions
     /// and packet-id state stay live for a possible [`Self::register`]
-    /// resume. Unacked outbound QoS 1/2 messages are moved into the offline
-    /// queue for delivery on resume. Returns the epoch to pass to
+    /// resume. What was unacked or not yet sent at QoS 1/2 goes to the store
+    /// for delivery on resume. Returns the epoch to pass to
     /// [`Self::expire_orphan`]'s timer.
     pub fn orphan(&self, id: SubscriberId) -> u64 {
         let subs = self.subscribers.read().unwrap();
         let Some(sub) = subs.get(&id) else {
             return 0;
         };
-        sub.state.lock().unwrap().conn = None;
+        let mut state = sub.state.lock().unwrap();
+        state.conn = None;
         let epoch = sub.expiry_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        drop(subs);
 
-        // Unacked outbound becomes offline — the live connection is gone.
-        let pending: Vec<_> = self
+        // What was sent and not acknowledged, oldest first, then what had
+        // still to be sent.
+        let mut unacked: Vec<_> = self
             .store
             .due_retransmits(std::time::Duration::ZERO)
             .into_iter()
             .filter(|(sid, _, _)| *sid == id)
             .collect();
-        for (_, packet_id, msg) in pending {
+        unacked.sort_by_key(|(_, _, msg)| msg.received_at);
+        let waiting = state.queue.detach();
+        let mut keep = Vec::with_capacity(unacked.len() + waiting.len());
+        for (_, packet_id, msg) in unacked {
             self.store.ack_inflight(id, packet_id);
+            keep.push(msg);
+        }
+        keep.extend(waiting.into_iter().filter(|m| m.qos != QoS::AtMostOnce));
+        for msg in keep {
+            state.queue.stored_offline(cost(&msg));
             self.store.enqueue_offline(id, msg);
         }
         epoch
@@ -363,214 +401,302 @@ impl BrokerState {
         self.topics.write().unwrap().unsubscribe(filter, id)
     }
 
-    /// A subscriber acked delivery of one QoS 1 (PUBACK) or QoS 2 (PUBCOMP)
-    /// message we sent it — frees one Receive Maximum credit.
-    pub fn ack_delivered(&self, id: SubscriberId) {
-        if let Some(sub) = self.subscribers.read().unwrap().get(&id) {
-            let _ = sub
-                .in_flight
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
-        }
+    /// Whether a publish to `topic` would go to anyone.
+    pub(crate) fn has_subscribers(&self, topic: &str) -> bool {
+        !self.topics.write().unwrap().matching_subscribers(topic).is_empty()
     }
 
-    /// Begin fan-out for a PUBLISH of `payload_len` bytes arriving (or
-    /// about to arrive) in chunks: snapshots matching subscribers
-    /// (including the publisher itself, if subscribed and it didn't
-    /// request No Local).
+    /// Hand a message to every session subscribed to `topic`, the publisher's
+    /// own included unless it asked for No Local. `publisher` is `None` for
+    /// messages with no originating subscriber (e.g. Will messages). Retaining
+    /// is separate: see [`Self::retain`]; `retain` here only sets the flag of
+    /// those deliveries that asked for Retain As Published.
     ///
-    /// Every recipient gets its PUBLISH as a single write once the payload
-    /// is complete. A connection carries the packets of many publishers, so
-    /// one written in pieces as it arrives would have others land inside it,
-    /// and an abandoned one would leave the stream unreadable.
-    ///
-    /// For QoS 0 the returned [`PublishFanout`] collects the payload, which
-    /// `max_publish_payload` bounds, and sends it from
-    /// [`PublishFanout::complete`].
-    ///
-    /// QoS-1/2 recipients each need their own freshly-allocated packet id
-    /// (only handed out if Receive Maximum credit is free *once delivery is
-    /// actually possible*, not before), so they're recorded in the returned
-    /// [`PublishFanout`] for the caller to resolve with
-    /// [`Self::deliver_deferred`] once the complete payload is available
-    /// (spooled to disk; see the module docs' note on why QoS-1/2/retain
-    /// re-reads the spool once per recipient instead of buffering the
-    /// payload in memory for the whole delivery). A subscriber already at
-    /// Receive Maximum is silently skipped. An orphaned subscriber with
-    /// effective QoS ≥ 1 is deferred so [`Self::deliver_deferred`] can
-    /// enqueue into the message store; QoS 0 to an orphan is dropped.
-    /// `publisher` is `None` for messages with no originating subscriber
-    /// (e.g. Will messages).
-    pub fn begin_publish(
+    /// The payload is shared by all the recipients, not copied. A session that
+    /// is full does not get the message (see
+    /// [`Self::with_session_limits`]); neither the publisher nor the other
+    /// sessions are held up by it. An orphaned session gets QoS ≥ 1 messages
+    /// into the store.
+    pub fn publish(
         &self,
         publisher: Option<SubscriberId>,
         topic: &str,
-        payload_len: u64,
+        payload: Bytes,
         qos: QoS,
         retain: bool,
         properties: &Properties,
-    ) -> PublishFanout {
+    ) {
         let now = Instant::now();
         // Message Expiry Interval of 0 (or already elapsed) → drop before fan-out.
         if is_expired(properties, now, now) {
-            return PublishFanout::default();
+            return;
         }
-
         let matches = self.topics.write().unwrap().matching_subscribers(topic);
-        let mut live = Vec::new();
-        let mut deferred = Vec::new();
-        if !matches.is_empty() {
-            let subscribers = self.subscribers.read().unwrap();
-            for (sub_id, opts) in matches {
-                if opts.no_local && Some(sub_id) == publisher {
-                    continue;
-                }
-                let Some(sub) = subscribers.get(&sub_id) else {
-                    continue;
-                };
-                let effective_qos = min_qos(qos, opts.max_qos);
-                let effective_retain = retain && opts.retain_as_published;
-                if effective_qos == QoS::AtMostOnce {
-                    let Some((conn, version, _)) = try_reserve_delivery(sub, effective_qos) else {
-                        continue;
-                    };
-                    let header = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic, qos: effective_qos, dup: false, retain: effective_retain, packet_id: 0, props: properties, version }, payload_len);
-                    live.push((conn, header));
-                } else {
-                    deferred.push((sub_id, effective_qos, effective_retain));
-                }
-            }
-        }
-        PublishFanout { live, payload: Vec::new(), deferred }
-    }
-
-    /// Deliver the now-complete payload to every QoS-1/2 recipient
-    /// [`Self::begin_publish`] deferred, each with its own freshly
-    /// allocated packet id. `spool` is `Some((handle, len))`, re-read once
-    /// per recipient (never held whole in memory for the group), or `None`
-    /// for a zero-length payload. Every recipient's read+delivery (and
-    /// orphaned recipients' offline-queue write) is offloaded to
-    /// `hopf_core::StorageExecutor` (issue #187) — `conn.send()` and every
-    /// [`crate::server::store::MqttMessageStore`] method are thread-safe,
-    /// so each can run entirely on the storage thread with a no-op or
-    /// bookkeeping-only completion callback; nothing here needs to hop
-    /// back to a reactor thread.
-    ///
-    /// Orphaned recipients with effective QoS ≥ 1 are enqueued into
-    /// [`Self::store`] instead of being delivered.
-    pub fn deliver_deferred(
-        &self,
-        fanout: &PublishFanout,
-        topic: &str,
-        properties: &Properties,
-        spool: Option<(SpoolHandle, u64)>,
-        runtime: &Arc<Runtime>,
-    ) {
-        for &(sub_id, effective_qos, effective_retain) in &fanout.deferred {
-            let orphaned = {
-                let subscribers = self.subscribers.read().unwrap();
-                match subscribers.get(&sub_id) {
-                    Some(sub) => sub.state.lock().unwrap().conn.is_none(),
-                    None => continue,
-                }
-            };
-            if orphaned {
-                if effective_qos == QoS::AtMostOnce {
-                    continue;
-                }
-                let store = Arc::clone(&self.store);
-                let topic_owned = topic.to_string();
-                let properties_owned = properties.clone();
-                let spool_op = spool.clone();
-                runtime.storage().submit_on(
-                    detached_handle(),
-                    move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-                        let payload = match &spool_op {
-                            Some((sh, _)) => read_spool_payload(sh.path()).unwrap_or_default(),
-                            None => Vec::new(),
-                        };
-                        store.enqueue_offline(
-                            sub_id,
-                            queued_message(&topic_owned, &payload, effective_qos, effective_retain, &properties_owned),
-                        );
-                        Ok(())
-                    },
-                    |_: Result<(), StorageError>| {},
-                );
+        for (sub_id, opts) in matches {
+            if opts.no_local && Some(sub_id) == publisher {
                 continue;
             }
-
-            let (conn, version, packet_id) = {
-                let subscribers = self.subscribers.read().unwrap();
-                let Some(sub) = subscribers.get(&sub_id) else {
-                    continue;
-                };
-                let Some(reserved) = try_reserve_delivery(sub, effective_qos) else {
-                    continue;
-                };
-                reserved
+            let msg = QueuedMessage {
+                topic: topic.to_string(),
+                payload: payload.clone(),
+                qos: min_qos(qos, opts.max_qos),
+                retain: retain && opts.retain_as_published,
+                properties: properties.clone(),
+                received_at: now,
             };
-            let topic_op = topic.to_string();
-            let properties_op = properties.clone();
-            let spool_op = spool.clone();
-            let store = Arc::clone(&self.store);
-            let topic_cb = topic.to_string();
-            let properties_cb = properties.clone();
-            runtime.storage().submit_streamed(
-                conn,
-                move |c: &ConnHandle| -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
-                    match &spool_op {
-                        Some((sh, len)) => {
-                            send_file_publish(
-                                c, &topic_op, effective_qos, effective_retain, packet_id, sh.path(), *len,
-                                &properties_op, version,
-                            );
-                            if effective_qos != QoS::AtMostOnce {
-                                Ok(read_spool_payload(sh.path()))
-                            } else {
-                                Ok(None)
-                            }
-                        }
-                        None => {
-                            let header = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic: &topic_op, qos: effective_qos, dup: false, retain: effective_retain, packet_id, props: &properties_op, version }, 0);
-                            c.send(header);
-                            Ok(None)
-                        }
-                    }
-                },
-                move |result: Result<Option<Vec<u8>>, StorageError>| {
-                    if effective_qos == QoS::AtMostOnce {
-                        return;
-                    }
-                    let payload = result.ok().flatten().unwrap_or_default();
-                    store.track_inflight(
-                        sub_id,
-                        packet_id,
-                        queued_message(&topic_cb, &payload, effective_qos, effective_retain, &properties_cb),
-                    );
-                },
-            );
+            self.enqueue(sub_id, msg);
         }
     }
 
-    /// Deliver every offline message queued for `id` (session resume).
-    /// Messages that cannot be reserved (Receive Maximum exhausted) are
-    /// re-enqueued.
-    pub fn drain_offline(&self, id: SubscriberId) {
-        let msgs = self.store.take_offline(id);
-        for msg in msgs {
-            if !self.deliver_queued(id, &msg, false) {
+    fn enqueue(&self, id: SubscriberId, msg: QueuedMessage) {
+        let wake = {
+            let subscribers = self.subscribers.read().unwrap();
+            let Some(sub) = subscribers.get(&id) else {
+                return;
+            };
+            let mut state = sub.state.lock().unwrap();
+            if state.conn.is_none() && msg.qos == QoS::AtMostOnce {
+                return;
+            }
+            if !state.queue.admits(cost(&msg), self.limits) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if state.conn.is_none() {
+                state.queue.stored_offline(cost(&msg));
+                // Under the lock, so that a resume cannot come between.
+                self.store.enqueue_offline(id, msg);
+                return;
+            }
+            state.queue.push(msg);
+            wake_up(&mut state)
+        };
+        if let Some(conn) = wake {
+            conn.poke();
+        }
+    }
+
+    /// Run `f` on the session `id`, and poke its connection if that gives it
+    /// something to do.
+    fn with_queue(&self, id: SubscriberId, f: impl FnOnce(&mut SessionQueue) -> bool) {
+        let wake = {
+            let subscribers = self.subscribers.read().unwrap();
+            let Some(sub) = subscribers.get(&id) else {
+                return;
+            };
+            let mut state = sub.state.lock().unwrap();
+            if f(&mut state.queue) {
+                wake_up(&mut state)
+            } else {
+                None
+            }
+        };
+        if let Some(conn) = wake {
+            conn.poke();
+        }
+    }
+
+    /// CONNACK has gone to `id`: what is queued for it may follow.
+    pub(crate) fn go_live(&self, id: SubscriberId) {
+        self.with_queue(id, |queue| {
+            queue.live = true;
+            false
+        });
+    }
+
+    /// The next thing the connection of `id`, which has `room` to send in, is
+    /// to do, if anything can be done now.
+    pub(crate) fn next_delivery(&self, id: SubscriberId, room: usize) -> Option<Delivery> {
+        let subscribers = self.subscribers.read().unwrap();
+        let sub = subscribers.get(&id)?;
+        let mut state = sub.state.lock().unwrap();
+        if state.conn.is_none() || !state.queue.live {
+            return None;
+        }
+        let version = state.version;
+        let receive_maximum = usize::from(state.receive_maximum);
+
+        if let Some((packet_id, msg)) = state.queue.next_resend() {
+            let header = publish_header(&msg, version, packet_id, true);
+            // Restart its retransmission timer.
+            self.store.track_inflight(id, packet_id, msg.clone());
+            return Some(Delivery::Send { header, payload: msg.payload });
+        }
+
+        if state.queue.loading {
+            // Nothing may overtake what is being read; its arrival will bring
+            // the connection back.
+            state.queue.woken = false;
+            return None;
+        }
+        let qos = match state.queue.front() {
+            None => {
+                state.queue.woken = false;
+                return None;
+            }
+            Some(Entry::Retained(_)) => {
+                state.queue.loading = true;
+                state.queue.woken = false;
+                return match state.queue.pop() {
+                    Some(Entry::Retained(due)) => Some(Delivery::Load(due)),
+                    _ => None,
+                };
+            }
+            Some(Entry::Message(msg)) => {
+                // Room for the header must leave some for the payload, which
+                // is then taken whole, unless nothing at all is queued.
+                if msg.topic.len() + msg.properties.encoded_len() + 16 >= room && room < WRITE_HIGH_WATER {
+                    return Some(Delivery::NoRoom);
+                }
+                msg.qos
+            }
+        };
+        if qos != QoS::AtMostOnce && state.queue.in_flight() >= receive_maximum {
+            // An acknowledgement will bring the connection back to it.
+            state.queue.woken = false;
+            return None;
+        }
+        let Some(Entry::Message(msg)) = state.queue.pop() else {
+            return None;
+        };
+        let packet_id = if qos == QoS::AtMostOnce {
+            0
+        } else {
+            let mut id = next_packet_id(&sub.next_packet_id);
+            while state.queue.is_unacked(id) {
+                id = next_packet_id(&sub.next_packet_id);
+            }
+            id
+        };
+        let header = publish_header(&msg, version, packet_id, false);
+        if qos != QoS::AtMostOnce {
+            state.queue.sent(packet_id, cost(&msg));
+            self.store.track_inflight(id, packet_id, msg.clone());
+        }
+        Some(Delivery::Send { header, payload: msg.payload })
+    }
+
+    /// Whether anything is queued for `id` that could be sent.
+    pub(crate) fn has_deliveries(&self, id: SubscriberId) -> bool {
+        let subscribers = self.subscribers.read().unwrap();
+        let Some(sub) = subscribers.get(&id) else {
+            return false;
+        };
+        let state = sub.state.lock().unwrap();
+        state.queue.live && state.queue.has_more()
+    }
+
+    /// Read the retained message [`Self::next_delivery`] asked for, off the
+    /// connection's thread.
+    pub(crate) fn load_retained(self: &Arc<Self>, id: SubscriberId, due: RetainedDue, runtime: &Arc<Runtime>, handle: ConnHandle) {
+        let broker = Arc::clone(self);
+        let path = due.msg.path.clone();
+        let len = due.msg.payload_len;
+        runtime.storage().submit_on(
+            handle,
+            move || -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+                let payload = match &path {
+                    Some(spool) => read_spool_payload(spool.path()),
+                    None => Some(Vec::new()),
+                };
+                Ok(payload.filter(|p| p.len() as u64 == len))
+            },
+            move |result: Result<Option<Vec<u8>>, StorageError>| {
+                broker.loaded(id, due, result.ok().flatten());
+            },
+        );
+    }
+
+    fn loaded(&self, id: SubscriberId, due: RetainedDue, payload: Option<Vec<u8>>) {
+        let now = Instant::now();
+        let mut properties = due.msg.properties.clone();
+        let mut expired = false;
+        if let Some(at) = due.msg.expires_at {
+            expired = now >= at;
+            let remaining = at.saturating_duration_since(now).as_secs();
+            properties.set_u32(
+                crate::codec::properties::property::MESSAGE_EXPIRY_INTERVAL,
+                u32::try_from(remaining.max(1)).unwrap_or(u32::MAX),
+            );
+        }
+        let msg = payload.filter(|_| !expired).map(|payload| QueuedMessage {
+            topic: due.topic,
+            payload: payload.into(),
+            qos: min_qos(due.msg.qos, due.max_qos),
+            retain: true,
+            properties,
+            received_at: now,
+        });
+        self.with_queue(id, |queue| {
+            queue.loading = false;
+            if let Some(msg) = msg {
+                queue.push_loaded(msg);
+            }
+            true
+        });
+    }
+
+    /// A subscriber acked delivery of one QoS 1 (PUBACK) or QoS 2 (PUBCOMP)
+    /// message we sent it.
+    pub(crate) fn acknowledged(&self, id: SubscriberId, packet_id: u16) {
+        self.store.ack_inflight(id, packet_id);
+        self.with_queue(id, |queue| {
+            queue.acknowledged(packet_id);
+            false
+        });
+    }
+
+    /// A subscriber has a QoS 2 message we sent it (PUBREC), which is now only
+    /// to be released. Returns whether the packet id was awaiting that.
+    pub(crate) fn released(&self, id: SubscriberId, packet_id: u16) -> bool {
+        self.store.ack_inflight(id, packet_id);
+        let mut known = false;
+        self.with_queue(id, |queue| {
+            known = queue.released(packet_id);
+            false
+        });
+        known
+    }
+
+    /// Take back what the store kept for a session that has resumed.
+    fn restore(&self, id: SubscriberId, messages: Vec<QueuedMessage>) {
+        let subscribers = self.subscribers.read().unwrap();
+        let Some(sub) = subscribers.get(&id) else {
+            return;
+        };
+        let mut state = sub.state.lock().unwrap();
+        if state.conn.is_none() {
+            // It has gone again: the store keeps them.
+            for msg in messages {
                 self.store.enqueue_offline(id, msg);
             }
+            return;
         }
+        let now = Instant::now();
+        let messages = messages
+            .into_iter()
+            .map(|mut m| {
+                // The store has counted off the time they waited.
+                m.received_at = now;
+                m
+            })
+            .collect();
+        state.queue.restore(messages);
+    }
+
+    /// Take back the messages the store kept for `id` (session resume).
+    pub fn drain_offline(&self, id: SubscriberId) {
+        let messages = self.store.take_offline(id);
+        self.restore(id, messages);
     }
 
     /// Async counterpart of [`Self::drain_offline`] (issue #216) — reads
     /// the offline queue off the reactor thread via
-    /// [`MqttMessageStore::take_offline_async`], delivering the drained
-    /// messages and calling `done` once finished. `handle` is the resuming
-    /// connection's own `ConnHandle`, threaded through so a store that
-    /// offloads (e.g. `FileBackedMessageStore`) routes completion back to
-    /// that connection's reactor rather than an unrelated one.
+    /// [`MqttMessageStore::take_offline_async`], calling `done` once it is
+    /// back in the session's queue. `handle` is the resuming connection's own
+    /// `ConnHandle`, threaded through so a store that offloads (e.g.
+    /// `FileBackedMessageStore`) routes completion back to that connection's
+    /// reactor rather than an unrelated one.
     pub fn drain_offline_async(
         self: &Arc<Self>,
         id: SubscriberId,
@@ -581,72 +707,27 @@ impl BrokerState {
         self.store.take_offline_async(
             id,
             handle,
-            Box::new(move |msgs| {
-                for msg in msgs {
-                    if !broker.deliver_queued(id, &msg, false) {
-                        broker.store.enqueue_offline(id, msg);
-                    }
-                }
+            Box::new(move |messages| {
+                broker.restore(id, messages);
                 done();
             }),
         );
     }
 
-    /// Re-send outbound QoS 1/2 publishes whose in-flight timer has elapsed
-    /// for `id`. Returns how many were retransmitted.
+    /// Queue for sending again the QoS 1/2 publishes to `id` whose in-flight
+    /// timer has elapsed. Returns how many.
     pub fn retransmit_due(&self, id: SubscriberId, older_than: std::time::Duration) -> usize {
-        let due = self.store.due_retransmits(older_than);
         let mut n = 0;
-        for (sub_id, packet_id, msg) in due {
-            if sub_id != id {
-                continue;
+        let due = self.store.due_retransmits(older_than);
+        self.with_queue(id, |queue| {
+            for (sub_id, packet_id, msg) in due {
+                if sub_id == id && queue.resend(packet_id, msg) {
+                    n += 1;
+                }
             }
-            if self.deliver_queued_inner(id, &msg, true, Some(packet_id)) {
-                // Refresh the sent timestamp for the next retry window.
-                self.store.track_inflight(id, packet_id, msg);
-                n += 1;
-            }
-        }
+            n > 0
+        });
         n
-    }
-
-    /// Deliver one queued message to a single subscriber (`dup` = retransmission).
-    fn deliver_queued(&self, id: SubscriberId, msg: &QueuedMessage, dup: bool) -> bool {
-        self.deliver_queued_inner(id, msg, dup, None)
-    }
-
-    /// When `forced_packet_id` is `Some`, reuse that id (retransmission — do
-    /// not bump in-flight; credit was taken on the first send).
-    fn deliver_queued_inner(
-        &self,
-        id: SubscriberId,
-        msg: &QueuedMessage,
-        dup: bool,
-        forced_packet_id: Option<u16>,
-    ) -> bool {
-        let subscribers = self.subscribers.read().unwrap();
-        let Some(sub) = subscribers.get(&id) else {
-            return false;
-        };
-        let (conn, version, packet_id) = if let Some(pid) = forced_packet_id {
-            let state = sub.state.lock().unwrap();
-            let Some(conn) = state.conn.clone() else {
-                return false;
-            };
-            (conn, state.version, pid)
-        } else {
-            match try_reserve_delivery(sub, msg.qos) {
-                Some(reserved) => reserved,
-                None => return false,
-            }
-        };
-        drop(subscribers);
-        let wire = crate::codec::encode::encode_publish(&crate::codec::encode::PublishFields { topic: &msg.topic, qos: msg.qos, dup, retain: msg.retain, packet_id, props: &msg.properties, version }, &msg.payload);
-        conn.send(wire);
-        if msg.qos != QoS::AtMostOnce && forced_packet_id.is_none() {
-            self.store.track_inflight(id, packet_id, msg.clone());
-        }
-        true
     }
 
     /// Set or clear the retained message for `topic`, handing off ownership
@@ -682,174 +763,57 @@ impl BrokerState {
         self.retained.write().unwrap().matching(filter)
     }
 
-    /// Deliver one retained message to a single newly-subscribed connection
-    /// at `max_qos` (the RETAIN flag is always set on this delivery path,
-    /// independent of Retain As Published — that option only affects live
-    /// fan-out via [`Self::begin_publish`]). The spool read is offloaded
-    /// (issue #187); `msg`'s own `SpoolHandle` clone, captured into the
-    /// storage job, keeps the file alive for the read even if the retained
-    /// entry is replaced or cleared before the job runs.
-    pub fn deliver_retained(
-        &self,
-        id: SubscriberId,
-        topic: &str,
-        msg: &RetainedSnapshot,
-        max_qos: QoS,
-        runtime: &Arc<Runtime>,
-    ) {
+    /// Queue one retained message for a newly-subscribed session at `max_qos`
+    /// (the RETAIN flag is always set on this delivery path, independent of
+    /// Retain As Published — that option only affects live fan-out via
+    /// [`Self::publish`]). The payload is read only once the connection is
+    /// ready to send it; the entry's `SpoolHandle` clone keeps the file alive
+    /// until then even if the retained message is replaced or cleared. These
+    /// do not count against the session's limits, having nothing in memory.
+    pub fn deliver_retained(&self, id: SubscriberId, topic: &str, msg: &RetainedSnapshot, max_qos: QoS) {
         if msg.expires_at.is_some_and(|d| Instant::now() >= d) {
             return;
         }
-        let mut props = msg.properties.clone();
-        if let Some(expires_at) = msg.expires_at {
-            // Reconstruct received_at ≈ expires_at - original interval is unknown;
-            // rewrite remaining from absolute deadline.
-            let now = Instant::now();
-            if now >= expires_at {
-                return;
-            }
-            let remaining = expires_at.saturating_duration_since(now).as_secs();
-            props.set_u32(
-                crate::codec::properties::property::MESSAGE_EXPIRY_INTERVAL,
-                u32::try_from(remaining).unwrap_or(u32::MAX),
-            );
-        }
-        let subscribers = self.subscribers.read().unwrap();
-        let Some(sub) = subscribers.get(&id) else {
-            return;
-        };
-        let effective_qos = min_qos(msg.qos, max_qos);
-        let Some((conn, version, packet_id)) = try_reserve_delivery(sub, effective_qos) else {
-            return;
-        };
-        drop(subscribers);
-        let topic_owned = topic.to_string();
-        let payload_len = msg.payload_len;
-        let path = msg.path.clone();
-        runtime.storage().submit_streamed(
-            conn,
-            move |c: &ConnHandle| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-                match &path {
-                    Some(sh) => send_file_publish(
-                        c, &topic_owned, effective_qos, true, packet_id, sh.path(), payload_len, &props, version,
-                    ),
-                    None => {
-                        let header = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic: &topic_owned, qos: effective_qos, dup: false, retain: true, packet_id, props: &props, version }, 0);
-                        c.send(header);
-                    }
-                }
-                Ok(())
-            },
-            |_: Result<(), StorageError>| {},
-        );
+        let due = RetainedDue { topic: topic.to_string(), msg: msg.clone(), max_qos };
+        self.with_queue(id, |queue| {
+            queue.push_retained(due);
+            true
+        });
     }
 }
 
-/// Fan-out plan produced by [`BrokerState::begin_publish`]: the QoS-0
-/// recipients, with the payload collected for them so far, plus the
-/// QoS-1/2 subscribers deferred until it is fully known.
-#[derive(Default)]
-pub struct PublishFanout {
-    /// Each QoS-0 connection with the header its packet starts with.
-    live: Vec<(ConnHandle, Vec<u8>)>,
-    payload: Vec<u8>,
-    deferred: Vec<(SubscriberId, QoS, bool)>,
+/// Mark `state`'s connection as told there is something for it, returning it
+/// to be poked if it had not been.
+fn wake_up(state: &mut ConnState) -> Option<ConnHandle> {
+    if !state.queue.live || state.queue.woken {
+        return None;
+    }
+    let conn = state.conn.clone()?;
+    state.queue.woken = true;
+    Some(conn)
 }
 
-impl PublishFanout {
-    /// Add one payload chunk for the QoS-0 recipients.
-    pub fn feed(&mut self, chunk: &[u8]) {
-        if !self.live.is_empty() {
-            self.payload.extend_from_slice(chunk);
-        }
-    }
-
-    /// The payload is complete: send every QoS-0 recipient its packet.
-    pub fn complete(&mut self) {
-        let payload = std::mem::take(&mut self.payload);
-        for (conn, mut packet) in self.live.drain(..) {
-            packet.extend_from_slice(&payload);
-            conn.send(packet);
-        }
-    }
-
-    /// Whether any QoS-1/2 recipient is waiting on
-    /// [`BrokerState::deliver_deferred`].
-    pub fn has_deferred(&self) -> bool {
-        !self.deferred.is_empty()
-    }
+fn publish_header(msg: &QueuedMessage, version: ProtocolVersion, packet_id: u16, dup: bool) -> Vec<u8> {
+    let mut properties = msg.properties.clone();
+    let _ = adjust_remaining_expiry(&mut properties, msg.received_at, Instant::now());
+    let fields = crate::codec::encode::PublishFields {
+        topic: &msg.topic,
+        qos: msg.qos,
+        dup,
+        retain: msg.retain,
+        packet_id,
+        props: &properties,
+        version,
+    };
+    crate::codec::encode::encode_publish_header(&fields, msg.payload.len() as u64)
 }
 
-/// A `ConnHandle` whose only valid use is as a `submit_on`/`submit_streamed`
-/// routing target for a job whose callback does nothing publisher/
-/// subscriber-connection-specific (issue #187) — e.g. an orphaned
-/// subscriber's offline-queue write, which isn't tied to any live
-/// connection. `submit_on`'s callback dispatch only ever calls
-/// `ConnHandle::execute` on the handle it's given, never `with_endpoint`,
-/// so a task-only handle works correctly here.
-fn detached_handle() -> ConnHandle {
-    ConnHandle::from_execute(Arc::new(|task| task()))
-}
-
-/// Read a spool file into memory (offline enqueue / inflight tracking).
+/// Read a spool file into memory.
 fn read_spool_payload(path: &Path) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;
     Some(buf)
-}
-
-/// Send a PUBLISH whose `payload_size` bytes of payload are in `path`, for
-/// retained-message and deferred QoS-1/2 delivery. The packet goes as one
-/// write, bounded by `max_publish_payload`; nothing is sent if the file
-/// can't be read in full.
-#[allow(clippy::too_many_arguments)]
-fn send_file_publish(
-    conn: &ConnHandle,
-    topic: &str,
-    qos: QoS,
-    retain: bool,
-    packet_id: u16,
-    path: &Path,
-    payload_size: u64,
-    properties: &Properties,
-    version: ProtocolVersion,
-) {
-    let mut packet = crate::codec::encode::encode_publish_header(&crate::codec::encode::PublishFields { topic, qos, dup: false, retain, packet_id, props: properties, version }, payload_size);
-    let start = packet.len();
-    let read = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut packet));
-    if read.is_err() || (packet.len() - start) as u64 != payload_size {
-        return;
-    }
-    conn.send(packet);
-}
-
-/// Try to claim capacity to deliver at `effective_qos` to `sub`: `None` if
-/// orphaned or at its Receive Maximum, otherwise `(conn, version,
-/// packet_id)` with a freshly allocated packet id (0 for QoS
-/// 0) and the in-flight counter already incremented for QoS 1/2.
-fn try_reserve_delivery(sub: &Subscriber, effective_qos: QoS) -> Option<(ConnHandle, ProtocolVersion, u16)> {
-    let (conn, version, receive_maximum) = {
-        let state = sub.state.lock().unwrap();
-        (state.conn.clone()?, state.version, state.receive_maximum)
-    };
-    if effective_qos == QoS::AtMostOnce {
-        return Some((conn, version, 0));
-    }
-    let reserved = sub
-        .in_flight
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            if n < receive_maximum {
-                Some(n + 1)
-            } else {
-                None
-            }
-        })
-        .is_ok();
-    if !reserved {
-        return None;
-    }
-    Some((conn, version, next_packet_id(&sub.next_packet_id)))
 }
 
 fn min_qos(a: QoS, b: QoS) -> QoS {
@@ -881,26 +845,6 @@ mod tests {
 
     fn test_runtime() -> Arc<Runtime> {
         Arc::new(Runtime::start(hopf_core::RuntimeConfig::default()).unwrap())
-    }
-
-    /// Issue #187: `publish_whole`'s spool write (and the `deliver_deferred`
-    /// it triggers) is now offloaded, so an orphaned subscriber's message
-    /// doesn't land in the offline queue synchronously. `take_offline` is
-    /// destructive (no peek API), so poll by taking-and-re-enqueueing until
-    /// something shows up, rather than a fixed sleep.
-    #[cfg(feature = "integration")]
-    fn wait_for_offline_message(broker: &BrokerState, id: SubscriberId, max_ms: u64) -> bool {
-        for _ in 0..(max_ms / 5).max(1) {
-            let msgs = broker.store.take_offline(id);
-            if !msgs.is_empty() {
-                for m in msgs {
-                    broker.store.enqueue_offline(id, m);
-                }
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        false
     }
 
     fn filter(topic_filter: &str, max_qos: QoS) -> SubscribeFilter {
@@ -997,24 +941,150 @@ mod tests {
         assert!(broker.topics.write().unwrap().matching_subscribers("x/y").is_empty());
     }
 
+    /// The packet id and payload of each message the connection of `id` would
+    /// be given now.
+    fn taken(broker: &BrokerState, id: SubscriberId) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| match broker.next_delivery(id, usize::MAX) {
+            Some(Delivery::Send { payload, .. }) => Some(payload.to_vec()),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// A live session subscribed to `t`.
+    fn live(broker: &BrokerState, name: &str, receive_maximum: u16, qos: QoS) -> SubscriberId {
+        let (id, _, _) = broker.register(name, ProtocolVersion::V5, receive_maximum, false, noop_handle());
+        broker.subscribe(id, &filter("t", qos)).unwrap();
+        broker.go_live(id);
+        id
+    }
+
+    fn send(broker: &BrokerState, payload: &'static [u8], qos: QoS) {
+        broker.publish(None, "t", Bytes::from_static(payload), qos, false, &Properties::new());
+    }
+
     #[test]
     fn receive_maximum_caps_in_flight_qos1_deliveries() {
         let broker = BrokerState::new();
-        let (sub_id, _, _) = broker.register("sub", ProtocolVersion::V5, 1, true, noop_handle());
-        broker.subscribe(sub_id, &filter("t", QoS::AtLeastOnce)).unwrap();
+        let id = live(&broker, "sub", 1, QoS::AtLeastOnce);
+        send(&broker, b"one", QoS::AtLeastOnce);
+        send(&broker, b"two", QoS::AtLeastOnce);
+        assert_eq!(taken(&broker, id), [b"one".to_vec()]);
+        broker.acknowledged(id, 1);
+        assert_eq!(taken(&broker, id), [b"two".to_vec()]);
+    }
 
-        // First delivery consumes the one credit; a second while still
-        // unacked should be dropped rather than sent.
-        let subs = broker.subscribers.read().unwrap();
-        let sub = subs.get(&sub_id).unwrap();
-        assert!(try_reserve_delivery(sub, QoS::AtLeastOnce).is_some());
-        assert!(try_reserve_delivery(sub, QoS::AtLeastOnce).is_none());
-        drop(subs);
+    #[test]
+    fn nothing_follows_until_connack_has_gone() {
+        let broker = BrokerState::new();
+        let (id, _, _) = broker.register("sub", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, true, noop_handle());
+        broker.subscribe(id, &filter("t", QoS::AtMostOnce)).unwrap();
+        send(&broker, b"early", QoS::AtMostOnce);
+        assert!(taken(&broker, id).is_empty());
+        broker.go_live(id);
+        assert_eq!(taken(&broker, id), [b"early".to_vec()]);
+    }
 
-        broker.ack_delivered(sub_id);
-        let subs = broker.subscribers.read().unwrap();
-        let sub = subs.get(&sub_id).unwrap();
-        assert!(try_reserve_delivery(sub, QoS::AtLeastOnce).is_some());
+    #[test]
+    fn a_full_session_drops_new_messages_and_no_one_elses() {
+        let broker = BrokerState::new().with_session_limits(2, 1024);
+        let full = live(&broker, "full", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtMostOnce);
+        for payload in [b"one", b"two"] {
+            send(&broker, payload, QoS::AtMostOnce);
+        }
+        let other = live(&broker, "other", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtMostOnce);
+        send(&broker, b"three", QoS::AtMostOnce);
+        assert_eq!(broker.dropped_messages(), 1);
+        assert_eq!(taken(&broker, full), [b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(taken(&broker, other), [b"three".to_vec()]);
+        // There is room again.
+        send(&broker, b"four", QoS::AtMostOnce);
+        assert_eq!(taken(&broker, full), [b"four".to_vec()]);
+    }
+
+    #[test]
+    fn a_session_is_bounded_in_bytes_but_takes_one_message_however_large() {
+        let broker = BrokerState::new().with_session_limits(100, 8);
+        let id = live(&broker, "sub", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtMostOnce);
+        send(&broker, b"far more than eight", QoS::AtMostOnce);
+        send(&broker, b"x", QoS::AtMostOnce);
+        assert_eq!(broker.dropped_messages(), 1);
+        assert_eq!(taken(&broker, id), [b"far more than eight".to_vec()]);
+    }
+
+    #[test]
+    fn what_is_unacknowledged_counts_against_the_session() {
+        let broker = BrokerState::new().with_session_limits(1, 1024);
+        let id = live(&broker, "sub", UNLIMITED_RECEIVE_MAXIMUM, QoS::ExactlyOnce);
+        send(&broker, b"one", QoS::ExactlyOnce);
+        assert_eq!(taken(&broker, id).len(), 1);
+        send(&broker, b"two", QoS::ExactlyOnce);
+        assert_eq!(broker.dropped_messages(), 1);
+        assert!(broker.released(id, 1));
+        send(&broker, b"three", QoS::ExactlyOnce);
+        assert_eq!(broker.dropped_messages(), 2, "held until PUBCOMP");
+        broker.acknowledged(id, 1);
+        send(&broker, b"four", QoS::ExactlyOnce);
+        assert_eq!(taken(&broker, id), [b"four".to_vec()]);
+    }
+
+    #[test]
+    fn an_offline_session_keeps_no_more_than_its_limit() {
+        let broker = BrokerState::new().with_session_limits(2, 1024);
+        let id = live(&broker, "c1", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtLeastOnce);
+        send(&broker, b"sent", QoS::AtLeastOnce);
+        assert_eq!(taken(&broker, id).len(), 1);
+        broker.orphan(id);
+        for payload in [b"one", b"two"] {
+            send(&broker, payload, QoS::AtLeastOnce);
+        }
+        assert_eq!(broker.dropped_messages(), 1);
+        broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
+        broker.drain_offline(id);
+        broker.go_live(id);
+        assert_eq!(taken(&broker, id), [b"sent".to_vec(), b"one".to_vec()]);
+    }
+
+    #[test]
+    fn an_unacknowledged_message_is_sent_again_marked_and_with_the_same_id() {
+        let broker = BrokerState::new();
+        let id = live(&broker, "sub", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtLeastOnce);
+        send(&broker, b"one", QoS::AtLeastOnce);
+        let header = |broker: &BrokerState| match broker.next_delivery(id, usize::MAX) {
+            Some(Delivery::Send { header, .. }) => header,
+            _ => panic!("nothing to send"),
+        };
+        let first = header(&broker);
+        assert_eq!(broker.retransmit_due(id, std::time::Duration::ZERO), 1);
+        assert_eq!(broker.retransmit_due(id, std::time::Duration::ZERO), 0, "queued already");
+        let mut again = header(&broker);
+        assert_eq!(again[0], first[0] | 0x08, "DUP");
+        again[0] = first[0];
+        assert_eq!(again, first);
+        broker.acknowledged(id, 1);
+        assert_eq!(broker.retransmit_due(id, std::time::Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn nothing_overtakes_a_retained_message_being_read() {
+        let broker = BrokerState::new();
+        let id = live(&broker, "sub", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtMostOnce);
+        broker.retain("t", QoS::AtMostOnce, None, Properties::new());
+        let retained = RetainedSnapshot {
+            qos: QoS::AtMostOnce,
+            path: None,
+            payload_len: 0,
+            properties: Properties::new(),
+            expires_at: None,
+        };
+        broker.deliver_retained(id, "t", &retained, QoS::AtMostOnce);
+        let Some(Delivery::Load(due)) = broker.next_delivery(id, usize::MAX) else {
+            panic!("expected the retained message to be read first");
+        };
+        send(&broker, b"newer", QoS::AtMostOnce);
+        assert!(taken(&broker, id).is_empty(), "overtook the retained message");
+        broker.loaded(id, due, Some(Vec::new()));
+        assert_eq!(taken(&broker, id), [Vec::new(), b"newer".to_vec()]);
     }
 
     #[test]
@@ -1038,17 +1108,15 @@ mod tests {
         // with no_local set and the match options carry it through.
         let matches = broker.topics.write().unwrap().matching_subscribers("t");
         assert!(matches[0].1.no_local);
-        let mut fanout = broker.begin_publish(Some(id), "t", 1, QoS::AtMostOnce, false, &Properties::new());
-        fanout.feed(b"x");
+        broker.go_live(id);
+        broker.publish(Some(id), "t", Bytes::from_static(b"x"), QoS::AtMostOnce, false, &Properties::new());
+        assert!(!broker.has_deliveries(id));
     }
 
-    #[cfg(feature = "integration")]
     #[test]
-    fn orphaned_qos1_is_queued_and_drained_on_resume() {
+    fn an_offline_will_is_queued_and_drained_on_resume() {
         let broker = Arc::new(BrokerState::new());
-        let (id, _, _) =
-            broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
-        broker.subscribe(id, &filter("t", QoS::AtLeastOnce)).unwrap();
+        let id = live(&broker, "c1", UNLIMITED_RECEIVE_MAXIMUM, QoS::AtLeastOnce);
         broker.orphan(id);
 
         crate::server::publish_spool::publish_whole(
@@ -1062,16 +1130,14 @@ mod tests {
             test_runtime(),
             noop_handle(),
         );
-        assert!(
-            wait_for_offline_message(&broker, id, 2000),
-            "offloaded publish_whole must still enqueue the offline message"
-        );
 
         let (resumed, _, present) =
             broker.register("c1", ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle());
         assert!(present);
         assert_eq!(resumed, id);
         broker.drain_offline(id);
+        broker.go_live(id);
+        assert_eq!(taken(&broker, id), [b"offline".to_vec()]);
         assert!(broker.store.take_offline(id).is_empty());
     }
 

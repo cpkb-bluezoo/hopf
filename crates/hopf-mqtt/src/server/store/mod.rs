@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hopf_core::{ConnHandle, Runtime, StorageError};
+use hopf_core::{Bytes, ConnHandle, Runtime, StorageError};
 
 use crate::codec::properties::property;
 use crate::codec::{Properties, QoS};
@@ -25,8 +25,8 @@ use crate::server::expiry::{expiry_deadline, is_expired};
 pub struct QueuedMessage {
     /// Topic name.
     pub topic: String,
-    /// Payload bytes.
-    pub payload: Vec<u8>,
+    /// Payload bytes, shared by every session the message is for.
+    pub payload: Bytes,
     /// Publish QoS (1 or 2; QoS 0 is not queued).
     pub qos: QoS,
     /// RETAIN flag from the original publish.
@@ -345,7 +345,7 @@ impl FileBackedMessageStore {
             if i + payload_len + 8 > data.len() {
                 break;
             }
-            let payload = data[i..i + payload_len].to_vec();
+            let payload = Bytes::copy_from_slice(&data[i..i + payload_len]);
             i += payload_len;
             let _unix = u64::from_be_bytes(data[i..i + 8].try_into().unwrap());
             i += 8;
@@ -537,7 +537,7 @@ impl MqttMessageStore for FileBackedMessageStore {
 /// Build a [`QueuedMessage`] from publish fields.
 pub fn queued_message(
     topic: &str,
-    payload: &[u8],
+    payload: Bytes,
     qos: QoS,
     retain: bool,
     properties: &Properties,
@@ -546,7 +546,7 @@ pub fn queued_message(
     let _ = expiry_deadline(properties, received_at);
     QueuedMessage {
         topic: topic.to_string(),
-        payload: payload.to_vec(),
+        payload,
         qos,
         retain,
         properties: properties.clone(),
@@ -588,7 +588,7 @@ mod file_backed_tests {
                 id,
                 queued_message(
                     &topic,
-                    format!("payload{i:02}").as_bytes(),
+                    format!("payload{i:02}").into(),
                     QoS::AtLeastOnce,
                     false,
                     &Properties::new(),
@@ -631,7 +631,7 @@ mod file_backed_tests {
         for i in 0..5 {
             store.enqueue_offline(
                 id,
-                queued_message(&format!("t/{i}"), b"x", QoS::AtLeastOnce, false, &Properties::new()),
+                queued_message(&format!("t/{i}"), Bytes::from_static(b"x"), QoS::AtLeastOnce, false, &Properties::new()),
             );
         }
         store.clear_offline(id);
@@ -664,7 +664,7 @@ mod file_backed_tests {
         for i in 0..5 {
             store.enqueue_offline(
                 id,
-                queued_message(&format!("t/{i}"), b"x", QoS::AtLeastOnce, false, &Properties::new()),
+                queued_message(&format!("t/{i}"), Bytes::from_static(b"x"), QoS::AtLeastOnce, false, &Properties::new()),
             );
         }
         assert!(
@@ -682,7 +682,7 @@ mod file_backed_tests {
         for i in 5..10 {
             store.enqueue_offline(
                 id,
-                queued_message(&format!("t/{i}"), b"x", QoS::AtLeastOnce, false, &Properties::new()),
+                queued_message(&format!("t/{i}"), Bytes::from_static(b"x"), QoS::AtLeastOnce, false, &Properties::new()),
             );
         }
         assert!(
@@ -732,7 +732,7 @@ mod file_backed_tests {
         for i in 0..20 {
             store.enqueue_offline(
                 id,
-                queued_message(&format!("t/{i:02}"), b"x", QoS::AtLeastOnce, false, &Properties::new()),
+                queued_message(&format!("t/{i:02}"), Bytes::from_static(b"x"), QoS::AtLeastOnce, false, &Properties::new()),
             );
         }
         let handle = ConnHandle::from_execute(Arc::new(|task| task()));
@@ -756,11 +756,11 @@ mod tests {
         let id = SubscriberId(1);
         store.enqueue_offline(
             id,
-            queued_message("a/b", b"hi", QoS::AtLeastOnce, false, &Properties::new()),
+            queued_message("a/b", Bytes::from_static(b"hi"), QoS::AtLeastOnce, false, &Properties::new()),
         );
         let msgs = store.take_offline(id);
         assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].payload, b"hi");
+        assert_eq!(&msgs[0].payload[..], b"hi");
         assert!(store.take_offline(id).is_empty());
     }
 
@@ -771,7 +771,7 @@ mod tests {
         store.track_inflight(
             id,
             7,
-            queued_message("t", b"x", QoS::ExactlyOnce, false, &Properties::new()),
+            queued_message("t", Bytes::from_static(b"x"), QoS::ExactlyOnce, false, &Properties::new()),
         );
         assert_eq!(store.due_retransmits(Duration::ZERO).len(), 1);
         store.ack_inflight(id, 7);

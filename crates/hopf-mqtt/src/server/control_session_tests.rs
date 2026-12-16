@@ -1059,3 +1059,307 @@ fn an_auth_packet_before_connect_ends_the_connection() {
     assert!(peer.is_closed(), "{out:?}");
     assert!(out.is_empty());
 }
+
+// -- subscribers at their own pace -------------------------------------------
+
+fn body(i: usize, len: usize) -> Vec<u8> {
+    vec![b'a' + (i % 26) as u8; len]
+}
+
+/// Let `peer` take what it is sent until nothing more comes.
+fn read_all(peer: &mut Server) -> Vec<u8> {
+    let mut out = peer.take_bytes();
+    let mut quiet = 0;
+    while quiet < 5 {
+        std::thread::sleep(Duration::from_millis(5));
+        peer.drain();
+        let more = peer.take_bytes();
+        quiet = if more.is_empty() { quiet + 1 } else { 0 };
+        out.extend(more);
+    }
+    out
+}
+
+fn payloads(out: &[u8], version: ProtocolVersion) -> Vec<Vec<u8>> {
+    packets(out).iter().filter(|p| p.ty == PUBLISH).map(|p| publish_of(p, version).1).collect()
+}
+
+/// Publish at QoS 1 or 2 and wait for it to be acknowledged, by when it has
+/// been handed on.
+fn publish_acked(publisher: &mut Server, payload: &[u8], qos: QoS, id: u16) {
+    let out = run_for(publisher, &publish_wire("t", payload, qos, false, id, V3), 1);
+    assert_eq!(packets(&out).len(), 1, "acknowledged");
+}
+
+/// A subscriber to `t` at `qos`.
+fn subscriber_at(b: &Arc<BrokerState>, version: ProtocolVersion, connect: &ConnectPacket, qos: QoS) -> Server {
+    let mut sub = connection(b);
+    let out = run_for(&mut sub, &encode::encode_connect(connect), 1);
+    assert_eq!(types(&out), [CONNACK]);
+    let out = sub.run_bytes(&subscribe_wire(1, &[filter("t", qos)], version));
+    assert_eq!(types(&out), [SUBACK]);
+    sub
+}
+
+#[test]
+fn a_subscriber_that_is_not_reading_is_not_sent_more_than_it_takes() {
+    let b = broker();
+    let mut sub = subscribed(&b, V3, "sub", "t");
+    let mut publisher = up_with(&b, V3, "pub");
+    for i in 0..20 {
+        publisher.run_bytes(&publish_wire("t", &body(i, 100 * 1024), QoS::AtMostOnce, false, 0, V3));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    sub.pump();
+    let mut out = sub.take_bytes();
+    assert!(out.len() <= 200 * 1024, "{} bytes queued on a connection nothing is reading", out.len());
+    out.extend(read_all(&mut sub));
+    let got = payloads(&out, V3);
+    assert_eq!(got.len(), 20);
+    assert!(got.iter().enumerate().all(|(i, p)| *p == body(i, 100 * 1024)), "out of order");
+}
+
+#[test]
+fn what_is_beyond_the_receive_maximum_waits_for_an_acknowledgement() {
+    let b = broker();
+    let mut connect = connect_packet(V5, "sub");
+    connect.properties.set_u16(property::RECEIVE_MAXIMUM, 1);
+    let mut sub = subscriber_at(&b, V5, &connect, QoS::AtLeastOnce);
+    let mut publisher = up_with(&b, V3, "pub");
+    publish_acked(&mut publisher, b"one", QoS::AtLeastOnce, 1);
+    publish_acked(&mut publisher, b"two", QoS::AtLeastOnce, 2);
+    let out = read_all(&mut sub);
+    assert_eq!(payloads(&out, V5), [b"one".to_vec()]);
+    let id = publish_of(&packets(&out)[0], V5).4;
+    let mut out = sub.run_bytes(&encode::encode_puback(id, reason::SUCCESS, &no_props(), V5));
+    out.extend(read_all(&mut sub));
+    assert_eq!(payloads(&out, V5), [b"two".to_vec()]);
+}
+
+#[test]
+fn a_qos2_delivery_is_released_when_the_subscriber_has_it() {
+    let b = broker();
+    let mut sub = subscriber_at(&b, V3, &connect_packet(V3, "sub"), QoS::ExactlyOnce);
+    let mut publisher = up_with(&b, V3, "pub");
+    publish_acked(&mut publisher, b"once", QoS::ExactlyOnce, 1);
+    let out = read_all(&mut sub);
+    assert_eq!(types(&out), [PUBLISH]);
+    let id = publish_of(&packets(&out)[0], V3).4;
+    let out = sub.run_bytes(&encode::encode_pubrec(id, reason::SUCCESS, &no_props(), V3));
+    assert_eq!(out, encode::encode_pubrel(id, reason::SUCCESS, &no_props(), V3));
+}
+
+fn resumable(id: &str) -> ConnectPacket {
+    let mut connect = connect_packet(V5, id);
+    connect.clean_session = false;
+    connect.properties.set_u32(property::SESSION_EXPIRY_INTERVAL, 60);
+    connect
+}
+
+#[test]
+fn what_waited_for_a_resumed_session_follows_the_connack_in_order() {
+    let b = broker();
+    let mut sub = subscriber_at(&b, V5, &resumable("sub"), QoS::AtLeastOnce);
+    sub.disconnect();
+    let mut publisher = up_with(&b, V3, "pub");
+    for (id, text) in [(1, "one"), (2, "two"), (3, "three")] {
+        publish_acked(&mut publisher, text.as_bytes(), QoS::AtLeastOnce, id);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut sub = connection(&b);
+    let mut out = run_for(&mut sub, &encode::encode_connect(&resumable("sub")), 4);
+    out.extend(read_all(&mut sub));
+    assert_eq!(types(&out), [CONNACK, PUBLISH, PUBLISH, PUBLISH], "{:?}", payloads(&out, V5));
+    assert_eq!(payloads(&out, V5), [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn a_retained_message_read_once_there_is_room_is_delivered() {
+    let b = broker();
+    let mut publisher = up_with(&b, V3, "pub");
+    let out = run_for(&mut publisher, &publish_wire("r", b"kept", QoS::AtLeastOnce, true, 1, V3), 1);
+    assert_eq!(packets(&out).len(), 1);
+    std::thread::sleep(Duration::from_millis(30));
+    let mut sub = subscribed(&b, V3, "sub", "t");
+    // Fill the subscriber's connection, then ask for the retained message.
+    publisher.run_bytes(&publish_wire("t", &body(0, 100 * 1024), QoS::AtMostOnce, false, 0, V3));
+    sub.pump();
+    let mut out = sub.run_bytes(&subscribe_wire(2, &[filter("r", QoS::AtMostOnce)], V3));
+    out.extend(read_all(&mut sub));
+    assert_eq!(payloads(&out, V3), [body(0, 100 * 1024), b"kept".to_vec()]);
+}
+
+#[test]
+fn deliveries_do_not_keep_a_silent_client_alive() {
+    let b = broker();
+    let mut connect = connect_packet(V3, "sub");
+    connect.keep_alive = 10;
+    let mut sub = subscriber_at(&b, V3, &connect, QoS::AtMostOnce);
+    let mut publisher = up_with(&b, V3, "pub");
+    for _ in 0..4 {
+        publisher.run_bytes(&publish_wire("t", b"news", QoS::AtMostOnce, false, 0, V3));
+        sub.advance(Duration::from_secs(5));
+    }
+    assert!(sub.is_closed(), "a client silent for 20 s with a 10 s keep alive is gone");
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn many_retained_messages_are_sent_to_a_new_subscriber_as_it_takes_them() {
+    let b = Arc::new(BrokerState::new().with_session_limits(3, 1024 * 1024));
+    let mut publisher = up_with(&b, V3, "pub");
+    for i in 0..20u16 {
+        let wire = publish_wire(&format!("r/{i}"), &body(usize::from(i), 50 * 1024), QoS::AtLeastOnce, true, i + 1, V3);
+        assert_eq!(packets(&run_for(&mut publisher, &wire, 1)).len(), 1);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let mut sub = up_with(&b, V3, "sub");
+    let mut out = sub.run_bytes(&subscribe_wire(1, &[filter("r/#", QoS::AtMostOnce)], V3));
+    std::thread::sleep(Duration::from_millis(30));
+    sub.pump();
+    out.extend(sub.take_bytes());
+    assert!(out.len() <= 200 * 1024, "{} bytes queued on a connection nothing is reading", out.len());
+    out.extend(read_all(&mut sub));
+    // The limits are for what is held in memory, which these are not.
+    assert_eq!(payloads(&out, V3).len(), 20);
+    assert_eq!(b.dropped_messages(), 0);
+}
+
+#[test]
+fn a_long_offline_queue_is_sent_as_the_connection_takes_it() {
+    let b = broker();
+    let mut sub = subscriber_at(&b, V5, &resumable("sub"), QoS::AtLeastOnce);
+    sub.disconnect();
+    let mut publisher = up_with(&b, V3, "pub");
+    for i in 0..60u16 {
+        publish_acked(&mut publisher, &body(usize::from(i), 100 * 1024), QoS::AtLeastOnce, i + 1);
+    }
+    let mut sub = connection(&b);
+    let mut out = run_for(&mut sub, &encode::encode_connect(&resumable("sub")), 2);
+    assert!(out.len() <= 200 * 1024, "{} bytes queued on a connection nothing is reading", out.len());
+    out.extend(read_all(&mut sub));
+    let got = payloads(&out, V5);
+    assert_eq!(got.len(), 60);
+    assert!(got.iter().enumerate().all(|(i, p)| *p == body(i, 100 * 1024)), "out of order");
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn a_publisher_the_disk_cannot_keep_up_with_is_held_back() {
+    use hopf_core::{ConnHandle, StorageConfig};
+
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
+    let config = MqttConfig::new("127.0.0.1:1883".parse().unwrap(), broker()).allow_anonymous();
+    let factory = DefaultMqttHandlerFactory::new(None, true);
+    let handler = MqttControlHandler::new(
+        Arc::new(config),
+        factory.create(),
+        factory.create_publish(),
+        factory.create_subscribe(),
+        MqttServerMetrics::shared(),
+        Arc::clone(&rt),
+    );
+    let mut publisher = Peer::connect(handler, |h| h.busy.load(Ordering::Relaxed));
+    assert_eq!(types(&run_for(&mut publisher, &connect_wire(V3, "pub"), 1)), [CONNACK]);
+    // Every storage thread is kept busy, so that nothing can be written.
+    let gate = Arc::new(AtomicBool::new(false));
+    for _ in 0..StorageConfig::default().threads {
+        let gate = Arc::clone(&gate);
+        rt.storage().submit_on(
+            ConnHandle::from_execute(Arc::new(|task| task())),
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                while !gate.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+    }
+
+    for i in 0..4u8 {
+        publisher.run_bytes(&publish_wire("r", &body(usize::from(i), 100 * 1024), QoS::AtMostOnce, true, 0, V3));
+    }
+    let held = publisher.is_read_paused();
+    gate.store(true, Ordering::Relaxed);
+    assert!(held, "read on with the disk not writing");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while publisher.is_read_paused() {
+        assert!(Instant::now() < deadline, "never read again");
+        std::thread::sleep(Duration::from_millis(2));
+        publisher.pump();
+    }
+}
+
+/// The payload of each binary WebSocket message a server has sent.
+#[cfg(feature = "websocket")]
+fn ws_messages(mut b: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while b.len() >= 2 {
+        let (len, at) = match b[1] & 0x7F {
+            126 => (usize::from(u16::from_be_bytes([b[2], b[3]])), 4),
+            127 => (u64::from_be_bytes(b[2..10].try_into().unwrap()) as usize, 10),
+            n => (usize::from(n), 2),
+        };
+        assert_eq!(b[0], 0x82, "a whole binary message");
+        out.push(b[at..at + len].to_vec());
+        b = &b[at + len..];
+    }
+    out
+}
+
+#[cfg(feature = "websocket")]
+#[test]
+fn a_websocket_subscriber_is_sent_to_as_it_takes_it() {
+    use hopf_http::{CleartextHttpEndpoint, HttpLimits, ServerHandlerFactory};
+    use hopf_websocket::{write_frame, Opcode, WebSocketConfig, WebSocketFactory};
+
+    let b = broker();
+    let config = MqttConfig::new("127.0.0.1:1883".parse().unwrap(), Arc::clone(&b)).allow_anonymous();
+    let factory = WebSocketFactory::new(
+        crate::server::ws::MqttWsFactory::new(
+            Arc::new(config),
+            Arc::new(DefaultMqttHandlerFactory::new(None, true)),
+            runtime(),
+        ),
+        WebSocketConfig::default(),
+    );
+    let endpoint = CleartextHttpEndpoint::new(Arc::new(factory) as Arc<dyn ServerHandlerFactory>, HttpLimits::default());
+    let mut sub = Peer::connect(endpoint, |_| false);
+    let out = sub.run_bytes(
+        b"GET /mqtt HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    );
+    assert!(out.starts_with(b"HTTP/1.1 101"));
+    let frame = |wire: &[u8]| {
+        let mut out = Vec::new();
+        write_frame(&mut out, true, Opcode::Binary, Some([1, 2, 3, 4]), wire);
+        out
+    };
+    let mut got = sub.run_bytes(&frame(&connect_wire(V3, "sub")));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while got.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+        sub.pump();
+        got.extend(sub.take_bytes());
+    }
+    assert_eq!(types(&ws_messages(&got)[0]), [CONNACK]);
+    let got = sub.run_bytes(&frame(&subscribe_wire(1, &[filter("t", QoS::AtMostOnce)], V3)));
+    assert_eq!(types(&ws_messages(&got)[0]), [SUBACK]);
+
+    let mut publisher = up_with(&b, V3, "pub");
+    for i in 0..20 {
+        publisher.run_bytes(&publish_wire("t", &body(i, 100 * 1024), QoS::AtMostOnce, false, 0, V3));
+    }
+    sub.pump();
+    let mut out = sub.take_bytes();
+    assert!(out.len() <= 300 * 1024, "{} bytes queued on a connection nothing is reading", out.len());
+    for _ in 0..100 {
+        sub.drain();
+        out.extend(sub.take_bytes());
+    }
+    let got: Vec<Vec<u8>> = ws_messages(&out).iter().flat_map(|m| payloads(m, V3)).collect();
+    assert_eq!(got.len(), 20);
+    assert!(got.iter().enumerate().all(|(i, p)| *p == body(i, 100 * 1024)), "out of order");
+}

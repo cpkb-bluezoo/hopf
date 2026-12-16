@@ -37,11 +37,11 @@ pub struct MqttConfig {
     pub allow_anonymous: bool,
     /// Cap on a packet's Remaining Length.
     pub max_packet_size: u32,
-    /// Cap on a PUBLISH payload, checked before any fan-out/spool work
-    /// starts. Independent of `max_packet_size` so raising the general
-    /// packet cap (e.g. for larger CONNECT properties) doesn't silently
-    /// also raise how much a single PUBLISH can make the broker spool to
-    /// disk per recipient. Default: same as `max_packet_size`.
+    /// Cap on a PUBLISH payload, checked before any of it is collected.
+    /// Independent of `max_packet_size` so raising the general packet cap
+    /// (e.g. for larger CONNECT properties) doesn't silently also raise how
+    /// much a single PUBLISH can make the broker hold. Default: same as
+    /// `max_packet_size`.
     pub max_publish_payload: u32,
     /// How long to wait for CONNECT before closing an idle new connection.
     pub connect_timeout: Duration,

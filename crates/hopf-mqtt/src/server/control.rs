@@ -16,9 +16,9 @@ use hopf_otel::{
     ExportHandle, RequestTimer, Span, SpanKind, Trace, MqttServerMetrics as OtelMqttMetrics,
 };
 
-use crate::server::broker::{validate_topic_name, BrokerState, SubscriberId, UNLIMITED_RECEIVE_MAXIMUM};
+use crate::server::broker::{validate_topic_name, BrokerState, Delivery, SubscriberId, UNLIMITED_RECEIVE_MAXIMUM};
 use crate::server::expiry::effective_will_delay;
-use crate::server::publish_spool::{publish_whole, PendingPublish};
+use crate::server::publish_spool::{publish_whole, PendingPublish, SpoolBacklog};
 use crate::codec::packet::{reason, ConnectPacket, PublishHeader, QoS, SubscribeFilter, Will};
 use crate::codec::parser::{MqttFrameHandler, MqttFrameParser};
 use crate::codec::properties::property;
@@ -209,6 +209,10 @@ pub struct MqttControlHandler {
     /// PUBLISHes without waiting for each PUBACK, so more than one publish
     /// can legitimately be mid-drain at once.
     pending_publish_finishes: Arc<Mutex<VecDeque<PendingPublishFinish>>>,
+    /// What this publisher's retained payloads have still to be written.
+    spool_backlog: Arc<Mutex<SpoolBacklog>>,
+    /// How much input the parser left last time, to tell new input from none.
+    unparsed: usize,
 }
 
 /// A [`PendingPublish`] whose `end_publish` ran while its spool write was
@@ -265,6 +269,8 @@ impl MqttControlHandler {
             pending_authorize: Arc::new(Mutex::new(None)),
             pending_connack: Arc::new(Mutex::new(None)),
             pending_publish_finishes: Arc::new(Mutex::new(VecDeque::new())),
+            spool_backlog: Arc::default(),
+            unparsed: 0,
         }
     }
 
@@ -411,6 +417,8 @@ impl ProtocolHandler for MqttControlHandler {
         sync_pending_authorize(self, endpoint);
         sync_pending_connack(self, endpoint);
         sync_pending_publish_finish(self, endpoint);
+        // Also called with nothing new, when there is something to send.
+        let heard_from = buf.len() > self.unparsed;
         // `Ctx` borrows `self` for the duration of the callbacks, so the
         // parser driving those callbacks can't live inside `self` while
         // it's being called — swap it out for the duration of `push`.
@@ -425,7 +433,13 @@ impl ProtocolHandler for MqttControlHandler {
             parser.set_version(version);
         }
         self.parser = parser;
-        rearm_keepalive(self, endpoint);
+        self.unparsed = buf.len();
+        // Entered with nothing new when something has been queued for this
+        // session, or there is room for more of it.
+        send_deliveries(self, endpoint);
+        if heard_from {
+            rearm_keepalive(self, endpoint);
+        }
     }
 
     fn disconnected(&mut self, endpoint: &mut dyn Endpoint) {
@@ -496,6 +510,44 @@ impl ProtocolHandler for MqttControlHandler {
     }
 
     fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &std::io::Error) {}
+}
+
+/// Send what is queued for this session, as far as the connection has room,
+/// and ask to be called again if there is more.
+fn send_deliveries(handler: &mut MqttControlHandler, endpoint: &mut dyn Endpoint) {
+    let SessionState::Connected(session) = &handler.session else {
+        return;
+    };
+    let id = session.subscriber_id;
+    let broker = Arc::clone(&handler.config.broker);
+    let mut no_room = false;
+    loop {
+        let room = endpoint.write_room();
+        if room == 0 {
+            no_room = true;
+            break;
+        }
+        match broker.next_delivery(id, room) {
+            Some(Delivery::Send { header, payload }) => {
+                endpoint.send(&header);
+                if !payload.is_empty() {
+                    endpoint.send_bytes(payload);
+                }
+            }
+            Some(Delivery::Load(due)) => {
+                broker.load_retained(id, due, &handler.runtime, endpoint.handle());
+                break;
+            }
+            Some(Delivery::NoRoom) => {
+                no_room = true;
+                break;
+            }
+            None => break,
+        }
+    }
+    if no_room && broker.has_deliveries(id) {
+        endpoint.on_write_ready(Some(Box::new(|ep| ep.poke_handler())));
+    }
 }
 
 /// Re-arm the keepalive timer after any inbound activity (MQTT 3.1.1
@@ -915,7 +967,8 @@ impl MqttFrameHandler for Ctx<'_, '_> {
         let bytes = header.payload_len as u64;
         let runtime = Arc::clone(&self.handler.runtime);
         let handle = self.endpoint.handle();
-        let pending = PendingPublish::begin(self.broker(), subscriber_id, header, runtime, handle);
+        let backlog = Arc::clone(&self.handler.spool_backlog);
+        let pending = PendingPublish::begin(self.broker(), subscriber_id, header, backlog, runtime, handle);
         let SessionState::Connected(session) = &mut self.handler.session else {
             return;
         };
@@ -967,13 +1020,31 @@ impl MqttFrameHandler for Ctx<'_, '_> {
         // Client acked a QoS 1 message we forwarded to it as a subscriber —
         // frees one Receive Maximum credit.
         if let SessionState::Connected(session) = &self.handler.session {
-            self.broker().ack_delivered(session.subscriber_id);
-            self.broker().store.ack_inflight(session.subscriber_id, packet_id);
+            self.broker().acknowledged(session.subscriber_id, packet_id);
         }
     }
 
-    fn pubrec(&mut self, _packet_id: u16, _reason_code: u8, _properties: Properties) {
-        self.require_connected();
+    fn pubrec(&mut self, packet_id: u16, reason_code: u8, _properties: Properties) {
+        if !self.require_connected() {
+            return;
+        }
+        // The client has a QoS 2 message we forwarded to it: release it.
+        let SessionState::Connected(session) = &self.handler.session else {
+            return;
+        };
+        let (id, version) = (session.subscriber_id, session.version);
+        if version.is_v5() && reason_code >= 0x80 {
+            // Refused, which ends the exchange.
+            self.broker().acknowledged(id, packet_id);
+            return;
+        }
+        let code = if self.broker().released(id, packet_id) || !version.is_v5() {
+            reason::SUCCESS
+        } else {
+            reason::PACKET_IDENTIFIER_NOT_FOUND
+        };
+        let wire = encode::encode_pubrel(packet_id, code, &Properties::new(), version);
+        self.endpoint.send(&wire);
     }
 
     fn pubrel(&mut self, packet_id: u16, _reason_code: u8, _properties: Properties) {
@@ -999,8 +1070,7 @@ impl MqttFrameHandler for Ctx<'_, '_> {
         // Client completed the QoS 2 handshake for a message we forwarded
         // to it as a subscriber — frees one Receive Maximum credit.
         if let SessionState::Connected(session) = &self.handler.session {
-            self.broker().ack_delivered(session.subscriber_id);
-            self.broker().store.ack_inflight(session.subscriber_id, packet_id);
+            self.broker().acknowledged(session.subscriber_id, packet_id);
         }
     }
 
@@ -1039,9 +1109,7 @@ impl MqttFrameHandler for Ctx<'_, '_> {
                             };
                             if send_retained {
                                 for (topic, msg) in self.broker().retained_matching(&filter.topic_filter) {
-                                    self.broker().deliver_retained(
-                                        subscriber_id, &topic, &msg, granted_qos, &self.handler.runtime,
-                                    );
+                                    self.broker().deliver_retained(subscriber_id, &topic, &msg, granted_qos);
                                 }
                             }
                         }
@@ -1220,6 +1288,8 @@ pub(crate) fn finish_connect_after_auth(
     );
     pc.extras.apply(&mut connack_props, version);
     endpoint.send(&encode::encode_connack(session_present, 0, &connack_props, version));
+    handler.config.broker.go_live(subscriber_id);
+    send_deliveries(handler, endpoint);
 }
 
 /// Result of an offloaded offline-queue drain (issue #216), stashed by
@@ -1258,6 +1328,9 @@ fn sync_pending_connack(handler: &mut MqttControlHandler, endpoint: &mut dyn End
         connack_properties(version, receive_maximum, session_expiry_secs, server_topic_alias_max);
     extras.apply(&mut connack_props, version);
     endpoint.send(&encode::encode_connack(session_present, 0, &connack_props, version));
+    if let SessionState::Connected(session) = &handler.session {
+        handler.config.broker.go_live(session.subscriber_id);
+    }
 }
 
 /// Offload a plain (non-enhanced-AUTH) CONNECT's `ConnectHandler::authorize`
