@@ -405,7 +405,7 @@ fn a_large_article_is_sent_in_constant_memory_as_the_client_takes_it() {
     let status_len = "220 1 <big@x.org> Article follows\r\n".len();
     assert_eq!(&got[status_len..], &expected[..]);
     // What the connection held at once was a few batches, not the article.
-    assert!(most_unread <= 3 * BATCH, "{most_unread} bytes were queued at once");
+    assert!(most_unread <= 3 * 64 * 1024, "{most_unread} bytes were queued at once");
 }
 
 #[test]
@@ -651,11 +651,11 @@ mod slow_store {
         fn locate_message_id(&mut self, _: &str) -> HandlerResult<Option<Located>> {
             Ok(None)
         }
-        fn read_article(&mut self, _: &Located, _: &mut dyn FnMut(&[u8]) -> bool) -> HandlerResult<()> {
-            Ok(())
+        fn open_article(&mut self, _: &Located) -> HandlerResult<Box<dyn std::io::Read + Send>> {
+            Ok(Box::new(std::io::empty()))
         }
-        fn groups(&mut self, _: &Wildmat, _: bool, _: &mut dyn FnMut(NewsgroupInfo) -> bool) -> HandlerResult<()> {
-            Ok(())
+        fn groups(&mut self, _: &Wildmat, _: bool, _: &mut usize, _: usize) -> HandlerResult<Vec<NewsgroupInfo>> {
+            Ok(Vec::new())
         }
         fn begin_post(&mut self) -> HandlerResult<Box<dyn PostSink>> {
             Ok(Box::new(Sink(Arc::clone(&self.0))))
@@ -897,8 +897,8 @@ mod security {
             fn article_numbers(&mut self, a: u32, b: u32, c: usize) -> HandlerResult<Vec<u32>> { self.0.article_numbers(a, b, c) }
             fn locate_number(&mut self, n: u32) -> HandlerResult<Option<crate::server::handler::Located>> { self.0.locate_number(n) }
             fn locate_message_id(&mut self, i: &str) -> HandlerResult<Option<crate::server::handler::Located>> { self.0.locate_message_id(i) }
-            fn read_article(&mut self, l: &crate::server::handler::Located, f: &mut dyn FnMut(&[u8]) -> bool) -> HandlerResult<()> { self.0.read_article(l, f) }
-            fn groups(&mut self, w: &crate::server::wildmat::Wildmat, c: bool, f: &mut dyn FnMut(crate::server::handler::NewsgroupInfo) -> bool) -> HandlerResult<()> { self.0.groups(w, c, f) }
+            fn open_article(&mut self, l: &crate::server::handler::Located) -> HandlerResult<Box<dyn std::io::Read + Send>> { self.0.open_article(l) }
+            fn groups(&mut self, w: &crate::server::wildmat::Wildmat, c: bool, at: &mut usize, n: usize) -> HandlerResult<Vec<crate::server::handler::NewsgroupInfo>> { self.0.groups(w, c, at, n) }
             fn authorize(&mut self, user: &str) -> HandlerResult<()> {
                 Err(crate::server::handler::HandlerError::Refused(format!("{user} may not read news here")))
             }
@@ -1081,4 +1081,104 @@ fn a_session_is_reported_as_metrics_and_traced_with_a_traceparent() {
     ] {
         assert!(body.contains(expected), "missing {expected}: {body}");
     }
+}
+
+/// Clients that do not read what they asked for hold no storage thread, so
+/// another is still answered when there are more of them than threads.
+#[test]
+fn a_client_that_does_not_read_keeps_no_storage_thread() {
+    let factory = Arc::new(MemoryFactory::new());
+    {
+        let mut store = factory.create_store();
+        store.open("news").unwrap();
+        store.create_mailbox("misc/test").unwrap();
+        let mut mb = store.open_mailbox("misc/test", false).unwrap();
+        let body: String = (0..60_000).map(|i| format!("line {i} of a long article\r\n")).collect();
+        let mut guard = AppendGuard::start(mb.as_mut(), &BTreeSet::new(), None).unwrap();
+        guard.append_content(article("big", &body).as_bytes()).unwrap();
+        guard.commit().unwrap();
+        mb.close(false).unwrap();
+        store.close().unwrap();
+    }
+    let mut runtime = RuntimeConfig::default();
+    runtime.storage.threads = 1;
+    let rt = Arc::new(Runtime::start(runtime).unwrap());
+    let connect = || {
+        let handlers = DefaultNntpHandlerFactory::new("ready", factory.clone());
+        let config = NntpConfig::new("127.0.0.1:1119".parse().unwrap(), "news.example");
+        let handler = NntpControlHandler::new(handlers.create(), NntpServerMetrics::shared(), config, Arc::clone(&rt));
+        let mut peer = Peer::connect(handler, |h| h.busy());
+        peer.take();
+        peer
+    };
+    // Runs `wire` and takes everything until `end`, reading as it comes.
+    fn ask(peer: &mut Peer<NntpControlHandler>, wire: &str, end: &str) -> String {
+        let started = std::time::Instant::now();
+        let mut out = peer.run(wire);
+        while !out.ends_with(end) {
+            assert!(started.elapsed() < Duration::from_secs(5), "no answer: {} bytes", out.len());
+            peer.drain();
+            out.push_str(&peer.take());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        out
+    }
+
+    let mut slow: Vec<_> = (0..3).map(|_| connect()).collect();
+    for peer in &mut slow {
+        ask(peer, "GROUP misc.test\r\n", "misc.test\r\n");
+        peer.drain();
+        // Asks for the article and reads none of it.
+        peer.write_and_receive_once(b"ARTICLE 1\r\n");
+        let started = std::time::Instant::now();
+        while peer.take().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the article never began");
+            peer.pump();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let mut other = connect();
+    assert!(ask(&mut other, "GROUP misc.test\r\n", "misc.test\r\n").starts_with("211 "));
+    // And a slow one gets the rest when it does read.
+    let rest = {
+        let peer = &mut slow[0];
+        ask(peer, "", "\r\n.\r\n")
+    };
+    assert!(rest.contains("line 59999 of a long article\r\n"));
+}
+
+/// Listings far longer than a page or a block come through whole and in order.
+#[test]
+fn long_listings_are_given_a_page_at_a_time() {
+    let names: Vec<String> = (0..200).map(|i| format!("g.n{i:03}")).collect();
+    let many: Vec<String> = (0..700)
+        .map(|i| article(&format!("s{i}-{}", "x".repeat(60)), "body\r\n"))
+        .collect();
+    let mut groups: Vec<(&str, Vec<String>)> = names.iter().map(|n| (n.as_str(), Vec::new())).collect();
+    groups.push(("misc.test", many));
+    let mut s = Session::with_groups(&groups);
+
+    let out = s.run("LIST ACTIVE g.*\r\n");
+    let listed = lines(&out);
+    assert_eq!(listed.len(), 1 + 200 + 1, "{out}");
+    assert!(listed[1].starts_with("g.n000 ") && listed[200].starts_with("g.n199 "), "{out}");
+    let out = s.run("LIST NEWSGROUPS g.*\r\n");
+    assert_eq!(lines(&out).len(), 1 + 200 + 1, "{out}");
+
+    let out = s.run("LISTGROUP misc.test\r\n");
+    let listed = lines(&out);
+    assert_eq!(listed.len(), 1 + 700 + 1);
+    assert_eq!((listed[1], listed[700]), ("1", "700"));
+
+    let out = s.run("OVER 1-\r\n");
+    let listed = lines(&out);
+    assert_eq!(listed.len(), 1 + 700 + 1);
+    assert!(out.len() > 64 * 1024, "one block would have held it all: {}", out.len());
+    assert!(listed[700].starts_with("700\ts699-"), "{}", listed[700]);
+
+    let out = s.run("HDR Subject 250-650\r\nDATE\r\n");
+    let listed = lines(&out);
+    assert_eq!(listed.len(), 1 + 401 + 1 + 1);
+    assert!(listed[401].starts_with("650 s649-"), "{}", listed[401]);
+    assert!(listed[403].starts_with("111 "), "{}", listed[403]);
 }

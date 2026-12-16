@@ -10,7 +10,6 @@ mod handler;
 mod ingress;
 mod mailbox;
 mod metrics;
-mod pipe;
 mod reply;
 mod scan;
 mod service;

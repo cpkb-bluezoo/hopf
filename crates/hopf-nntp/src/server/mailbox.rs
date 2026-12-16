@@ -13,8 +13,8 @@
 //! (the news spool is shared, so it is the same user for everybody however
 //! the client authenticates), and groups are opened read-only when selected.
 
+use std::io::Read;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,6 +142,8 @@ pub struct MailboxReaderHandler {
     store: Option<Box<dyn MailboxStore>>,
     selected: Option<Open>,
     foreign: Option<Open>,
+    /// The group names of the listing being given.
+    listing: Vec<String>,
 }
 
 impl MailboxReaderHandler {
@@ -155,6 +157,7 @@ impl MailboxReaderHandler {
             store: None,
             selected: None,
             foreign: None,
+            listing: Vec::new(),
         }
     }
 
@@ -346,30 +349,34 @@ impl ReaderHandler for MailboxReaderHandler {
         Ok(None)
     }
 
-    fn read_article(&mut self, article: &Located, sink: &mut dyn FnMut(&[u8]) -> bool) -> HandlerResult<()> {
+    fn open_article(&mut self, article: &Located) -> HandlerResult<Box<dyn Read + Send>> {
         let seq = (article.token & !FOREIGN) as u32;
         let open = self.open_for(article)?;
-        let mut callback = Reader(sink);
-        open.mailbox.read_message(seq, &mut callback)?;
-        Ok(())
+        Ok(open.mailbox.open_reader(seq)?)
     }
 
     fn groups(
         &mut self,
         wanted: &Wildmat,
         counts: bool,
-        sink: &mut dyn FnMut(NewsgroupInfo) -> bool,
-    ) -> HandlerResult<()> {
-        let delimiter = self.store()?.hierarchy_delimiter();
-        let infos = self.store()?.list("", "*")?;
-        for info in infos {
-            if info.attributes.contains(&MailboxAttribute::NoSelect) || info.name.is_empty() {
-                continue;
-            }
-            let name = Self::group_name(delimiter, &info.name);
-            if !wanted.matches(&name) {
-                continue;
-            }
+        cursor: &mut usize,
+        limit: usize,
+    ) -> HandlerResult<Vec<NewsgroupInfo>> {
+        // The names are listed once, when the listing begins.
+        if *cursor == 0 {
+            let delimiter = self.store()?.hierarchy_delimiter();
+            let infos = self.store()?.list("", "*")?;
+            self.listing = infos
+                .into_iter()
+                .filter(|i| !i.attributes.contains(&MailboxAttribute::NoSelect) && !i.name.is_empty())
+                .map(|i| Self::group_name(delimiter, &i.name))
+                .collect();
+            self.listing.retain(|name| wanted.matches(name));
+        }
+        let mut found = Vec::new();
+        while found.len() < limit {
+            let Some(name) = self.listing.get(*cursor).cloned() else { break };
+            *cursor += 1;
             let (high, low) = if counts {
                 match self.open(&name) {
                     Ok(open) => {
@@ -383,17 +390,9 @@ impl ReaderHandler for MailboxReaderHandler {
             } else {
                 (0, 0)
             };
-            let group = NewsgroupInfo { name, high, low, posting: self.posting, description: String::new() };
-            if !sink(group) {
-                break;
-            }
+            found.push(NewsgroupInfo { name, high, low, posting: self.posting, description: String::new() });
         }
-        Ok(())
-    }
-
-    fn new_groups(&mut self, _since: SystemTime, _sink: &mut dyn FnMut(NewsgroupInfo) -> bool) -> HandlerResult<()> {
-        // A mailbox store does not record when a mailbox was made.
-        Ok(())
+        Ok(found)
     }
 
     fn begin_post(&mut self) -> HandlerResult<Box<dyn PostSink>> {

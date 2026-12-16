@@ -3,12 +3,14 @@
 //! The commands that read the news (RFC 3977 sections 6 to 8), run on a
 //! storage thread against the connection's [`ReaderHandler`].
 //!
-//! Each writes its answer to an [`Output`] as it goes, so that nothing it
-//! sends is ever held whole, and each stops as soon as the output says it has
-//! nowhere to go. A command either fails before it has sent anything, with a
-//! status line, or it has begun a multi-line answer that cannot be taken
-//! back, and a failure after that ends the connection.
+//! Each puts its answer in an [`Output`]: a status line, and for an article or
+//! a listing a source that the rest is read from, a block at a time as the
+//! client takes it, so that nothing is ever held whole and no thread waits for
+//! a client. A command either fails at once, with a status line, or it has
+//! begun a multi-line answer that cannot be taken back, and a failure after
+//! that ends the connection.
 
+use std::io::{self, Read};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -16,16 +18,130 @@ use base64::Engine;
 use hopf_auth::{create_server, CredentialStore, SaslMechanism, SaslServer, SaslServerOptions, SaslServerStep};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hopf_core::{Feed, FeedReader};
+
 use crate::server::codec::{ListKind, NewGroupsSince, NntpCommand, Target, MAX_ARTICLE_NUMBER};
 use crate::server::egress::{ArticlePart, NntpDotStuffer};
 use crate::server::handler::{HandlerError, Located, NewsgroupInfo, OverviewRecord, PostSink, ReaderHandler};
 use crate::server::metrics::NntpServerMetrics;
-use crate::server::pipe::Output;
 use crate::server::reply::{self, END};
 use crate::server::wildmat::Wildmat;
 
 /// How many article numbers are asked of the handler at a time.
 const PAGE: usize = 256;
+
+/// How many groups are asked of the handler at a time.
+const GROUP_PAGE: usize = 64;
+
+/// How much of a listing is made before it is given to the connection.
+const LINES: usize = 16 * 1024;
+
+/// The connection's [`ReaderHandler`], which a source takes a turn at while it
+/// makes a block and at no other time.
+pub(crate) type ReaderSlot = Arc<Mutex<Option<Box<dyn ReaderHandler>>>>;
+
+/// A command's answer.
+#[derive(Default)]
+pub(crate) struct Output {
+    /// What is ready now.
+    pub head: Vec<u8>,
+    /// What follows it, made as it is read.
+    pub body: Option<Box<dyn Read + Send>>,
+}
+
+impl Output {
+    fn write(&mut self, bytes: &[u8]) {
+        self.head.extend_from_slice(bytes);
+    }
+}
+
+fn failed_part_way(error: &dyn std::fmt::Display, what: &str) -> io::Error {
+    hopf_core::subsystem_log(
+        hopf_core::LogLevel::Error,
+        "hopf-nntp",
+        "nntp.handler.failed",
+        format!("{what} failed part-way: {error}"),
+    );
+    io::Error::other(format!("{what} failed: {error}"))
+}
+
+/// A listing: `step` appends some more lines and says whether there are others
+/// to come.
+struct Listing<F> {
+    reader: ReaderSlot,
+    step: F,
+    what: &'static str,
+    made: Vec<u8>,
+    taken: usize,
+    ended: bool,
+}
+
+impl<F> Listing<F>
+where
+    F: FnMut(&mut dyn ReaderHandler, &mut Vec<u8>) -> Result<bool, HandlerError> + Send + 'static,
+{
+    fn source(reader: &ReaderSlot, what: &'static str, step: F) -> Option<Box<dyn Read + Send>> {
+        Some(Box::new(Self { reader: Arc::clone(reader), step, what, made: Vec::new(), taken: 0, ended: false }))
+    }
+}
+
+impl<F> Read for Listing<F>
+where
+    F: FnMut(&mut dyn ReaderHandler, &mut Vec<u8>) -> Result<bool, HandlerError> + Send,
+{
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.taken == self.made.len() && !self.ended {
+            self.made.clear();
+            self.taken = 0;
+            let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handler) = reader.as_mut() else {
+                return Err(io::Error::other("the connection has ended"));
+            };
+            let more = (self.step)(handler.as_mut(), &mut self.made).map_err(|e| failed_part_way(&e, self.what))?;
+            if !more {
+                self.made.extend_from_slice(END);
+                self.ended = true;
+            }
+        }
+        let n = buf.len().min(self.made.len() - self.taken);
+        buf[..n].copy_from_slice(&self.made[self.taken..self.taken + n]);
+        self.taken += n;
+        Ok(n)
+    }
+}
+
+/// An article as it is sent.
+struct Stuffing {
+    stuffer: NntpDotStuffer,
+    metrics: Arc<NntpServerMetrics>,
+}
+
+impl Feed for Stuffing {
+    fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.stuffer.feed(input, out);
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        self.stuffer.finish(out);
+        self.metrics.articles_retrieved.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn done(&self) -> bool {
+        self.stuffer.is_complete()
+    }
+}
+
+/// An article whose reading is logged if it fails.
+struct ArticleSource(Box<dyn Read + Send>);
+
+impl Read for ArticleSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| match e.kind() {
+            io::ErrorKind::Interrupted => e,
+            _ => failed_part_way(&e, "article read"),
+        })
+    }
+}
 
 /// What the connection has selected.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,8 +190,14 @@ pub(crate) fn needs_handler(command: &NntpCommand) -> bool {
     )
 }
 
-fn say(out: &mut Output, code: u16, text: &str) -> bool {
+fn say(out: &mut Output, code: u16, text: &str) {
     out.write(&reply::status(code, text))
+}
+
+/// Says one line, and the connection carries on.
+fn answer(out: &mut Output, code: u16, text: &str) -> JobEnd {
+    say(out, code, text);
+    JobEnd::Continue
 }
 
 fn fault(out: &mut Output, error: &HandlerError, what: &str) -> JobEnd {
@@ -85,44 +207,35 @@ fn fault(out: &mut Output, error: &HandlerError, what: &str) -> JobEnd {
         "nntp.handler.failed",
         format!("{what} failed: {error}"),
     );
-    if say(out, 403, "Internal fault or problem preventing action being taken") {
-        JobEnd::Continue
-    } else {
-        JobEnd::Fatal
-    }
-}
-
-fn ended(alive: bool) -> JobEnd {
-    if alive {
-        JobEnd::Continue
-    } else {
-        JobEnd::Fatal
-    }
+    answer(out, 403, "Internal fault or problem preventing action being taken")
 }
 
 /// Runs `command`.
 pub(crate) fn run(
     command: &NntpCommand,
-    handler: &mut dyn ReaderHandler,
+    slot: &ReaderSlot,
     session: &mut SessionState,
     out: &mut Output,
-    metrics: &NntpServerMetrics,
+    metrics: &Arc<NntpServerMetrics>,
 ) -> JobEnd {
+    let mut reader = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(handler) = reader.as_mut() else { return JobEnd::Fatal };
+    let handler = handler.as_mut();
     match command {
         NntpCommand::Group(name) => group(handler, session, out, name),
-        NntpCommand::ListGroup(name, range) => list_group(handler, session, out, name.as_deref(), range.as_ref()),
+        NntpCommand::ListGroup(name, range) => list_group(slot, handler, session, out, name.as_deref(), range.as_ref()),
         NntpCommand::Last => step(handler, session, out, false),
         NntpCommand::Next => step(handler, session, out, true),
         NntpCommand::Article(t) => article(handler, session, out, metrics, t, ArticlePart::Full),
         NntpCommand::Head(t) => article(handler, session, out, metrics, t, ArticlePart::Head),
         NntpCommand::Body(t) => article(handler, session, out, metrics, t, ArticlePart::Body),
         NntpCommand::Stat(t) => stat(handler, session, out, t),
-        NntpCommand::List(kind) => list(handler, out, kind),
-        NntpCommand::NewGroups(since) => new_groups(handler, out, since),
-        NntpCommand::Over(t) => over(handler, session, out, t),
-        NntpCommand::Hdr(field, t) => hdr(handler, session, out, field, t),
+        NntpCommand::List(kind) => list(slot, out, kind),
+        NntpCommand::NewGroups(since) => new_groups(slot, out, since),
+        NntpCommand::Over(t) => over(slot, handler, session, out, t),
+        NntpCommand::Hdr(field, t) => hdr(slot, handler, session, out, field, t),
         // Not commands for the handler; the connection answers these itself.
-        _ => ended(say(out, 500, "Unknown command")),
+        _ => answer(out, 500, "Unknown command"),
     }
 }
 
@@ -169,33 +282,23 @@ fn authenticated(
     match handler.authorize(username) {
         Ok(()) => {
             auth.lock().unwrap_or_else(|e| e.into_inner()).user = Some(username.to_string());
-            let ok = match final_message.filter(|m| !m.is_empty()) {
+            match final_message.filter(|m| !m.is_empty()) {
                 Some(data) => say(out, 283, &encode(data)),
                 None => say(out, 281, "Authentication accepted"),
-            };
-            if ok {
-                JobEnd::AuthOk
-            } else {
-                JobEnd::Fatal
             }
+            JobEnd::AuthOk
         }
         Err(HandlerError::Refused(text)) => {
-            if say(out, 481, &text) {
-                JobEnd::AuthFailed
-            } else {
-                JobEnd::Fatal
-            }
+            say(out, 481, &text);
+            JobEnd::AuthFailed
         }
         Err(e) => fault(out, &e, "authorization"),
     }
 }
 
 fn refused(out: &mut Output) -> JobEnd {
-    if say(out, 481, "Authentication failed/rejected") {
-        JobEnd::AuthFailed
-    } else {
-        JobEnd::Fatal
-    }
+    say(out, 481, "Authentication failed/rejected");
+    JobEnd::AuthFailed
 }
 
 /// `AUTHINFO PASS`: checks the password.
@@ -241,13 +344,14 @@ pub(crate) fn auth_sasl(
             );
             if server.server_first() && initial_response.is_some() {
                 // A mechanism that speaks first has no use for an initial response.
-                let _ = say(out, 482, "SASL protocol error");
+                say(out, 482, "SASL protocol error");
                 return JobEnd::AuthFailed;
             }
             if !server.server_first() && initial_response.is_none() {
                 // The client speaks first, and has not: ask it to (RFC 4422).
                 auth.lock().unwrap_or_else(|e| e.into_inner()).sasl = Some(server);
-                return if say(out, 383, "=") { JobEnd::SaslContinue } else { JobEnd::Fatal };
+                say(out, 383, "=");
+                return JobEnd::SaslContinue;
             }
             let first = server.server_first();
             (server, initial_response, first)
@@ -255,7 +359,7 @@ pub(crate) fn auth_sasl(
         SaslStep::Respond(response) => {
             let server = auth.lock().unwrap_or_else(|e| e.into_inner()).sasl.take();
             let Some(server) = server else {
-                return ended(say(out, 482, "SASL protocol error"));
+                return answer(out, 482, "SASL protocol error");
             };
             (server, Some(response), false)
         }
@@ -264,11 +368,8 @@ pub(crate) fn auth_sasl(
     match result {
         Some(SaslServerStep::Challenge(c)) => {
             auth.lock().unwrap_or_else(|e| e.into_inner()).sasl = Some(server);
-            if say(out, 383, &encode(&c)) {
-                JobEnd::SaslContinue
-            } else {
-                JobEnd::Fatal
-            }
+            say(out, 383, &encode(&c));
+            JobEnd::SaslContinue
         }
         // A mechanism that completes before the client has said anything has
         // authenticated nobody.
@@ -324,14 +425,10 @@ pub(crate) fn post_begin(handler: &mut dyn ReaderHandler, post: &PostSlot, out: 
     match handler.begin_post() {
         Ok(sink) => {
             *post.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
-            if say(out, 340, "Input article; end with <CR-LF>.<CR-LF>") {
-                JobEnd::PostData
-            } else {
-                post.abandon();
-                JobEnd::Fatal
-            }
+            say(out, 340, "Input article; end with <CR-LF>.<CR-LF>");
+            JobEnd::PostData
         }
-        Err(HandlerError::Refused(text)) => ended(say(out, 440, &text)),
+        Err(HandlerError::Refused(text)) => answer(out, 440, &text),
         Err(e) => fault(out, &e, "POST"),
     }
 }
@@ -359,21 +456,21 @@ pub(crate) fn post_too_large(post: &PostSlot) -> JobEnd {
 pub(crate) fn post_commit(post: &PostSlot, out: &mut Output, metrics: &NntpServerMetrics) -> JobEnd {
     let refusal = post.error.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(text) = refusal {
-        return ended(say(out, 441, &text));
+        return answer(out, 441, &text);
     }
     let sink = post.sink.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(sink) = sink else {
-        return ended(say(out, 441, "Posting failed"));
+        return answer(out, 441, "Posting failed");
     };
     match sink.commit() {
         Ok(()) => {
             metrics.articles_posted.fetch_add(1, Ordering::Relaxed);
-            ended(say(out, 240, "Article received OK"))
+            answer(out, 240, "Article received OK")
         }
         Err(e) => {
             post.refuse(&e);
             let text = post.error.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-            ended(say(out, 441, &text))
+            answer(out, 441, &text)
         }
     }
 }
@@ -392,19 +489,20 @@ fn select(
             session.current = (status.count > 0 && status.low > 0).then_some(status.low);
             Ok(status)
         }
-        Err(HandlerError::NoSuchGroup) => Err(ended(say(out, 411, "No such newsgroup"))),
+        Err(HandlerError::NoSuchGroup) => Err(answer(out, 411, "No such newsgroup")),
         Err(e) => Err(fault(out, &e, "GROUP")),
     }
 }
 
 fn group(handler: &mut dyn ReaderHandler, session: &mut SessionState, out: &mut Output, name: &str) -> JobEnd {
     match select(handler, session, out, name) {
-        Ok(s) => ended(say(out, 211, &format!("{} {} {} {}", s.count, s.low, s.high, name))),
+        Ok(s) => answer(out, 211, &format!("{} {} {} {}", s.count, s.low, s.high, name)),
         Err(end) => end,
     }
 }
 
 fn list_group(
+    slot: &ReaderSlot,
     handler: &mut dyn ReaderHandler,
     session: &mut SessionState,
     out: &mut Output,
@@ -415,7 +513,7 @@ fn list_group(
         Some(n) => n.to_string(),
         None => match &session.group {
             Some(g) => g.clone(),
-            None => return ended(say(out, 412, "No newsgroup selected")),
+            None => return answer(out, 412, "No newsgroup selected"),
         },
     };
     // LISTGROUP selects its group, as GROUP does, and sets the current
@@ -431,49 +529,28 @@ fn list_group(
         Some(Target::Range(lo, Some(hi))) => (*lo, *hi),
         Some(_) => (0, MAX_ARTICLE_NUMBER),
     };
-    if !say(out, 211, &format!("{} {} {} {} list follows", status.count, status.low, status.high, name)) {
-        return JobEnd::Fatal;
-    }
-    let mut next = from.max(1);
-    let mut line = Vec::new();
-    while next <= to {
-        let page = match handler.article_numbers(next, to, PAGE) {
-            Ok(p) => p,
-            Err(e) => return mid_stream(&e, "LISTGROUP"),
-        };
-        let Some(&last) = page.last() else { break };
-        line.clear();
+    say(out, 211, &format!("{} {} {} {} list follows", status.count, status.low, status.high, name));
+    let mut next = Some(from.max(1)).filter(|n| *n <= to);
+    out.body = Listing::source(slot, "LISTGROUP", move |handler, lines| {
+        let Some(from) = next.take() else { return Ok(false) };
+        let page = handler.article_numbers(from, to, PAGE)?;
+        let Some(&last) = page.last() else { return Ok(false) };
         for n in &page {
-            line.extend_from_slice(n.to_string().as_bytes());
-            line.extend_from_slice(b"\r\n");
+            lines.extend_from_slice(n.to_string().as_bytes());
+            lines.extend_from_slice(b"\r\n");
         }
-        if !out.write(&line) {
-            return JobEnd::Fatal;
-        }
-        if last >= to || last == u32::MAX {
-            break;
-        }
-        next = last + 1;
-    }
-    ended(out.write(END))
-}
-
-fn mid_stream(error: &HandlerError, what: &str) -> JobEnd {
-    hopf_core::subsystem_log(
-        hopf_core::LogLevel::Error,
-        "hopf-nntp",
-        "nntp.handler.failed",
-        format!("{what} failed part-way: {error}"),
-    );
-    JobEnd::Fatal
+        next = (last < to && last != u32::MAX).then(|| last + 1);
+        Ok(next.is_some())
+    });
+    JobEnd::Continue
 }
 
 fn step(handler: &mut dyn ReaderHandler, session: &mut SessionState, out: &mut Output, forward: bool) -> JobEnd {
     if session.group.is_none() {
-        return ended(say(out, 412, "No newsgroup selected"));
+        return answer(out, 412, "No newsgroup selected");
     }
     let Some(current) = session.current else {
-        return ended(say(out, 420, "Current article number is invalid"));
+        return answer(out, 420, "Current article number is invalid");
     };
     let found = if forward {
         handler.next_article(current)
@@ -483,21 +560,21 @@ fn step(handler: &mut dyn ReaderHandler, session: &mut SessionState, out: &mut O
     let number = match found {
         Ok(Some(n)) => n,
         Ok(None) => {
-            return ended(if forward {
-                say(out, 421, "No next article in this group")
+            return if forward {
+                answer(out, 421, "No next article in this group")
             } else {
-                say(out, 422, "No previous article in this group")
-            })
+                answer(out, 422, "No previous article in this group")
+            }
         }
         Err(e) => return fault(out, &e, if forward { "NEXT" } else { "LAST" }),
     };
     match handler.locate_number(number) {
         Ok(Some(l)) => {
             session.current = Some(number);
-            ended(say(out, 223, &format!("{} {} Article found", l.number, l.message_id)))
+            answer(out, 223, &format!("{} {} Article found", l.number, l.message_id))
         }
         // The article went away between the two calls.
-        Ok(None) => ended(say(out, 420, "Current article number is invalid")),
+        Ok(None) => answer(out, 420, "Current article number is invalid"),
         Err(e) => fault(out, &e, "NEXT"),
     }
 }
@@ -515,27 +592,27 @@ fn find(
         Target::MessageId(id) => {
             return match handler.locate_message_id(id) {
                 Ok(Some(l)) => Ok(l),
-                Ok(None) => Err(ended(say(out, 430, "No article with that message-id"))),
+                Ok(None) => Err(answer(out, 430, "No article with that message-id")),
                 Err(e) => Err(fault(out, &e, "article lookup")),
             };
         }
         Target::Current => {
             if session.group.is_none() {
-                return Err(ended(say(out, 412, "No newsgroup selected")));
+                return Err(answer(out, 412, "No newsgroup selected"));
             }
             match session.current {
                 Some(n) => (n, false),
-                None => return Err(ended(say(out, 420, "Current article number is invalid"))),
+                None => return Err(answer(out, 420, "Current article number is invalid")),
             }
         }
         Target::Number(n) => {
             if session.group.is_none() {
-                return Err(ended(say(out, 412, "No newsgroup selected")));
+                return Err(answer(out, 412, "No newsgroup selected"));
             }
             (*n, true)
         }
         // The lexer does not make these for an article command.
-        Target::Range(..) => return Err(ended(say(out, 501, "Syntax error in command"))),
+        Target::Range(..) => return Err(answer(out, 501, "Syntax error in command")),
     };
     match handler.locate_number(number) {
         Ok(Some(l)) => {
@@ -544,8 +621,8 @@ fn find(
             }
             Ok(l)
         }
-        Ok(None) if by_number => Err(ended(say(out, 423, "No article with that number"))),
-        Ok(None) => Err(ended(say(out, 420, "Current article number is invalid"))),
+        Ok(None) if by_number => Err(answer(out, 423, "No article with that number")),
+        Ok(None) => Err(answer(out, 420, "Current article number is invalid")),
         Err(e) => Err(fault(out, &e, "article lookup")),
     }
 }
@@ -554,7 +631,7 @@ fn article(
     handler: &mut dyn ReaderHandler,
     session: &mut SessionState,
     out: &mut Output,
-    metrics: &NntpServerMetrics,
+    metrics: &Arc<NntpServerMetrics>,
     target: &Target,
     part: ArticlePart,
 ) -> JobEnd {
@@ -567,31 +644,19 @@ fn article(
         ArticlePart::Head => (221, "Headers follow"),
         ArticlePart::Body => (222, "Body follows"),
     };
-    if !say(out, code, &format!("{} {} {}", located.number, located.message_id, what)) {
-        return JobEnd::Fatal;
-    }
-    let mut stuffer = NntpDotStuffer::new(part);
-    let mut stuffed = Vec::new();
-    let read = handler.read_article(&located, &mut |chunk| {
-        stuffed.clear();
-        let wanted = stuffer.feed(chunk, &mut stuffed);
-        out.write(&stuffed) && wanted
-    });
-    if !out.alive() {
-        return JobEnd::Fatal;
-    }
-    if let Err(e) = read {
-        return mid_stream(&e, "article read");
-    }
-    stuffed.clear();
-    stuffer.finish(&mut stuffed);
-    metrics.articles_retrieved.fetch_add(1, Ordering::Relaxed);
-    ended(out.write(&stuffed))
+    let text = match handler.open_article(&located) {
+        Ok(text) => text,
+        Err(e) => return fault(out, &e, "article read"),
+    };
+    say(out, code, &format!("{} {} {}", located.number, located.message_id, what));
+    let stuffing = Stuffing { stuffer: NntpDotStuffer::new(part), metrics: Arc::clone(metrics) };
+    out.body = Some(Box::new(FeedReader::new(ArticleSource(text), stuffing)));
+    JobEnd::Continue
 }
 
 fn stat(handler: &mut dyn ReaderHandler, session: &mut SessionState, out: &mut Output, target: &Target) -> JobEnd {
     match find(handler, session, out, target) {
-        Ok(l) => ended(say(out, 223, &format!("{} {} Article exists", l.number, l.message_id))),
+        Ok(l) => answer(out, 223, &format!("{} {} Article exists", l.number, l.message_id)),
         Err(end) => end,
     }
 }
@@ -602,68 +667,54 @@ fn group_line(g: &NewsgroupInfo, out: &mut Vec<u8>) {
     reply::data_line(&format!("{} {} {} {}", g.name, g.high, g.low, g.posting.letter()), out);
 }
 
-fn list(handler: &mut dyn ReaderHandler, out: &mut Output, kind: &ListKind) -> JobEnd {
+fn list(slot: &ReaderSlot, out: &mut Output, kind: &ListKind) -> JobEnd {
     match kind {
         ListKind::OverviewFmt => {
-            let mut body = Vec::new();
+            say(out, 215, "Order of fields in overview database");
             for field in ["Subject:", "From:", "Date:", "Message-ID:", "References:", ":bytes", ":lines"] {
-                reply::data_line(field, &mut body);
+                reply::data_line(field, &mut out.head);
             }
-            body.extend_from_slice(END);
-            let ok = say(out, 215, "Order of fields in overview database") && out.write(&body);
-            ended(ok)
+            out.write(END);
         }
         ListKind::Active(w) | ListKind::Newsgroups(w) => {
             let wildmat = match w {
                 None => Wildmat::all(),
                 Some(text) => match Wildmat::parse(text) {
                     Some(w) => w,
-                    None => return ended(say(out, 501, "Syntax error in wildmat")),
+                    None => return answer(out, 501, "Syntax error in wildmat"),
                 },
             };
             let descriptions = matches!(kind, ListKind::Newsgroups(_));
-            if !say(out, 215, "List of newsgroups follows") {
-                return JobEnd::Fatal;
-            }
-            let mut line = Vec::new();
-            let result = handler.groups(&wildmat, !descriptions, &mut |g| {
-                line.clear();
-                if descriptions {
-                    reply::data_line(&format!("{}\t{}", g.name, g.description), &mut line);
-                } else {
-                    group_line(&g, &mut line);
+            say(out, 215, "List of newsgroups follows");
+            let mut cursor = 0;
+            out.body = Listing::source(slot, "LIST", move |handler, lines| {
+                let page = handler.groups(&wildmat, !descriptions, &mut cursor, GROUP_PAGE)?;
+                for g in &page {
+                    if descriptions {
+                        reply::data_line(&format!("{}\t{}", g.name, g.description), lines);
+                    } else {
+                        group_line(g, lines);
+                    }
                 }
-                out.write(&line)
+                Ok(!page.is_empty())
             });
-            if let Err(e) = result {
-                return mid_stream(&e, "LIST");
-            }
-            if !out.alive() {
-                return JobEnd::Fatal;
-            }
-            ended(out.write(END))
         }
     }
+    JobEnd::Continue
 }
 
-fn new_groups(handler: &mut dyn ReaderHandler, out: &mut Output, since: &NewGroupsSince) -> JobEnd {
+fn new_groups(slot: &ReaderSlot, out: &mut Output, since: &NewGroupsSince) -> JobEnd {
     let when = to_system_time(since, SystemTime::now());
-    if !say(out, 231, "List of new newsgroups follows") {
-        return JobEnd::Fatal;
-    }
-    let mut line = Vec::new();
-    let result = handler.new_groups(when, &mut |g| {
-        line.clear();
-        group_line(&g, &mut line);
-        out.write(&line)
+    say(out, 231, "List of new newsgroups follows");
+    let mut cursor = 0;
+    out.body = Listing::source(slot, "NEWGROUPS", move |handler, lines| {
+        let page = handler.new_groups(when, &mut cursor, GROUP_PAGE)?;
+        for g in &page {
+            group_line(g, lines);
+        }
+        Ok(!page.is_empty())
     });
-    if let Err(e) = result {
-        return mid_stream(&e, "NEWGROUPS");
-    }
-    if !out.alive() {
-        return JobEnd::Fatal;
-    }
-    ended(out.write(END))
+    JobEnd::Continue
 }
 
 /// The moment `since` names, taking its time to be UTC whether or not `GMT`
@@ -746,20 +797,20 @@ fn span(
         Target::MessageId(id) => {
             return match handler.locate_message_id(id) {
                 Ok(Some(l)) => Ok(Span::One(l)),
-                Ok(None) => Err(ended(say(out, 430, "No article with that message-id"))),
+                Ok(None) => Err(answer(out, 430, "No article with that message-id")),
                 Err(e) => Err(fault(out, &e, "article lookup")),
             };
         }
         Target::Current => {
             if session.group.is_none() {
-                return Err(ended(say(out, 412, "No newsgroup selected")));
+                return Err(answer(out, 412, "No newsgroup selected"));
             }
             let Some(n) = session.current else {
-                return Err(ended(say(out, 420, "Current article number is invalid")));
+                return Err(answer(out, 420, "Current article number is invalid"));
             };
             return match handler.locate_number(n) {
                 Ok(Some(l)) => Ok(Span::One(l)),
-                Ok(None) => Err(ended(say(out, 420, "Current article number is invalid"))),
+                Ok(None) => Err(answer(out, 420, "Current article number is invalid")),
                 Err(e) => Err(fault(out, &e, "article lookup")),
             };
         }
@@ -768,73 +819,85 @@ fn span(
         Target::Range(lo, Some(hi)) => (*lo, *hi),
     };
     if session.group.is_none() {
-        return Err(ended(say(out, 412, "No newsgroup selected")));
+        return Err(answer(out, 412, "No newsgroup selected"));
     }
     if to < from {
-        return Err(ended(say(out, 423, "No articles in that range")));
+        return Err(answer(out, 423, "No articles in that range"));
     }
     match handler.article_numbers(from, to, PAGE) {
-        Ok(first) if first.is_empty() => Err(ended(say(out, 423, "No articles in that range"))),
+        Ok(first) if first.is_empty() => Err(answer(out, 423, "No articles in that range")),
         Ok(first) => Ok(Span::Numbers { to, first }),
         Err(e) => Err(fault(out, &e, "article numbers")),
     }
 }
 
-/// Calls `each` for every article of `span`, stopping when it says to.
-fn each_article(
-    handler: &mut dyn ReaderHandler,
-    span: Span,
-    mut each: impl FnMut(&mut dyn ReaderHandler, &Located) -> Result<bool, HandlerError>,
-) -> Result<(), HandlerError> {
-    match span {
-        Span::One(l) => {
-            each(handler, &l)?;
-        }
-        Span::Numbers { to, first, .. } => {
-            let mut page = first;
-            loop {
-                let Some(&last) = page.last() else { break };
-                for &n in &page {
-                    // An article that has gone since the numbers were listed
-                    // is left out.
-                    if let Some(l) = handler.locate_number(n)? {
-                        if !each(handler, &l)? {
-                            return Ok(());
-                        }
-                    }
-                }
-                if last >= to || last == u32::MAX {
-                    break;
-                }
-                page = handler.article_numbers(last + 1, to, PAGE)?;
-            }
-        }
-    }
-    Ok(())
+/// The articles of a [`Span`] still to be listed.
+struct Articles {
+    one: Option<Located>,
+    page: Vec<u32>,
+    at: usize,
+    to: u32,
 }
 
-fn over(handler: &mut dyn ReaderHandler, session: &mut SessionState, out: &mut Output, target: &Target) -> JobEnd {
+impl Articles {
+    fn new(span: Span) -> Self {
+        match span {
+            Span::One(l) => Self { one: Some(l), page: Vec::new(), at: 0, to: 0 },
+            Span::Numbers { to, first } => Self { one: None, page: first, at: 0, to },
+        }
+    }
+
+    /// Adds the line `each` makes for every article to `lines` until there is
+    /// enough of them, and says whether there are more articles.
+    fn lines(
+        &mut self,
+        handler: &mut dyn ReaderHandler,
+        lines: &mut Vec<u8>,
+        mut each: impl FnMut(&mut dyn ReaderHandler, &Located, &mut Vec<u8>) -> Result<(), HandlerError>,
+    ) -> Result<bool, HandlerError> {
+        if let Some(l) = self.one.take() {
+            each(handler, &l, lines)?;
+            return Ok(false);
+        }
+        while lines.len() < LINES {
+            let Some(&n) = self.page.get(self.at) else {
+                let Some(&last) = self.page.last() else { return Ok(false) };
+                if last >= self.to || last == u32::MAX {
+                    return Ok(false);
+                }
+                self.page = handler.article_numbers(last + 1, self.to, PAGE)?;
+                self.at = 0;
+                if self.page.is_empty() {
+                    return Ok(false);
+                }
+                continue;
+            };
+            self.at += 1;
+            // An article that has gone since the numbers were listed is left
+            // out.
+            if let Some(l) = handler.locate_number(n)? {
+                each(handler, &l, lines)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn over(slot: &ReaderSlot, handler: &mut dyn ReaderHandler, session: &mut SessionState, out: &mut Output, target: &Target) -> JobEnd {
     let span = match span(handler, session, out, target) {
         Ok(s) => s,
         Err(end) => return end,
     };
-    if !say(out, 224, "Overview information follows") {
-        return JobEnd::Fatal;
-    }
-    let mut line = Vec::new();
-    let result = each_article(handler, span, |h, article| {
-        let record = h.overview(article)?;
-        line.clear();
-        reply::data_line(&overview_line(&record), &mut line);
-        Ok(out.write(&line))
+    say(out, 224, "Overview information follows");
+    let mut articles = Articles::new(span);
+    out.body = Listing::source(slot, "OVER", move |handler, lines| {
+        articles.lines(handler, lines, |h, article, lines| {
+            let record = h.overview(article)?;
+            reply::data_line(&overview_line(&record), lines);
+            Ok(())
+        })
     });
-    if let Err(e) = result {
-        return mid_stream(&e, "OVER");
-    }
-    if !out.alive() {
-        return JobEnd::Fatal;
-    }
-    ended(out.write(END))
+    JobEnd::Continue
 }
 
 /// The fields of one `OVER` line, tab separated. Tabs and line ends in a
@@ -857,6 +920,7 @@ fn overview_line(r: &OverviewRecord) -> String {
 }
 
 fn hdr(
+    slot: &ReaderSlot,
     handler: &mut dyn ReaderHandler,
     session: &mut SessionState,
     out: &mut Output,
@@ -873,39 +937,32 @@ fn hdr(
     let which = match lower.as_str() {
         ":bytes" => Which::Bytes,
         ":lines" => Which::Lines,
-        s if s.starts_with(':') => return ended(say(out, 503, "Feature not supported")),
+        s if s.starts_with(':') => return answer(out, 503, "Feature not supported"),
         // A header name has no colon (RFC 3977 section 8.5.2).
-        s if s.contains(':') => return ended(say(out, 501, "Syntax error in command")),
+        s if s.contains(':') => return answer(out, 501, "Syntax error in command"),
         _ => Which::Header,
     };
     let span = match span(handler, session, out, target) {
         Ok(s) => s,
         Err(end) => return end,
     };
-    if !say(out, 225, "Headers follow") {
-        return JobEnd::Fatal;
-    }
-    let names: Vec<&str> = if which == Which::Header { vec![lower.as_str()] } else { Vec::new() };
-    let mut line = Vec::new();
-    let result = each_article(handler, span, |h, article| {
-        let summary = h.summarise(article, &names)?;
-        let value = match which {
-            Which::Header => summary.fields.into_iter().next().flatten().unwrap_or_default(),
-            Which::Bytes => summary.bytes.to_string(),
-            Which::Lines => summary.lines.to_string(),
-        };
-        let value: String = value.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).collect();
-        line.clear();
-        reply::data_line(&format!("{} {}", article.number, value), &mut line);
-        Ok(out.write(&line))
+    say(out, 225, "Headers follow");
+    let mut articles = Articles::new(span);
+    out.body = Listing::source(slot, "HDR", move |handler, lines| {
+        articles.lines(handler, lines, |h, article, lines| {
+            let names: &[&str] = if which == Which::Header { &[lower.as_str()] } else { &[] };
+            let summary = h.summarise(article, names)?;
+            let value = match which {
+                Which::Header => summary.fields.into_iter().next().flatten().unwrap_or_default(),
+                Which::Bytes => summary.bytes.to_string(),
+                Which::Lines => summary.lines.to_string(),
+            };
+            let value: String = value.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).collect();
+            reply::data_line(&format!("{} {}", article.number, value), lines);
+            Ok(())
+        })
     });
-    if let Err(e) = result {
-        return mid_stream(&e, "HDR");
-    }
-    if !out.alive() {
-        return JobEnd::Fatal;
-    }
-    ended(out.write(END))
+    JobEnd::Continue
 }
 
 #[cfg(test)]

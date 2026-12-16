@@ -6,39 +6,38 @@
 //! Commands are read one at a time from the connection's ring, and the bytes
 //! after a command stay there until it has been answered, so a client may
 //! pipeline and the answers come in order. A command that needs the news runs
-//! on the storage pool and writes its answer into a bounded pipe, which the
-//! reactor empties as the connection drains (see [`crate::server::pipe`]).
+//! on the storage pool. An article or a listing is then read from a source a
+//! block at a time as the connection has room
+//! ([`StorageExecutor::send_from`](hopf_core::StorageExecutor::send_from)), so
+//! a client that reads slowly holds no thread. One that stops reading for
+//! longer than the stall limit is closed.
 
 use std::cell::Cell;
+use std::io::{self, Read};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use hopf_core::{ConnHandle, Endpoint, ProtocolHandler, Runtime, StorageError};
+use hopf_core::{ConnHandle, Endpoint, ProtocolHandler, Runtime, StorageError, TimerHandle};
 use hopf_otel::{ExportHandle, NntpServerMetrics as OtelNntpMetrics, RequestTimer, Span, SpanKind, Trace};
 
 use crate::server::codec::{NntpCommand, NntpServerLexer, MAX_COMMAND_LINE};
-use crate::server::commands::{self, civil_from_days, JobEnd, SessionState};
+use crate::server::commands::{self, civil_from_days, JobEnd, Output, ReaderSlot, SessionState};
 use crate::server::ingress::NntpDotUnstuffer;
 use crate::server::handler::{
     ClientConnected, ConnectedState, NntpConnectionMetadata, ReaderHandler,
 };
 use crate::server::metrics::NntpServerMetrics;
-use crate::server::pipe::{Pipe, Poll};
 use crate::server::reply;
 use crate::server::service::NntpConfig;
 
 #[cfg(test)]
 mod tests;
 
-/// The most a batch handed to the connection holds, so that what is queued
-/// in the connection's own buffer stays small.
-const BATCH: usize = 64 * 1024;
-
 /// What the connection's jobs share.
 struct Shared {
-    reader: Mutex<Option<Box<dyn ReaderHandler>>>,
+    reader: ReaderSlot,
     session: Mutex<SessionState>,
     post: commands::PostSlot,
     auth: Mutex<commands::AuthState>,
@@ -69,17 +68,59 @@ enum JobKind {
     AuthSasl(commands::SaslStep),
 }
 
-/// A command running on the storage pool.
+/// A command being answered.
 struct Job {
-    pipe: Pipe,
-    /// How the command ended, set by the job itself before it finishes.
-    end: Arc<Mutex<Option<JobEnd>>>,
+    /// How the command ended and what it said, set by the storage job.
+    outcome: Arc<Mutex<Option<(JobEnd, Output)>>>,
     /// The storage pool refused the job or it panicked.
     failed: Arc<AtomicBool>,
-    /// Has any of the answer been given to the connection?
-    sent_any: bool,
+    /// Where the answer has got to.
+    state: JobState,
     /// What is being measured, for the commands that move an article.
     article: Option<ArticleTelemetry>,
+}
+
+enum JobState {
+    /// The storage job has not finished.
+    Running,
+    /// A short answer is queued: the next command waits until it has gone.
+    Draining(JobEnd),
+    /// The rest of the answer is being read and sent as there is room.
+    Sending(Sending),
+}
+
+/// An answer on its way out, a block at a time.
+struct Sending {
+    end: JobEnd,
+    /// How it finished, once it has.
+    sent: Arc<Mutex<Option<io::Result<u64>>>>,
+    /// Octets read from the source so far: it is read only when there is room.
+    read: Arc<AtomicU64>,
+    /// What `read` was when the stall timer was last set.
+    seen: u64,
+    /// The stall timer has fired.
+    check: Arc<AtomicBool>,
+    timer: TimerHandle,
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.timer.cancel();
+    }
+}
+
+/// Counts what is read, which tells whether a client is still taking it.
+struct Counted<R> {
+    inner: R,
+    read: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
 }
 
 /// Timing and a span for the retrieval or posting of one article.
@@ -174,7 +215,7 @@ impl NntpControlHandler {
         Self {
             client: Some(client),
             shared: Arc::new(Shared {
-                reader: Mutex::new(None),
+                reader: Arc::new(Mutex::new(None)),
                 session: Mutex::new(SessionState::default()),
                 post: commands::PostSlot::new(),
                 auth: Mutex::new(commands::AuthState::default()),
@@ -541,20 +582,13 @@ impl NntpControlHandler {
 
     fn start_job(&mut self, ep: &mut dyn Endpoint, kind: JobKind) {
         let handle = ep.handle();
-        let pipe = Pipe::new();
-        let wake: Arc<dyn Fn() + Send + Sync> = {
-            let handle = handle.clone();
-            Arc::new(move || handle.with_endpoint(|ep| ep.poke_handler()))
-        };
-        let out = pipe.output(self.config.write_stall_timeout, Arc::clone(&wake));
-        let end = Arc::new(Mutex::new(None));
+        let outcome = Arc::new(Mutex::new(None));
         let failed = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&self.shared);
         let metrics = Arc::clone(&self.metrics);
         let credentials = self.config.credentials.clone();
-        let job_end = Arc::clone(&end);
+        let job_outcome = Arc::clone(&outcome);
         let job_failed = Arc::clone(&failed);
-        let job_pipe = pipe.clone();
         let article = match &kind {
             JobKind::Command(NntpCommand::Article(_) | NntpCommand::Head(_) | NntpCommand::Body(_)) => {
                 self.begin_article_telemetry("retrieved")
@@ -573,7 +607,7 @@ impl NntpControlHandler {
         self.runtime.storage().submit_on(
             handle.clone(),
             move || {
-                let mut out = out;
+                let mut out = Output::default();
                 let result = match kind {
                     JobKind::PostWrite(piece) => commands::post_write(&shared.post, &piece),
                     JobKind::PostTooLarge => commands::post_too_large(&shared.post),
@@ -586,108 +620,156 @@ impl NntpControlHandler {
                         (Some(store), Some(r)) => commands::auth_sasl(r.as_mut(), store, &shared.auth, step, &mut out),
                         _ => JobEnd::Fatal,
                     },
-                    JobKind::Command(command) => {
-                        let mut reader = shared.reader.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut session = shared.session.lock().unwrap_or_else(|e| e.into_inner());
-                        match (reader.as_mut(), command) {
-                            (Some(r), NntpCommand::Post) => commands::post_begin(r.as_mut(), &shared.post, &mut out),
-                            (Some(r), command) => commands::run(&command, r.as_mut(), &mut session, &mut out, &metrics),
-                            (None, _) => JobEnd::Fatal,
+                    JobKind::Command(NntpCommand::Post) => {
+                        match shared.reader.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            Some(r) => commands::post_begin(r.as_mut(), &shared.post, &mut out),
+                            None => JobEnd::Fatal,
                         }
                     }
+                    JobKind::Command(command) => {
+                        let mut session = shared.session.lock().unwrap_or_else(|e| e.into_inner());
+                        commands::run(&command, &shared.reader, &mut session, &mut out, &metrics)
+                    }
                 };
-                *job_end.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-                out.finish();
+                *job_outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some((result, out));
                 Ok(())
             },
             move |result: Result<(), StorageError>| {
                 if result.is_err() {
                     job_failed.store(true, Ordering::Relaxed);
-                    job_pipe.mark_done();
                 }
                 handle.with_endpoint(|ep| ep.poke_handler());
             },
         );
-        self.job = Some(Job { pipe, end, failed, sent_any: false, article });
+        self.job = Some(Job { outcome, failed, state: JobState::Running, article });
     }
 
-    /// Hands the connection what the running job has produced, as the
-    /// connection can take it, and finishes the job when it is all sent.
+    /// Takes the job as far as it can go now.
     fn pump(&mut self, ep: &mut dyn Endpoint) {
-        loop {
-            let Some(job) = self.job.as_mut() else { return };
-            if job.pipe.stalled() {
-                hopf_core::subsystem_log(
-                    hopf_core::LogLevel::Warn,
-                    "hopf-nntp",
-                    "nntp.write.stalled",
-                    "closing a connection that stopped reading a response".to_string(),
-                );
-                self.job = None;
-                self.close(ep);
-                return;
-            }
-            if self.write_pending.load(Ordering::Relaxed) {
-                return;
-            }
-            match job.pipe.poll(BATCH) {
-                Poll::Data(chunks) => {
-                    job.sent_any = true;
-                    for chunk in &chunks {
-                        self.bytes_sent.set(self.bytes_sent.get() + chunk.len() as u64);
-                        ep.send(chunk);
+        let Some(job) = self.job.as_mut() else { return };
+        match &mut job.state {
+            JobState::Running => {
+                let outcome = job.outcome.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match outcome {
+                    Some((end, out)) => self.begin_answer(ep, end, out),
+                    None => {
+                        if job.failed.load(Ordering::Relaxed) {
+                            self.job_failed(ep);
+                        }
                     }
-                    self.write_pending.store(true, Ordering::Relaxed);
-                    let flag = Arc::clone(&self.write_pending);
-                    ep.on_write_ready(Some(Box::new(move |ep| {
-                        flag.store(false, Ordering::Relaxed);
-                        ep.poke_handler();
-                    })));
+                }
+            }
+            JobState::Draining(end) => {
+                let end = *end;
+                if !self.write_pending.load(Ordering::Relaxed) {
+                    self.finish_job(ep, end, false);
+                }
+            }
+            JobState::Sending(sending) => {
+                let sent = sending.sent.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(result) = sent {
+                    let end = sending.end;
+                    match result {
+                        Ok(n) => {
+                            self.bytes_sent.set(self.bytes_sent.get() + n);
+                            self.finish_job(ep, end, false);
+                        }
+                        // The answer has begun and cannot be finished.
+                        Err(_) => self.finish_job(ep, JobEnd::Fatal, true),
+                    }
                     return;
                 }
-                Poll::Empty { done: false } => return,
-                Poll::Empty { done: true } => {
-                    self.finish_job(ep);
+                if !sending.check.swap(false, Ordering::Relaxed) {
                     return;
                 }
+                let read = sending.read.load(Ordering::Relaxed);
+                if read == sending.seen {
+                    hopf_core::subsystem_log(
+                        hopf_core::LogLevel::Warn,
+                        "hopf-nntp",
+                        "nntp.write.stalled",
+                        "closing a connection that stopped reading a response".to_string(),
+                    );
+                    self.job = None;
+                    self.close(ep);
+                    return;
+                }
+                sending.seen = read;
+                sending.timer = stall_timer(ep, self.config.write_stall_timeout, &sending.check);
             }
         }
     }
 
-    fn finish_job(&mut self, ep: &mut dyn Endpoint) {
-        let Some(mut job) = self.job.take() else { return };
-        let end = *job.end.lock().unwrap_or_else(|e| e.into_inner());
-        let broken = job.failed.load(Ordering::Relaxed) || end.is_none() || end == Some(JobEnd::Fatal);
-        if let Some(telemetry) = job.article.take() {
-            self.finish_article_telemetry(telemetry, broken);
-        }
-        if job.failed.load(Ordering::Relaxed) || end.is_none() {
-            hopf_core::subsystem_log(
-                hopf_core::LogLevel::Error,
-                "hopf-nntp",
-                "nntp.job.failed",
-                "a command could not be run".to_string(),
-            );
-            if job.sent_any {
-                self.close(ep);
-            } else {
-                self.say(ep, 403, "Internal fault or problem preventing action being taken");
-                ep.resume_read();
-            }
+    /// Sends what the storage job said, and arranges for the rest of it.
+    fn begin_answer(&mut self, ep: &mut dyn Endpoint, end: JobEnd, out: Output) {
+        let Output { head, body } = out;
+        if end == JobEnd::Fatal || (head.is_empty() && body.is_none()) {
+            self.finish_job(ep, end, false);
             return;
         }
-        if end == Some(JobEnd::Fatal) {
+        if !head.is_empty() {
+            self.send(ep, &head);
+        }
+        let Some(body) = body else {
+            self.write_pending.store(true, Ordering::Relaxed);
+            let flag = Arc::clone(&self.write_pending);
+            ep.on_write_ready(Some(Box::new(move |ep| {
+                flag.store(false, Ordering::Relaxed);
+                ep.poke_handler();
+            })));
+            if let Some(job) = self.job.as_mut() {
+                job.state = JobState::Draining(end);
+            }
+            return;
+        };
+        let sent = Arc::new(Mutex::new(None));
+        let read = Arc::new(AtomicU64::new(0));
+        let check = Arc::new(AtomicBool::new(false));
+        let timer = stall_timer(ep, self.config.write_stall_timeout, &check);
+        let done = Arc::clone(&sent);
+        let source = Counted { inner: body, read: Arc::clone(&read) };
+        self.runtime.storage().send_from(ep, source, move |ep, result| {
+            *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            ep.poke_handler();
+        });
+        if let Some(job) = self.job.as_mut() {
+            job.state = JobState::Sending(Sending { end, sent, read, seen: 0, check, timer });
+        }
+    }
+
+    /// The storage job could not be run: nothing of its answer exists.
+    fn job_failed(&mut self, ep: &mut dyn Endpoint) {
+        let Some(mut job) = self.job.take() else { return };
+        if let Some(telemetry) = job.article.take() {
+            self.finish_article_telemetry(telemetry, true);
+        }
+        hopf_core::subsystem_log(
+            hopf_core::LogLevel::Error,
+            "hopf-nntp",
+            "nntp.job.failed",
+            "a command could not be run".to_string(),
+        );
+        self.say(ep, 403, "Internal fault or problem preventing action being taken");
+        ep.resume_read();
+    }
+
+    fn finish_job(&mut self, ep: &mut dyn Endpoint, end: JobEnd, broken: bool) {
+        let Some(mut job) = self.job.take() else { return };
+        if let Some(telemetry) = job.article.take() {
+            self.finish_article_telemetry(telemetry, broken || end == JobEnd::Fatal);
+        }
+        if end == JobEnd::Fatal {
             self.close(ep);
             return;
         }
         match end {
-            Some(JobEnd::AuthOk) => {
+            JobEnd::AuthOk => {
                 NntpServerMetrics::add(&self.metrics.auth_ok, 1);
                 if let (Some(m), Some(mech)) = (&self.otel_metrics, self.auth_attempt.take()) {
                     m.auth(&mech, true);
                 }
             }
-            Some(JobEnd::AuthFailed) => {
+            JobEnd::AuthFailed => {
                 NntpServerMetrics::add(&self.metrics.auth_fail, 1);
                 if let (Some(m), Some(mech)) = (&self.otel_metrics, self.auth_attempt.take()) {
                     m.auth(&mech, false);
@@ -700,10 +782,10 @@ impl NntpControlHandler {
                     return;
                 }
             }
-            Some(JobEnd::SaslContinue) => self.lexer.expect_sasl_response(),
+            JobEnd::SaslContinue => self.lexer.expect_sasl_response(),
             _ => {}
         }
-        if end == Some(JobEnd::PostData) {
+        if end == JobEnd::PostData {
             self.post = Some(PostData {
                 unstuffer: NntpDotUnstuffer::new(),
                 bytes: 0,
@@ -762,6 +844,19 @@ impl NntpControlHandler {
             |_: Result<(), StorageError>| {},
         );
     }
+}
+
+/// Sets `check` and wakes the handler once `after` has passed.
+fn stall_timer(ep: &mut dyn Endpoint, after: std::time::Duration, check: &Arc<AtomicBool>) -> TimerHandle {
+    let check = Arc::clone(check);
+    let handle = ep.handle();
+    ep.schedule_timer(
+        after,
+        Box::new(move || {
+            check.store(true, Ordering::Relaxed);
+            handle.with_endpoint(|ep| ep.poke_handler());
+        }),
+    )
 }
 
 /// `yyyymmddhhmmss` for a time given in seconds since the epoch.
@@ -833,9 +928,8 @@ impl ProtocolHandler for NntpControlHandler {
 
     fn disconnected(&mut self, _ep: &mut dyn Endpoint) {
         self.closed = true;
-        if let Some(job) = &self.job {
-            job.pipe.close_consumer();
-        }
+        // What was still to be sent is let go of with the job.
+        self.job = None;
         if let Some(mut client) = self.client.take() {
             client.disconnected();
         }

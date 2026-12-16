@@ -9,12 +9,13 @@
 //! the articles in them, and where a post goes.
 //!
 //! Every method of a [`ReaderHandler`] may block, and runs on the runtime's
-//! storage pool, never on a reactor thread. Articles and listings are given
-//! to the server a piece at a time, through callbacks that say whether the
-//! server wants more, so that a handler never holds an article or a listing
-//! whole and a slow client slows the reading rather than filling memory.
+//! storage pool, never on a reactor thread. The server asks for articles and
+//! listings a piece at a time, as the client takes them, so that neither an
+//! article nor a listing is ever held whole and a client that reads slowly
+//! holds no thread while it does.
 
 use std::fmt;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::time::SystemTime;
 
@@ -154,7 +155,7 @@ pub struct Located {
     /// has none.
     pub message_id: String,
     /// A handle of the handler's own: where the article is, for
-    /// [`ReaderHandler::read_article`] to find it again.
+    /// [`ReaderHandler::open_article`] to find it again.
     pub token: u64,
 }
 
@@ -197,28 +198,30 @@ pub trait ReaderHandler: Send {
     /// selected group or any other.
     fn locate_message_id(&mut self, id: &str) -> HandlerResult<Option<Located>>;
 
-    /// Gives the octets of `article`, headers, an empty line and body, to
-    /// `sink` in pieces of any size and in order, until it returns false or
-    /// the article ends. Line ends may be CRLF or bare LF: the server makes
-    /// them CRLF.
-    fn read_article(&mut self, article: &Located, sink: &mut dyn FnMut(&[u8]) -> bool) -> HandlerResult<()>;
+    /// Opens `article` for reading: its octets are the headers, an empty line
+    /// and the body. Line ends may be CRLF or bare LF: the server makes them
+    /// CRLF. The reader is read on storage threads, a block at a time as the
+    /// client takes the article, so it must not borrow from the handler.
+    fn open_article(&mut self, article: &Located) -> HandlerResult<Box<dyn Read + Send>>;
 
-    /// The groups whose names `wanted` accepts, to `sink`, until it returns
-    /// false. When `counts` is false the listing is for descriptions only,
-    /// and `high` and `low` may be left 0, which spares a handler the cost
-    /// of finding them.
+    /// Up to `limit` of the groups whose names `wanted` accepts, carrying on
+    /// from `cursor`, which is 0 to begin and is moved past what has been
+    /// looked at. An empty answer means there are no more. When `counts` is
+    /// false the listing is for descriptions only, and `high` and `low` may
+    /// be left 0, which spares a handler the cost of finding them.
     fn groups(
         &mut self,
         wanted: &Wildmat,
         counts: bool,
-        sink: &mut dyn FnMut(NewsgroupInfo) -> bool,
-    ) -> HandlerResult<()>;
+        cursor: &mut usize,
+        limit: usize,
+    ) -> HandlerResult<Vec<NewsgroupInfo>>;
 
-    /// The groups created since `since`, to `sink`. A handler that does not
-    /// know when groups were created lists none.
-    fn new_groups(&mut self, since: SystemTime, sink: &mut dyn FnMut(NewsgroupInfo) -> bool) -> HandlerResult<()> {
-        let _ = (since, sink);
-        Ok(())
+    /// The groups created since `since`, paged as [`Self::groups`] is. A
+    /// handler that does not know when groups were created lists none.
+    fn new_groups(&mut self, since: SystemTime, cursor: &mut usize, limit: usize) -> HandlerResult<Vec<NewsgroupInfo>> {
+        let _ = (since, cursor, limit);
+        Ok(Vec::new())
     }
 
     /// The article after `number` in the selected group, if any.
@@ -250,10 +253,18 @@ pub trait ReaderHandler: Send {
     /// that has these in an index should answer from there instead.
     fn summarise(&mut self, article: &Located, names: &[&str]) -> HandlerResult<ArticleSummary> {
         let mut scanner = ArticleScanner::new(names);
-        self.read_article(article, &mut |chunk| {
-            scanner.feed(chunk);
-            true
-        })?;
+        let mut reader = self.open_article(article)?;
+        let mut block = vec![0; 16 * 1024];
+        loop {
+            match reader.read(&mut block) {
+                Ok(0) => break,
+                Ok(n) => {
+                    scanner.feed(&block[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(HandlerError::Failed(e.to_string())),
+            }
+        }
         Ok(scanner.finish())
     }
 
