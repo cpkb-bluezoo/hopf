@@ -85,6 +85,7 @@
 <li><a href="#sasl">SASL handshake</a></li>
 <li><a href="#sessions-and-links">Sessions and links</a></li>
 <li><a href="#client">Client</a></li>
+<li><a href="#sending">Sending at the broker's pace</a></li>
 <li><a href="#messages">Messages</a></li>
 <li><a href="#examples">Examples</a></li>
 <li><a href="#limitations">Limitations</a></li>
@@ -98,8 +99,8 @@
 <tr><td>Role</td><td>Client only</td></tr>
 <tr><td>Auth</td><td>SASL <code>PLAIN</code> (when credentials are configured) or <code>ANONYMOUS</code>, auto-negotiated against what the peer advertises</td></tr>
 <tr><td>Sessions / links</td><td>Multiple sessions per connection, multiple sender/receiver links per session</td></tr>
-<tr><td>Flow control</td><td>Session-level incoming/outgoing window; per-link credit</td></tr>
-<tr><td>Send</td><td><code>transfer</code> with header/properties/application-properties/data, auto-split across frames for messages larger than the negotiated max frame size</td></tr>
+<tr><td>Flow control</td><td>Session-level windows, per-link credit, and the connection's own backpressure</td></tr>
+<tr><td>Send</td><td><code>transfer</code> with header/properties/application-properties/data, split to the peer's max frame size and sent as there is room, without copying the body; a body may be given a part at a time</td></tr>
 <tr><td>Receive</td><td>Streamed to the application as <code>transfer</code> frames arrive, not buffered whole</td></tr>
 <tr><td>Settlement</td><td>accept / reject / release / modify; outcome notifications for sent messages</td></tr>
 <tr><td>TLS</td><td>AMQPS via implicit TLS on dial</td></tr>
@@ -129,8 +130,32 @@
 <pre class="text"><code>Amqp1Client::new("127.0.0.1", 5672)
     .credentials("guest", "guest")
     .connect(&amp;rt, Arc::new(Factory))?;</code></pre>
-<p>On <code>on_connection_open</code>, begin a session; on <code>on_session_begin</code>, attach a sender and/or receiver; on <code>on_link_attached</code> for a receiver, call <code>add_credit</code> before expecting deliveries; on <code>on_credit</code> for a sender, <code>send</code> is safe to call.</p>
+<p>On <code>on_connection_open</code>, begin a session; on <code>on_session_begin</code>, attach a sender and/or receiver; on <code>on_link_attached</code> for a receiver, call <code>add_credit</code> before expecting deliveries; on <code>on_credit</code> for a sender, there is credit to <code>send</code> with.</p>
 <p>Builder options: <code>from_addr(addr)</code> and <code>from_unix_path(path)</code> skip DNS; <code>container_id(..)</code> (default generated per client), <code>hostname(..)</code> (the <code>open</code> hostname), <code>max_frame_size(n)</code>, <code>timeouts(Amqp1ClientTimeouts)</code> (dns=5s, connect=10s, handshake=10s), <code>implicit_tls(connector, name)</code> and <code>resolver(..)</code>.</p>
+
+      <h2 id="sending">Sending at the broker's pace</h2>
+<p>A message is sent a <code>transfer</code> frame at a time, only while the connection has room and the broker's session window holds another frame. Each link has its own queue, and the links take turns. Three methods let a producer keep pace:</p>
+<ul>
+<li><code>write_room(handle)</code> - how many bytes of message the link can take now: <code>0</code> while an earlier message is still being sent, while the session window is full, or when a new message would have no link-credit</li>
+<li><code>on_writable(handle)</code> - ask to have <code>Amqp1ClientDriver::on_writable</code> called once there is room</li>
+<li><code>send(..)</code> with a whole body, or <code>send_start(..)</code> and then <code>send_body(handle, &amp;mut data)</code>, which takes from the front of <code>data</code> what there is room for and leaves the rest</li>
+</ul>
+<p>A producer of many messages sends while there is room, then asks to be called again:</p>
+<pre><code>fn produce(&amp;mut self, control: &amp;mut dyn Amqp1ClientControl, handle: u32) {
+    while control.write_room(handle) &gt; 0 {
+        let Some(body) = self.pending.pop_front() else { return };
+        let _ = control.send(handle, &amp;self.tag(), None, None, &amp;[], body, true);
+    }
+    control.on_writable(handle);
+}</code></pre>
+<p>Call it from both <code>on_credit</code> and <code>on_writable</code>. A large body need not be in memory at once:</p>
+<pre><code>control.send_start(handle, b"tag", None, None, &amp;[], file_length, false)?;
+// then, and again from on_writable:
+control.send_body(handle, &amp;mut self.chunk);   // what is left in chunk has not been taken
+if self.chunk.is_empty() {
+    // read the next chunk of the file
+}</code></pre>
+<p><code>send</code> does not refuse a message for want of room: it holds the body until it can go, so a producer that ignores <code>write_room</code> is bounded only by the link-credit the broker grants. <code>detach_link</code>, <code>end_session</code> and <code>close</code> wait for the messages given to <code>send</code> to go first. A body started with <code>send_start</code> and not finished is abandoned by them, along with what was to follow it on the link.</p>
 
       <h2 id="messages">Messages</h2>
 <p><code>MessageHeader</code> (durability, priority, TTL, …) and <code>MessageProperties</code> (content-type, message-id, correlation-id, …) are list-based sections; <code>application-properties</code>, <code>delivery-annotations</code>, and <code>message-annotations</code> are bare maps, encoded/decoded as such (not wrapped in a list). <code>delivery-annotations</code>, <code>message-annotations</code>, and <code>footer</code> sections are decoded by the codec's <code>MessageParser</code> but not passed to <code>Amqp1ClientDriver</code>, and are not offered on the send side.</p>
@@ -142,6 +167,7 @@ cargo test -p hopf-amqp1 --features integration</code></pre>
 
       <h2 id="limitations">Limitations</h2>
 <ul>
+<li>A message body is at most 4 GiB - 1 bytes (one <code>data</code> section)</li>
 <li>No automatic reconnection (unlike <code>hopf-amqp</code>'s <code>AmqpRecoveringClient</code>)</li>
 <li>No heartbeat send, and no enforcement of a peer's advertised <code>idle-time-out</code>; advertises no requirement of its own. Fine for short-lived or steadily-busy connections; a long-idle connection against a broker with a strict idle timeout could be dropped</li>
 <li><code>delivery-annotations</code>, <code>message-annotations</code>, and <code>footer</code> message sections are not delivered to the driver, and not offered on the send side</li>

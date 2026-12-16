@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hopf_core::{Runtime, RuntimeConfig};
+use hopf_core::{Bytes, Runtime, RuntimeConfig};
 
 use crate::codec::message::{MessageHandler, MessageHeader, MessageParser, MessageProperties};
 use crate::codec::sasl::outcome_code;
@@ -415,7 +415,7 @@ impl Amqp1ClientDriver for Driver {
         }
         let header = MessageHeader { durable: true, ..Default::default() };
         let properties = MessageProperties { content_type: Some("text/plain".into()), ..Default::default() };
-        let result = control.send(handle, b"tag-1", Some(&header), Some(&properties), &[], b"hello from client", false);
+        let result = control.send(handle, b"tag-1", Some(&header), Some(&properties), &[], Bytes::from_static(b"hello from client"), false);
         self.state.lock().unwrap().sent_ok = result.is_ok();
     }
 

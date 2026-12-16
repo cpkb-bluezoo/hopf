@@ -12,7 +12,7 @@ use std::io;
 use std::time::Duration;
 
 use hopf_auth::{create_client, SaslClient, SaslClientStep, SaslMechanism};
-use hopf_core::{Endpoint, ProtocolHandler, SecurityInfo, TimerHandle};
+use hopf_core::{Bytes, Endpoint, ProtocolHandler, SecurityInfo, TimerHandle};
 
 use crate::codec::message::{data_section_header, MessageHandler, MessageHeader, MessageProperties};
 use crate::codec::{
@@ -26,6 +26,7 @@ use crate::codec::performative::decode_performative;
 
 use super::error::Amqp1ClientError;
 use super::handlers::{Amqp1ClientControl, Amqp1ClientDriver, Amqp1ClientHandlerFactory};
+use super::outgoing::{self, abandon, Delivery, Outgoing};
 use super::session::SessionState;
 
 /// Connection-wide configuration, cloned into each dialed
@@ -70,6 +71,8 @@ pub struct Amqp1ClientEndpoint {
     sessions: std::collections::HashMap<u16, SessionState>,
     remote_channel_to_local: std::collections::HashMap<u16, u16>,
     next_local_channel: u16,
+    next_local_handle: u32,
+    outgoing: Outgoing,
     peer_max_frame_size: u32,
     handshake_timer: Option<TimerHandle>,
     open_sent: bool,
@@ -91,6 +94,8 @@ impl Amqp1ClientEndpoint {
             sessions: std::collections::HashMap::new(),
             remote_channel_to_local: std::collections::HashMap::new(),
             next_local_channel: 0,
+            next_local_handle: 0,
+            outgoing: Outgoing::default(),
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             handshake_timer: None,
             open_sent: false,
@@ -140,30 +145,11 @@ impl Amqp1ClientEndpoint {
     }
 
     fn send_frame(&mut self, io: &mut dyn Endpoint, frame_type: u8, channel: u16, body: &[u8]) {
-        let size = 8 + body.len() as u32;
-        let mut buf = Vec::with_capacity(size as usize);
-        buf.extend_from_slice(&size.to_be_bytes());
-        buf.push(2); // doff
-        buf.push(frame_type);
-        buf.extend_from_slice(&channel.to_be_bytes());
-        buf.extend_from_slice(body);
-        io.send(&buf);
+        outgoing::send_frame(io, frame_type, channel, body);
     }
 
     fn send_performative(&mut self, io: &mut dyn Endpoint, channel: u16, performative: &Performative) {
         let body = performative.encode();
-        self.send_frame(io, FRAME_TYPE_AMQP, channel, &body);
-    }
-
-    fn send_performative_with_payload(
-        &mut self,
-        io: &mut dyn Endpoint,
-        channel: u16,
-        performative: &Performative,
-        payload: &[u8],
-    ) {
-        let mut body = performative.encode();
-        body.extend_from_slice(payload);
         self.send_frame(io, FRAME_TYPE_AMQP, channel, &body);
     }
 
@@ -233,15 +219,12 @@ impl Amqp1ClientEndpoint {
     // AMQP-layer performative handling.
     // -----------------------------------------------------------------
 
-    /// Returns the effective max-frame-size (min of both sides' advertised
-    /// values) for the caller to apply to the *live* frame parser via the
-    /// returned [`FrameOutcome`] — see that type's doc comment for why this
-    /// can't just be applied to `self.parser` directly from here.
-    fn handle_open(&mut self, io: &mut dyn Endpoint, open: Open) -> u32 {
+    fn handle_open(&mut self, io: &mut dyn Endpoint, open: Open) {
+        // What the peer will accept. What it may send is limited by what we
+        // said in our own `open`, which the frame parser already has.
         self.peer_max_frame_size = open.max_frame_size;
         self.open_received = true;
         self.maybe_complete_open(io);
-        self.params.max_frame_size.min(open.max_frame_size)
     }
 
     fn handle_begin(&mut self, io: &mut dyn Endpoint, frame_channel: u16, begin: Begin) {
@@ -255,19 +238,21 @@ impl Amqp1ClientEndpoint {
         };
         session.remote_channel = Some(frame_channel);
         session.next_incoming_id = begin.next_outgoing_id;
-        session.remote_incoming_window =
-            serial_diff(serial_add(begin.next_outgoing_id, begin.incoming_window), session.next_outgoing_id)
-                .max(0) as u32;
+        // Nothing has been sent on the session, so all of it is free.
+        session.remote_incoming_window = begin.incoming_window;
         session.active = true;
         self.remote_channel_to_local.insert(frame_channel, local_channel);
         self.with_driver_control(io, |d, c| d.on_session_begin(c, local_channel));
     }
 
-    fn handle_end(&mut self, _io: &mut dyn Endpoint, frame_channel: u16, end: End) {
+    fn handle_end(&mut self, io: &mut dyn Endpoint, frame_channel: u16, end: End) {
         let Some(&local_channel) = self.remote_channel_to_local.get(&frame_channel) else {
             return;
         };
-        self.sessions.remove(&local_channel);
+        if let Some(ours) = self.sessions.remove(&local_channel).and_then(|s| s.end) {
+            // What was to go first has nowhere to go now.
+            outgoing::send_end(io, local_channel, ours);
+        }
         self.remote_channel_to_local.remove(&frame_channel);
         let error = end.error;
         self.with_driver(|d| d.on_session_end(local_channel, error.as_ref()));
@@ -300,11 +285,13 @@ impl Amqp1ClientEndpoint {
         if let Some(link) = session.links.remove(&local_handle) {
             session.links_by_remote_handle.remove(&detach.handle);
             session.links_by_name.remove(&link_key(&link.name, link.is_receiver));
+            if let Some(ours) = link.detach {
+                outgoing::send_detach(io, local_channel, ours);
+            }
         }
         let error = detach.error;
         let closed = detach.closed;
         self.with_driver(|d| d.on_link_detached(local_handle, error.as_ref(), closed));
-        let _ = io;
     }
 
     fn handle_flow(&mut self, io: &mut dyn Endpoint, frame_channel: u16, flow: Flow) {
@@ -312,9 +299,11 @@ impl Amqp1ClientEndpoint {
             return;
         };
         let Some(session) = self.sessions.get_mut(&local_channel) else { return };
-        let peer_next_incoming = flow.next_incoming_id.unwrap_or(session.next_outgoing_id);
-        session.remote_incoming_window =
-            serial_diff(serial_add(peer_next_incoming, flow.incoming_window), session.next_outgoing_id).max(0) as u32;
+        // The window is counted from what the peer has seen, so the frames it
+        // has not yet seen come out of it. It may be any size up to 2^32 - 1.
+        let next_incoming = flow.next_incoming_id.unwrap_or(0);
+        let in_flight = session.next_outgoing_id.wrapping_sub(next_incoming);
+        session.remote_incoming_window = flow.incoming_window.saturating_sub(in_flight);
 
         let Some(remote_handle) = flow.handle else {
             if flow.echo {
@@ -329,6 +318,9 @@ impl Amqp1ClientEndpoint {
             let credit = flow.link_credit.unwrap_or(0);
             link.link_credit = serial_diff(serial_add(peer_delivery_count, credit), link.delivery_count).max(0) as u32;
             if link.link_credit > 0 {
+                // What this flow lets go goes first, so that the driver finds
+                // the room there is after it.
+                self.outgoing.send_waiting(io, &mut self.sessions, self.peer_max_frame_size);
                 self.with_driver_control(io, |d, c| d.on_credit(c, local_handle));
             }
         }
@@ -443,6 +435,7 @@ impl Amqp1ClientEndpoint {
 
     fn handle_close(&mut self, io: &mut dyn Endpoint, close: Close) {
         self.state = ConnState::Closed;
+        self.outgoing.clear();
         let error = close.error;
         self.with_driver(|d| d.on_connection_close(error.as_ref()));
         io.close();
@@ -606,10 +599,7 @@ impl ReceiveHandler<'_> {
             }
         };
         match performative {
-            Performative::Open(open) => {
-                let max_frame_size = self.ep.handle_open(self.io, open);
-                return FrameOutcome { max_frame_size: Some(max_frame_size), ..FrameOutcome::NONE };
-            }
+            Performative::Open(open) => self.ep.handle_open(self.io, open),
             Performative::Begin(begin) => self.ep.handle_begin(self.io, channel, begin),
             Performative::Attach(attach) => self.ep.handle_attach(self.io, channel, attach),
             Performative::Flow(flow) => self.ep.handle_flow(self.io, channel, flow),
@@ -651,10 +641,15 @@ impl ProtocolHandler for Amqp1ClientEndpoint {
             self.parser = parser;
             *data = &[];
         });
+        // Entered with nothing new when the connection has room again, and
+        // what has just arrived may have opened the peer's window.
+        self.service_outgoing(endpoint);
     }
 
     fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {
         self.clear_handshake_timer();
+        self.sessions.clear();
+        self.outgoing.clear();
         self.with_driver(|d| d.on_disconnected());
     }
 
@@ -689,8 +684,10 @@ impl Amqp1ClientControl for EndpointControl<'_> {
     }
 
     fn attach_sender(&mut self, channel: u16, name: &str, target: Target) -> u32 {
+        let handle = self.ep.next_local_handle;
         let Some(session) = self.ep.sessions.get_mut(&channel) else { return 0 };
-        let handle = session.add_link(name.to_string(), false);
+        session.add_link(handle, name.to_string(), false);
+        self.ep.next_local_handle += 1;
         let attach = Attach {
             name: name.to_string(),
             handle,
@@ -712,8 +709,10 @@ impl Amqp1ClientControl for EndpointControl<'_> {
     }
 
     fn attach_receiver(&mut self, channel: u16, name: &str, source: Source) -> u32 {
+        let handle = self.ep.next_local_handle;
         let Some(session) = self.ep.sessions.get_mut(&channel) else { return 0 };
-        let handle = session.add_link(name.to_string(), true);
+        session.add_link(handle, name.to_string(), true);
+        self.ep.next_local_handle += 1;
         let attach = Attach {
             name: name.to_string(),
             handle,
@@ -741,75 +740,40 @@ impl Amqp1ClientControl for EndpointControl<'_> {
         header: Option<&MessageHeader>,
         properties: Option<&MessageProperties>,
         application_properties: &[(String, Value)],
-        body: &[u8],
+        body: Bytes,
         settled: bool,
     ) -> Result<(), Amqp1ClientError> {
-        let Some(channel) = self.ep.find_link_channel(handle) else {
-            return Err(Amqp1ClientError::Config("unknown link handle".into()));
-        };
+        let head = message_head(header, properties, application_properties, body.len() as u64)?;
+        self.queue(handle, Delivery::held(delivery_tag.to_vec(), settled, head, body))
+    }
 
-        let mut message = Vec::new();
-        if let Some(h) = header {
-            let mut enc = crate::codec::Encoder::new();
-            enc.value(&h.encode());
-            message.extend_from_slice(&enc.into_bytes());
-        }
-        if let Some(p) = properties {
-            let mut enc = crate::codec::Encoder::new();
-            enc.value(&p.encode());
-            message.extend_from_slice(&enc.into_bytes());
-        }
-        if !application_properties.is_empty() {
-            let mut enc = crate::codec::Encoder::new();
-            enc.value(&crate::codec::message::encode_application_properties(application_properties));
-            message.extend_from_slice(&enc.into_bytes());
-        }
-        message.extend_from_slice(&data_section_header(body.len() as u32));
-        message.extend_from_slice(body);
+    fn send_start(
+        &mut self,
+        handle: u32,
+        delivery_tag: &[u8],
+        header: Option<&MessageHeader>,
+        properties: Option<&MessageProperties>,
+        application_properties: &[(String, Value)],
+        body_len: u64,
+        settled: bool,
+    ) -> Result<(), Amqp1ClientError> {
+        let head = message_head(header, properties, application_properties, body_len)?;
+        self.queue(handle, Delivery::streamed(delivery_tag.to_vec(), settled, head, body_len))
+    }
 
-        let session = self.ep.sessions.get_mut(&channel).expect("session exists for attached link handle");
-        let link = session.links.get_mut(&handle).expect("link exists for attached link handle");
-        if link.link_credit == 0 {
-            return Err(Amqp1ClientError::NoLinkCredit);
-        }
+    fn send_body(&mut self, handle: u32, data: &mut Bytes) {
+        let max_frame_size = self.ep.peer_max_frame_size;
+        self.ep.outgoing.feed(self.io, &mut self.ep.sessions, handle, data, max_frame_size);
+        self.ep.outgoing.arm(self.io, &self.ep.sessions);
+    }
 
-        let delivery_id = session.next_outgoing_id;
-        session.next_outgoing_id = serial_add(session.next_outgoing_id, 1);
-        link.link_credit -= 1;
-        link.delivery_count = serial_add(link.delivery_count, 1);
-        if !settled {
-            session.unsettled_sent.insert(delivery_id, (handle, delivery_tag.to_vec()));
-        }
+    fn write_room(&self, handle: u32) -> usize {
+        self.ep.outgoing.write_room(self.io.write_room(), &self.ep.sessions, handle)
+    }
 
-        // Split across multiple `transfer` frames if the message exceeds
-        // what fits in one frame, per the peer's negotiated max-frame-size.
-        const TRANSFER_OVERHEAD: usize = 64; // generous bound on the transfer performative's own encoded size
-        let max_payload = (self.ep.peer_max_frame_size as usize)
-            .saturating_sub(8 + TRANSFER_OVERHEAD)
-            .max(64);
-
-        let mut offset = 0;
-        let mut first = true;
-        loop {
-            let end = (offset + max_payload).min(message.len());
-            let more = end < message.len();
-            let chunk = &message[offset..end];
-            let transfer = Transfer {
-                handle,
-                delivery_id: first.then_some(delivery_id),
-                delivery_tag: first.then(|| delivery_tag.to_vec()),
-                settled: first.then_some(settled),
-                more,
-                ..Default::default()
-            };
-            self.ep.send_performative_with_payload(self.io, channel, &Performative::Transfer(transfer), chunk);
-            offset = end;
-            first = false;
-            if !more {
-                break;
-            }
-        }
-        Ok(())
+    fn on_writable(&mut self, handle: u32) {
+        self.ep.outgoing.want(handle);
+        self.ep.outgoing.arm(self.io, &self.ep.sessions);
     }
 
     fn add_credit(&mut self, handle: u32, credit: u32) {
@@ -852,24 +816,68 @@ impl Amqp1ClientControl for EndpointControl<'_> {
 
     fn detach_link(&mut self, handle: u32, closed: bool, error: Option<CodecError>) {
         let Some(channel) = self.ep.find_link_channel(handle) else { return };
-        let detach = Detach { handle, closed, error };
-        self.ep.send_performative(self.io, channel, &Performative::Detach(detach));
+        let Some(link) = self.ep.sessions.get_mut(&channel).and_then(|s| s.links.get_mut(&handle)) else {
+            return;
+        };
+        if std::mem::replace(&mut link.detaching, true) {
+            return;
+        }
+        abandon(link);
+        link.detach = Some(Detach { handle, closed, error });
+        self.ep.outgoing.finish(self.io, &mut self.ep.sessions);
     }
 
     fn end_session(&mut self, channel: u16, error: Option<CodecError>) {
-        if let Some(session) = self.ep.sessions.get_mut(&channel) {
-            session.end_sent = true;
+        let Some(session) = self.ep.sessions.get_mut(&channel) else { return };
+        if std::mem::replace(&mut session.end_sent, true) {
+            return;
         }
-        self.ep.send_performative(self.io, channel, &Performative::End(End { error }));
+        session.links.values_mut().for_each(abandon);
+        session.end = Some(End { error });
+        self.ep.outgoing.finish(self.io, &mut self.ep.sessions);
     }
 
     fn close(&mut self, error: Option<CodecError>) {
-        self.ep.send_performative(self.io, 0, &Performative::Close(Close { error }));
-        self.io.close();
+        if std::mem::replace(&mut self.ep.outgoing.closing, true) {
+            return;
+        }
+        for session in self.ep.sessions.values_mut() {
+            session.links.values_mut().for_each(abandon);
+        }
+        self.ep.outgoing.close = Some(Close { error });
+        self.ep.outgoing.finish(self.io, &mut self.ep.sessions);
     }
 }
 
 impl EndpointControl<'_> {
+    /// Put `delivery` on the sending link `handle`, using one of its credits,
+    /// and send what can be sent.
+    fn queue(&mut self, handle: u32, delivery: Delivery) -> Result<(), Amqp1ClientError> {
+        let closing = self.ep.outgoing.closing;
+        let Some(channel) = self.ep.find_link_channel(handle) else {
+            return Err(Amqp1ClientError::Config("unknown link handle".into()));
+        };
+        let session = self.ep.sessions.get_mut(&channel).expect("session exists for attached link handle");
+        let ending = session.end_sent;
+        let link = session.links.get_mut(&handle).expect("link exists for attached link handle");
+        if link.is_receiver {
+            return Err(Amqp1ClientError::Config("cannot send on a receiving link".into()));
+        }
+        if closing || ending || link.detaching {
+            return Err(Amqp1ClientError::Config("the link is closing".into()));
+        }
+        if link.link_credit == 0 {
+            return Err(Amqp1ClientError::NoLinkCredit);
+        }
+        link.link_credit -= 1;
+        link.delivery_count = serial_add(link.delivery_count, 1);
+        link.outgoing.push_back(delivery);
+        let max_frame_size = self.ep.peer_max_frame_size;
+        self.ep.outgoing.send_waiting(self.io, &mut self.ep.sessions, max_frame_size);
+        self.ep.outgoing.arm(self.io, &self.ep.sessions);
+        Ok(())
+    }
+
     fn settle(&mut self, handle: u32, delivery_id: u32, state: DeliveryState) {
         let Some(channel) = self.ep.find_link_channel(handle) else { return };
         let disposition = Disposition {
@@ -884,7 +892,43 @@ impl EndpointControl<'_> {
     }
 }
 
+/// The sections of a message before its body, for a body of `body_len` bytes.
+fn message_head(
+    header: Option<&MessageHeader>,
+    properties: Option<&MessageProperties>,
+    application_properties: &[(String, Value)],
+    body_len: u64,
+) -> Result<Bytes, Amqp1ClientError> {
+    let body_len = u32::try_from(body_len)
+        .map_err(|_| Amqp1ClientError::Config("a message body is at most 4 GiB - 1 bytes".into()))?;
+    let mut enc = crate::codec::Encoder::new();
+    if let Some(h) = header {
+        enc.value(&h.encode());
+    }
+    if let Some(p) = properties {
+        enc.value(&p.encode());
+    }
+    if !application_properties.is_empty() {
+        enc.value(&crate::codec::message::encode_application_properties(application_properties));
+    }
+    let mut head = enc.into_bytes();
+    head.extend_from_slice(&data_section_header(body_len));
+    Ok(Bytes::from(head))
+}
+
 impl Amqp1ClientEndpoint {
+    /// Carry on sending, tell the driver of the room there is, and send what
+    /// was waiting for messages to go.
+    fn service_outgoing(&mut self, io: &mut dyn Endpoint) {
+        self.outgoing.woken();
+        self.outgoing.send_waiting(io, &mut self.sessions, self.peer_max_frame_size);
+        for handle in self.outgoing.take_writable(io.write_room(), &self.sessions) {
+            self.with_driver_control(io, |d, c| d.on_writable(c, handle));
+        }
+        self.outgoing.finish(io, &mut self.sessions);
+        self.outgoing.arm(io, &self.sessions);
+    }
+
     fn find_link_channel(&self, handle: u32) -> Option<u16> {
         self.sessions
             .values()
@@ -955,3 +999,7 @@ mod tests {
         assert_eq!(peer.take_bytes(), protocol_header_bytes(PROTOCOL_ID_SASL));
     }
 }
+
+#[cfg(test)]
+#[path = "pacing_tests.rs"]
+mod pacing_tests;

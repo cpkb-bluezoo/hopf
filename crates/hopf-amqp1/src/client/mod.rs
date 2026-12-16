@@ -11,7 +11,7 @@
 //!
 //! ```no_run
 //! use std::sync::Arc;
-//! use hopf_core::{Runtime, RuntimeConfig};
+//! use hopf_core::{Bytes, Runtime, RuntimeConfig};
 //! use hopf_amqp1::client::{Amqp1Client, Amqp1ClientControl, Amqp1ClientDriver, Amqp1ClientHandlerFactory};
 //! use hopf_amqp1::codec::{MessageProperties, Source, Target};
 //!
@@ -26,7 +26,8 @@
 //!     fn on_credit(&mut self, control: &mut dyn Amqp1ClientControl, handle: u32) {
 //!         let mut props = MessageProperties::default();
 //!         props.content_type = Some("text/plain".into());
-//!         let _ = control.send(handle, b"tag-1", None, Some(&props), &[], b"hello amqp 1.0", true);
+//!         let body = Bytes::from_static(b"hello amqp 1.0");
+//!         let _ = control.send(handle, b"tag-1", None, Some(&props), &[], body, true);
 //!     }
 //!     fn on_error(&mut self, err: &std::io::Error) { hopf_core::log_warn("amqp1.client.error", err.to_string()); }
 //!     fn on_disconnected(&mut self) {}
@@ -46,6 +47,7 @@ mod endpoint;
 mod error;
 mod facade;
 mod handlers;
+mod outgoing;
 mod session;
 #[cfg(all(test, feature = "integration"))]
 mod tests;

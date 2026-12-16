@@ -6,9 +6,12 @@
 //! [`crate::client::handlers::Amqp1ClientDriver`] callbacks that read and
 //! mutate it live in [`super::endpoint`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::codec::message::MessageParser;
+use crate::codec::{Detach, End};
+
+use super::outgoing::Delivery;
 
 /// One session's flow-control and link-registry state.
 pub(super) struct SessionState {
@@ -16,8 +19,11 @@ pub(super) struct SessionState {
     pub(super) local_channel: u16,
     /// Channel number the peer chose, once its `begin` arrives.
     pub(super) remote_channel: Option<u16>,
-    /// Transfer-id this side will assign to its next outgoing transfer.
+    /// Transfer-id this side will assign to its next outgoing transfer: one
+    /// for each `transfer` frame.
     pub(super) next_outgoing_id: u32,
+    /// Delivery-id of the next message this side sends.
+    pub(super) next_delivery_id: u32,
     /// Transfer-id this side expects for the peer's next transfer, once known.
     pub(super) next_incoming_id: u32,
     /// Remaining transfer frames this side will accept before re-flowing.
@@ -31,8 +37,10 @@ pub(super) struct SessionState {
     pub(super) remote_incoming_window: u32,
     /// Whether the peer's `begin` has arrived.
     pub(super) active: bool,
-    /// Whether this side has sent `end`.
+    /// Whether this side has ended the session, though `end` may be waiting.
     pub(super) end_sent: bool,
+    /// `end`, held until the messages before it have gone.
+    pub(super) end: Option<End>,
     /// Links on this session, by the local handle this side chose.
     pub(super) links: HashMap<u32, LinkState>,
     /// Local handle, by the peer's own handle for the same link — populated
@@ -42,8 +50,6 @@ pub(super) struct SessionState {
     /// Local handle, by link name — used to correlate the peer's `attach`
     /// reply with the attach this side sent.
     pub(super) links_by_name: HashMap<String, u32>,
-    /// Next local handle to hand out.
-    pub(super) next_local_handle: u32,
     /// Outstanding deliveries this side sent and hasn't seen settled yet:
     /// delivery-id -> (link handle, delivery-tag).
     pub(super) unsettled_sent: HashMap<u32, (u32, Vec<u8>)>,
@@ -59,6 +65,7 @@ impl SessionState {
             local_channel,
             remote_channel: None,
             next_outgoing_id: 0,
+            next_delivery_id: 0,
             next_incoming_id: 0,
             incoming_window: INITIAL_WINDOW,
             initial_incoming_window: INITIAL_WINDOW,
@@ -66,20 +73,19 @@ impl SessionState {
             remote_incoming_window: 0,
             active: false,
             end_sent: false,
+            end: None,
             links: HashMap::new(),
             links_by_remote_handle: HashMap::new(),
             links_by_name: HashMap::new(),
-            next_local_handle: 0,
             unsettled_sent: HashMap::new(),
         }
     }
 
-    pub(super) fn add_link(&mut self, name: String, is_receiver: bool) -> u32 {
-        let handle = self.next_local_handle;
-        self.next_local_handle += 1;
+    /// `handle` must be one no other link of the connection has: the
+    /// application knows a link by it alone.
+    pub(super) fn add_link(&mut self, handle: u32, name: String, is_receiver: bool) {
         self.links_by_name.insert(link_key(&name, is_receiver), handle);
         self.links.insert(handle, LinkState::new(name, is_receiver));
-        handle
     }
 }
 
@@ -110,6 +116,12 @@ pub(super) struct LinkState {
     pub(super) parser: MessageParser,
     /// Receiver only: `(delivery_id, delivery_tag)` of the delivery in progress.
     pub(super) current_delivery: Option<(u32, Vec<u8>)>,
+    /// Sender: messages not yet wholly sent.
+    pub(super) outgoing: VecDeque<Delivery>,
+    /// Whether this side has detached the link.
+    pub(super) detaching: bool,
+    /// `detach`, held until the messages before it have gone.
+    pub(super) detach: Option<Detach>,
 }
 
 impl LinkState {
@@ -121,6 +133,9 @@ impl LinkState {
             link_credit: 0,
             parser: MessageParser::new(),
             current_delivery: None,
+            outgoing: VecDeque::new(),
+            detaching: false,
+            detach: None,
         }
     }
 }

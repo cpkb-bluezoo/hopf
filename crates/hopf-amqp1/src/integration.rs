@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use hopf_amqp::client::{AmqpClient, AmqpClientControl, AmqpClientDriver, AmqpClientHandlerFactory};
 use hopf_amqp::codec::{BasicProperties, FieldTable};
-use hopf_core::{Runtime, RuntimeConfig};
+use hopf_core::{Bytes, Runtime, RuntimeConfig};
 
 use crate::client::{Amqp1Client, Amqp1ClientControl, Amqp1ClientDriver, Amqp1ClientHandlerFactory};
 use crate::codec::{DeliveryState, MessageHeader, MessageProperties, Source, Target};
@@ -224,7 +224,7 @@ impl Amqp1ClientDriver for RoundTripDriver {
             Some(&header),
             Some(&properties),
             &[],
-            b"hopf-amqp1 integration round trip",
+            Bytes::from_static(b"hopf-amqp1 integration round trip"),
             false,
         );
         s.sent = result.is_ok();
@@ -364,4 +364,154 @@ fn amqps_publish_consume_roundtrip_over_implicit_tls() {
     let s = wait_for(&state, 15, |s| s.delivered && s.outcome_settled, "amqps publish/consume round-trip");
     assert!(s.opened);
     assert_eq!(s.received_body, b"hopf-amqp1 integration round trip");
+}
+
+const LARGE: usize = 8 * 1024 * 1024;
+const SMALL_COUNT: usize = 2000;
+
+#[derive(Default)]
+struct Paced {
+    /// Messages received, and the bytes of each.
+    received: Vec<usize>,
+    /// The first received message was as sent.
+    large_intact: bool,
+    error: Option<String>,
+}
+
+fn large_body() -> Vec<u8> {
+    (0..LARGE).map(|i| (i % 251) as u8).collect()
+}
+
+/// Sends one large message a part at a time and then many small ones, only as
+/// fast as the connection and the broker take them.
+struct PacedDriver {
+    address: String,
+    sender: Option<u32>,
+    large: Option<Bytes>,
+    started: bool,
+    small_sent: usize,
+    body: Vec<u8>,
+    state: Arc<Mutex<Paced>>,
+}
+
+impl PacedDriver {
+    fn produce(&mut self, control: &mut dyn Amqp1ClientControl) {
+        let Some(sender) = self.sender else { return };
+        if let Some(rest) = self.large.as_mut() {
+            if !self.started {
+                if control.send_start(sender, b"large", None, None, &[], LARGE as u64, true).is_err() {
+                    return;
+                }
+                self.started = true;
+            }
+            control.send_body(sender, rest);
+            if !rest.is_empty() {
+                return;
+            }
+            self.large = None;
+        }
+        while self.small_sent < SMALL_COUNT && control.write_room(sender) > 0 {
+            let tag = (self.small_sent as u32).to_be_bytes();
+            let body = Bytes::from_static(&[7; 100]);
+            control.send(sender, &tag, None, None, &[], body, true).expect("send with room to");
+            self.small_sent += 1;
+        }
+        if self.small_sent < SMALL_COUNT {
+            control.on_writable(sender);
+        }
+    }
+}
+
+impl Amqp1ClientDriver for PacedDriver {
+    fn on_connection_open(&mut self, control: &mut dyn Amqp1ClientControl) {
+        control.begin_session();
+    }
+
+    fn on_session_begin(&mut self, control: &mut dyn Amqp1ClientControl, channel: u16) {
+        self.sender = Some(control.attach_sender(channel, "paced-out", Target::with_address(&self.address)));
+        control.attach_receiver(channel, "paced-in", Source::with_address(&self.address));
+    }
+
+    fn on_link_attached(&mut self, control: &mut dyn Amqp1ClientControl, handle: u32, is_receiver: bool) {
+        if is_receiver {
+            control.add_credit(handle, 100);
+        }
+    }
+
+    fn on_credit(&mut self, control: &mut dyn Amqp1ClientControl, _: u32) {
+        self.produce(control);
+    }
+
+    fn on_writable(&mut self, control: &mut dyn Amqp1ClientControl, _: u32) {
+        self.produce(control);
+    }
+
+    fn on_message_data(&mut self, _: u32, data: &[u8]) {
+        self.body.extend_from_slice(data);
+    }
+
+    fn on_delivery_complete(&mut self, control: &mut dyn Amqp1ClientControl, handle: u32, delivery_id: u32) {
+        control.accept(handle, delivery_id);
+        control.add_credit(handle, 1);
+        let body = std::mem::take(&mut self.body);
+        let mut s = self.state.lock().unwrap();
+        if s.received.is_empty() {
+            s.large_intact = body == large_body();
+        }
+        s.received.push(body.len());
+    }
+
+    fn on_error(&mut self, err: &std::io::Error) {
+        self.state.lock().unwrap().error = Some(err.to_string());
+    }
+
+    fn on_disconnected(&mut self) {}
+}
+
+struct PacedFactory {
+    address: String,
+    state: Arc<Mutex<Paced>>,
+}
+
+impl Amqp1ClientHandlerFactory for PacedFactory {
+    fn create(&self) -> Box<dyn Amqp1ClientDriver> {
+        Box::new(PacedDriver {
+            address: self.address.clone(),
+            sender: None,
+            large: Some(Bytes::from(large_body())),
+            started: false,
+            small_sent: 0,
+            body: Vec::new(),
+            state: Arc::clone(&self.state),
+        })
+    }
+}
+
+#[test]
+fn paced_messages_all_reach_the_broker() {
+    let (host, port, user, pass) = broker_creds();
+    let declared = TestQueue::declare(format!("hopf.amqp1.integ.paced.{}", std::process::id()));
+    let state = Arc::new(Mutex::new(Paced::default()));
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).expect("runtime"));
+    let factory = PacedFactory { address: node_address(&declared.name), state: Arc::clone(&state) };
+    Amqp1Client::new(host, port)
+        .credentials(user, pass)
+        .connect(&rt, Arc::new(factory))
+        .expect("connect");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.error, None);
+            if s.received.len() > SMALL_COUNT {
+                assert_eq!(s.received[0], LARGE);
+                assert!(s.large_intact);
+                assert!(s.received[1..].iter().all(|&n| n == 100));
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out with {} of {}", s.received.len(), SMALL_COUNT + 1);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }

@@ -4,6 +4,8 @@
 
 use std::io;
 
+use hopf_core::Bytes;
+
 use crate::codec::{Amqp1CompositeError, DeliveryState, MessageHeader, MessageProperties, Source, Target, Value};
 
 /// Creates a fresh [`Amqp1ClientDriver`] for each dialed connection (a
@@ -37,10 +39,16 @@ pub trait Amqp1ClientControl {
 
     /// Send one message on a sending link identified by `handle`.
     /// `delivery_tag` must be unique among this link's unsettled deliveries.
-    /// Splits into multiple `transfer` frames automatically if the encoded
-    /// message exceeds the peer's max-frame-size. Fails with
-    /// [`crate::client::Amqp1ClientError::NoLinkCredit`] if this link
-    /// currently has no link-credit (wait for
+    ///
+    /// The body is sent as the connection and the peer's session window have
+    /// room for it, split into `transfer` frames of at most the peer's
+    /// max-frame-size, without being copied. It may be up to 4 GiB - 1 bytes.
+    /// A message sent on a link goes after the ones sent on it before. To
+    /// bound what waits, send while [`Self::write_room`] is not `0` and then
+    /// ask for [`Self::on_writable`].
+    ///
+    /// Fails with [`crate::client::Amqp1ClientError::NoLinkCredit`] if this
+    /// link currently has no link-credit (wait for
     /// [`Amqp1ClientDriver::on_credit`]).
     #[allow(clippy::too_many_arguments)]
     fn send(
@@ -50,9 +58,47 @@ pub trait Amqp1ClientControl {
         header: Option<&MessageHeader>,
         properties: Option<&MessageProperties>,
         application_properties: &[(String, Value)],
-        body: &[u8],
+        body: Bytes,
         settled: bool,
     ) -> Result<(), crate::client::Amqp1ClientError>;
+
+    /// Start a message whose body, of `body_len` bytes, is given a part at a
+    /// time with [`Self::send_body`]. The message ends when that many bytes
+    /// have been taken. It uses one link-credit, as [`Self::send`] does.
+    ///
+    /// Messages sent on the link meanwhile wait until this one is complete. A
+    /// body that cannot be completed is abandoned by detaching the link; so is
+    /// one still incomplete when its session is ended or the connection
+    /// closed, along with what was to follow it on the link.
+    #[allow(clippy::too_many_arguments)]
+    fn send_start(
+        &mut self,
+        handle: u32,
+        delivery_tag: &[u8],
+        header: Option<&MessageHeader>,
+        properties: Option<&MessageProperties>,
+        application_properties: &[(String, Value)],
+        body_len: u64,
+        settled: bool,
+    ) -> Result<(), crate::client::Amqp1ClientError>;
+
+    /// Give the next part of a body started with [`Self::send_start`]. As much
+    /// is taken from the front of `data` as there is room for, without copying
+    /// it; what is left in `data` has not been taken. If some of the body is
+    /// left over, [`Amqp1ClientDriver::on_writable`] is called when there is
+    /// room to give it again.
+    fn send_body(&mut self, handle: u32, data: &mut Bytes);
+
+    /// How many bytes of message the sending link `handle` can take now: the
+    /// room the connection has, or `0` while an earlier message is still being
+    /// sent, while the peer's session window is full, or when a new message
+    /// would have no link-credit.
+    fn write_room(&self, handle: u32) -> usize;
+
+    /// Ask for [`Amqp1ClientDriver::on_writable`] to be called once `handle`
+    /// has room: at the next turn of the connection if it has some already.
+    /// Ask only when there is something to send.
+    fn on_writable(&mut self, handle: u32);
 
     /// Grant additional link-credit to the peer on a receiving link.
     fn add_credit(&mut self, handle: u32, credit: u32);
@@ -71,12 +117,15 @@ pub trait Amqp1ClientControl {
 
     /// Detach a link. `closed = true` for a permanent close (per core spec
     /// 2.6.10, a detach with `closed = false` merely suspends the link).
+    /// Messages already given to [`Self::send`] are sent first.
     fn detach_link(&mut self, handle: u32, closed: bool, error: Option<Amqp1CompositeError>);
 
-    /// End a session.
+    /// End a session, once the messages given to [`Self::send`] on it have
+    /// gone.
     fn end_session(&mut self, channel: u16, error: Option<Amqp1CompositeError>);
 
-    /// Close the connection.
+    /// Close the connection, once the messages given to [`Self::send`] have
+    /// gone.
     fn close(&mut self, error: Option<Amqp1CompositeError>);
 }
 
@@ -103,6 +152,11 @@ pub trait Amqp1ClientDriver: Send {
     /// Call [`Amqp1ClientControl::send`] in response, up to the amount of
     /// credit now available.
     fn on_credit(&mut self, control: &mut dyn Amqp1ClientControl, handle: u32) {}
+
+    /// There is room on the sending link `handle`, asked for with
+    /// [`Amqp1ClientControl::on_writable`] or because
+    /// [`Amqp1ClientControl::send_body`] did not take all it was given.
+    fn on_writable(&mut self, control: &mut dyn Amqp1ClientControl, handle: u32) {}
 
     /// A new delivery is starting on a receiving link.
     fn on_delivery_start(&mut self, handle: u32, delivery_id: u32, delivery_tag: &[u8]) {}
