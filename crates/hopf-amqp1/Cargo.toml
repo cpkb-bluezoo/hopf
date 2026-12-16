@@ -27,3 +27,6 @@ hopf-dns = { workspace = true }
 
 [dev-dependencies]
 hopf-core = { workspace = true, features = ["testing"] }
+# The integration tests declare their queues over AMQP 0-9-1. A path alone, so
+# that publishing hopf-amqp1 does not wait on hopf-amqp.
+hopf-amqp = { path = "../hopf-amqp" }

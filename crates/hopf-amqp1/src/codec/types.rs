@@ -199,6 +199,13 @@ pub fn decode(buf: &[u8]) -> Result<(Value, usize), Amqp1Error> {
 /// as it arrives, rather than waiting for the (possibly very large) section
 /// to be fully buffered.
 pub fn value_length(buf: &[u8]) -> Result<Option<usize>, Amqp1Error> {
+    length_at_depth(buf, 0)
+}
+
+fn length_at_depth(buf: &[u8], depth: u32) -> Result<Option<usize>, Amqp1Error> {
+    if depth > MAX_DEPTH {
+        return Err(Amqp1Error::Malformed("nesting too deep"));
+    }
     let Some(&code) = buf.first() else { return Ok(None) };
     let rest = &buf[1..];
     match code {
@@ -223,13 +230,13 @@ pub fn value_length(buf: &[u8]) -> Result<Option<usize>, Amqp1Error> {
             let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
             Ok(Some(5 + n))
         }
-        DESCRIBED => match value_length(rest)? {
+        DESCRIBED => match length_at_depth(rest, depth + 1)? {
             None => Ok(None),
             Some(dn) => {
                 if rest.len() < dn {
                     return Ok(None);
                 }
-                match value_length(&rest[dn..])? {
+                match length_at_depth(&rest[dn..], depth + 1)? {
                     None => Ok(None),
                     Some(vn) => Ok(Some(1 + dn + vn)),
                 }
@@ -244,7 +251,12 @@ fn decode_at_depth(buf: &[u8], depth: u32) -> Result<(Value, usize), Amqp1Error>
         return Err(Amqp1Error::Malformed("nesting too deep"));
     }
     let code = *buf.first().ok_or(Amqp1Error::Malformed("truncated value"))?;
-    let rest = &buf[1..];
+    decode_constructed(code, &buf[1..], depth)
+}
+
+/// Decode the value that follows the constructor `code`. The length returned
+/// counts the constructor's byte, wherever it was.
+fn decode_constructed(code: u8, rest: &[u8], depth: u32) -> Result<(Value, usize), Amqp1Error> {
     match code {
         NULL => Ok((Value::Null, 1)),
         BOOLEAN_TRUE => Ok((Value::Bool(true), 1)),
@@ -357,7 +369,8 @@ fn decode_compound_32(
     let count = read_u32(&rest[4..])? as usize;
     let body = read_bytes(&rest[8..], size.checked_sub(4).ok_or(Amqp1Error::Malformed("bad compound size"))?)?;
     let items = decode_elements(body, count, depth + 1)?;
-    Ok((wrap(items), 4 + 4 + size))
+    // The constructor, the size field, and what the size counts.
+    Ok((wrap(items), 1 + 4 + size))
 }
 
 fn decode_map_8(rest: &[u8], depth: u32) -> Result<(Value, usize), Amqp1Error> {
@@ -399,7 +412,7 @@ fn decode_array_32(rest: &[u8], depth: u32) -> Result<(Value, usize), Amqp1Error
     let count = read_u32(&rest[4..])? as usize;
     let body = read_bytes(&rest[8..], size.checked_sub(4).ok_or(Amqp1Error::Malformed("bad array size"))?)?;
     let items = decode_array_elements(body, count, depth + 1)?;
-    Ok((Value::Array(items), 4 + 4 + size))
+    Ok((Value::Array(items), 1 + 4 + size))
 }
 
 /// A `list`/`map`'s elements each carry their own constructor.
@@ -437,28 +450,20 @@ fn decode_array_elements(body: &[u8], count: usize, depth: u32) -> Result<Vec<Va
         // being reachable with a compound constructor).
         return Err(Amqp1Error::Malformed("array of compound/described elements not supported"));
     }
+    if matches!(ctor, NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | UINT0 | ULONG0) {
+        // Elements that take no bytes: nothing but the count says how many
+        // there are, so a few bytes could ask for billions of values.
+        return Err(Amqp1Error::Malformed("array of zero-width elements not supported"));
+    }
     let mut offset = 1;
     let mut items = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let (v, n) = decode_fixed_or_variable(ctor, &body[offset..])?;
+        let (v, n) = decode_constructed(ctor, &body[offset..], depth)?;
         items.push(v);
-        offset += n;
+        // There is one constructor for the whole array.
+        offset += n - 1;
     }
     Ok(items)
-}
-
-/// Decode one array element given the array's shared constructor byte
-/// (never itself `0x00`/described, list, map, or array — see
-/// [`decode_array_elements`]).
-fn decode_fixed_or_variable(ctor: u8, buf: &[u8]) -> Result<(Value, usize), Amqp1Error> {
-    // Reuse the general decoder by prefixing the constructor byte; every
-    // primitive constructor's own decode arm doesn't care that it arrived
-    // via an array rather than standalone.
-    let mut with_ctor = Vec::with_capacity(buf.len() + 1);
-    with_ctor.push(ctor);
-    with_ctor.extend_from_slice(buf);
-    let (v, n) = decode_at_depth(&with_ctor, 0)?;
-    Ok((v, n - 1))
 }
 
 fn read_u8(buf: &[u8]) -> Result<u8, Amqp1Error> {
@@ -739,24 +744,33 @@ impl Encoder {
         self.emit_compound(MAP8, MAP32, (pairs.len() * 2) as u32, body.into_bytes());
     }
 
-    /// `array` of already-encoded [`Value`]s, using each value's own
-    /// preferred constructor as the shared array constructor (all elements
-    /// must share one constructor — spec section 1.6.24 — so this assumes
-    /// every element is the same primitive type, which holds for every
-    /// symbol-array field this client encodes).
+    /// `array` of [`Value`]s, which must all be of one primitive type: an
+    /// array has a single constructor for its elements (spec 1.6.24). Where
+    /// their compact forms differ, every one is written at full width.
     pub fn array_of_values(&mut self, items: &[Value]) {
+        let encoded: Vec<Vec<u8>> = items
+            .iter()
+            .map(|item| {
+                let mut one = Encoder::new();
+                one.value(item);
+                one.into_bytes()
+            })
+            .collect();
+        // One constructor serves every element. The compact ones will do if
+        // all the elements take the same, and it is one that has bytes after
+        // it; otherwise each is written at full width.
+        let shared = encoded.first().map(|b| b[0]).filter(|&ctor| {
+            !matches!(ctor, NULL | BOOLEAN_TRUE | BOOLEAN_FALSE | UINT0 | ULONG0)
+                && encoded.iter().all(|b| b[0] == ctor)
+        });
         let mut body = Encoder::new();
-        for item in items {
-            // Constructor is shared, so only the first element's constructor
-            // byte is kept; the rest contribute value bytes only.
-            let mut one = Encoder::new();
-            one.value(item);
-            let bytes = one.into_bytes();
-            if body.is_empty() {
-                body.buf.extend_from_slice(&bytes);
-            } else {
-                body.buf.extend_from_slice(&bytes[1..]);
-            }
+        for (i, (item, bytes)) in items.iter().zip(&encoded).enumerate() {
+            let full = match shared {
+                Some(_) => bytes.clone(),
+                None => full_width(item).unwrap_or_else(|| bytes.clone()),
+            };
+            let from = usize::from(i > 0);
+            body.buf.extend_from_slice(&full[from..]);
         }
         self.emit_compound(ARRAY8, ARRAY32, items.len() as u32, body.into_bytes());
     }
@@ -798,6 +812,33 @@ impl Encoder {
         self.described_value(&Value::Ulong(descriptor_code as u64), value);
     }
 
+}
+
+/// `value` with the constructor for the widest form of its type, or `None`
+/// for a type that has only one form.
+fn full_width(value: &Value) -> Option<Vec<u8>> {
+    fn sized(code: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![code];
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+    fn fixed(code: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![code];
+        out.extend_from_slice(bytes);
+        out
+    }
+    Some(match value {
+        Value::Bool(v) => vec![BOOLEAN, u8::from(*v)],
+        Value::Uint(v) => fixed(UINT, &v.to_be_bytes()),
+        Value::Ulong(v) => fixed(ULONG, &v.to_be_bytes()),
+        Value::Int(v) => fixed(INT, &v.to_be_bytes()),
+        Value::Long(v) => fixed(LONG, &v.to_be_bytes()),
+        Value::Binary(v) => sized(VBIN32, v),
+        Value::String(v) => sized(STR32, v.as_bytes()),
+        Value::Symbol(v) => sized(SYM32, v.as_bytes()),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -938,5 +979,76 @@ mod tests {
         let mut enc = Encoder::new();
         enc.value(&v);
         assert!(decode(&enc.into_bytes()).is_err());
+    }
+
+    /// The 32-bit forms, which a value takes once it has 256 elements or bytes.
+    #[test]
+    fn a_32_bit_compound_is_as_long_as_it_says() {
+        let text = || Value::String("x".repeat(300));
+        for (value, code) in [
+            (Value::List(vec![text()]), LIST32),
+            (Value::Map(vec![(Value::Symbol("k".into()), text())]), MAP32),
+            (Value::Array(vec![text()]), ARRAY32),
+        ] {
+            let mut enc = Encoder::new();
+            enc.value(&value);
+            let mut bytes = enc.into_bytes();
+            assert_eq!(bytes[0], code);
+            let len = bytes.len();
+            // Something follows, as it does on the wire.
+            bytes.push(NULL);
+            let (decoded, used) = decode(&bytes).unwrap();
+            assert_eq!(used, len, "{code:#x}");
+            assert_eq!(decoded, value);
+            // And inside another, where the next element is found by it.
+            roundtrip(&Value::List(vec![value, Value::Bool(true)]));
+        }
+    }
+
+    /// A few bytes must not be able to make the decoder build values without
+    /// end.
+    #[test]
+    fn an_array_of_elements_that_take_no_bytes_is_refused() {
+        for element in [NULL, BOOLEAN_TRUE, BOOLEAN_FALSE, UINT0, ULONG0] {
+            let mut bytes = vec![ARRAY32];
+            bytes.extend_from_slice(&5u32.to_be_bytes());
+            bytes.extend_from_slice(&1_000_000u32.to_be_bytes());
+            bytes.push(element);
+            assert!(decode(&bytes).is_err(), "{element:#x}");
+        }
+    }
+
+    #[test]
+    fn a_long_array_is_decoded() {
+        let value = Value::Array(vec![Value::Uint(70_000); 100_000]);
+        roundtrip(&value);
+    }
+
+    /// Finding the length of a value must not go as deep as the peer asks.
+    #[test]
+    fn a_run_of_described_constructors_is_refused() {
+        let bytes = vec![DESCRIBED; 10_000];
+        assert!(value_length(&bytes).is_err());
+    }
+
+    /// An array has one constructor for every element, so they must all be
+    /// written the same way, whatever each would take alone.
+    #[test]
+    fn array_elements_of_different_sizes_share_one_form() {
+        let long = "x".repeat(300);
+        for items in [
+            vec![Value::Uint(0), Value::Uint(5), Value::Uint(70_000)],
+            vec![Value::Uint(0), Value::Uint(0)],
+            vec![Value::Ulong(0), Value::Ulong(1 << 40)],
+            vec![Value::Int(1), Value::Int(1 << 20)],
+            vec![Value::Long(1), Value::Long(1 << 40)],
+            vec![Value::Bool(true), Value::Bool(false)],
+            vec![Value::String("a".into()), Value::String(long.clone())],
+            vec![Value::Symbol(long.clone()), Value::Symbol("a".into())],
+            vec![Value::Binary(vec![1]), Value::Binary(vec![2; 300])],
+            vec![Value::Uint(5), Value::Uint(6)],
+        ] {
+            roundtrip(&Value::Array(items));
+        }
     }
 }

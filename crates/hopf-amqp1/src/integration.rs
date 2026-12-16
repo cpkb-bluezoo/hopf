@@ -11,11 +11,16 @@
 //!
 //! Env overrides: `HOPF_AMQP1_HOST`, `HOPF_AMQP1_PORT`, `HOPF_AMQP1_USER`,
 //! `HOPF_AMQP1_PASS`, `HOPF_AMQP1_ADDRESS_STYLE` (`rabbitmq` default | `artemis`).
+//!
+//! RabbitMQ does not create a queue when a link is attached to it, so each test
+//! declares its own over AMQP 0-9-1, on the same port, and deletes it after.
 
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use hopf_amqp::client::{AmqpClient, AmqpClientControl, AmqpClientDriver, AmqpClientHandlerFactory};
+use hopf_amqp::codec::{BasicProperties, FieldTable};
 use hopf_core::{Runtime, RuntimeConfig};
 
 use crate::client::{Amqp1Client, Amqp1ClientControl, Amqp1ClientDriver, Amqp1ClientHandlerFactory};
@@ -37,6 +42,127 @@ fn node_address(queue: &str) -> String {
     match std::env::var("HOPF_AMQP1_ADDRESS_STYLE").as_deref() {
         Ok("artemis") => queue.to_string(),
         _ => format!("/queues/{queue}"),
+    }
+}
+
+fn artemis() -> bool {
+    matches!(std::env::var("HOPF_AMQP1_ADDRESS_STYLE").as_deref(), Ok("artemis"))
+}
+
+/// A queue on the broker for as long as this lives. Artemis creates its own
+/// when they are first used.
+struct TestQueue {
+    name: String,
+}
+
+impl TestQueue {
+    fn declare(name: String) -> Self {
+        if !artemis() {
+            change_queue(&name, false).expect("declare the test queue");
+        }
+        Self { name }
+    }
+}
+
+impl Drop for TestQueue {
+    fn drop(&mut self) {
+        if !artemis() {
+            if let Err(e) = change_queue(&self.name, true) {
+                hopf_core::log_warn("amqp1.test.cleanup", format!("queue {}: {e}", self.name));
+            }
+        }
+    }
+}
+
+/// Declare `queue`, or delete it, over AMQP 0-9-1.
+fn change_queue(queue: &str, delete: bool) -> Result<(), String> {
+    let (host, port, user, pass) = broker_creds();
+    let done: Arc<Mutex<Option<Result<(), String>>>> = Arc::default();
+    let rt = Arc::new(Runtime::start(RuntimeConfig::default()).map_err(|e| e.to_string())?);
+    AmqpClient::new(host, port)
+        .credentials(user, pass)
+        .connect(&rt, Arc::new(QueueFactory { queue: queue.into(), delete, done: Arc::clone(&done) }))
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(result) = done.lock().unwrap().clone() {
+            return result;
+        }
+        if Instant::now() > deadline {
+            return Err("no answer from the broker".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct QueueDriver {
+    queue: String,
+    delete: bool,
+    done: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+impl QueueDriver {
+    fn finish(&self, result: Result<(), String>) {
+        self.done.lock().unwrap().get_or_insert(result);
+    }
+}
+
+impl AmqpClientDriver for QueueDriver {
+    fn on_connection_open(&mut self, client: &mut dyn AmqpClientControl) {
+        client.channel_open(1);
+    }
+
+    fn on_channel_open(&mut self, client: &mut dyn AmqpClientControl, channel: u16) {
+        if self.delete {
+            client.queue_delete(channel, &self.queue, false, false);
+        } else {
+            client.queue_declare(channel, &self.queue, false, true, false, false, &FieldTable::new());
+        }
+    }
+
+    fn on_queue_declare_ok(&mut self, client: &mut dyn AmqpClientControl, _: u16, _: &str, _: u32, _: u32) {
+        self.finish(Ok(()));
+        client.connection_close(200, "done");
+    }
+
+    fn on_queue_delete_ok(&mut self, client: &mut dyn AmqpClientControl, _: u16, _: u32) {
+        self.finish(Ok(()));
+        client.connection_close(200, "done");
+    }
+
+    // Nothing is published or consumed here.
+    fn on_exchange_declare_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
+    fn on_consume_ok(&mut self, _: &mut dyn AmqpClientControl, _: u16, _: &str) {}
+    fn on_delivery_start(&mut self, _: u16, _: &str, _: u64, _: bool, _: &str, _: &str, _: &BasicProperties, _: u64) {}
+    fn on_delivery_data(&mut self, _: u16, _: &[u8]) {}
+    fn on_delivery_complete(&mut self, _: &mut dyn AmqpClientControl, _: u16) {}
+
+    fn on_channel_close(&mut self, _: &mut dyn AmqpClientControl, _: u16, code: u16, text: &str) {
+        self.finish(Err(format!("channel closed: {code} {text}")));
+    }
+
+    fn on_error(&mut self, err: &std::io::Error) {
+        self.finish(Err(err.to_string()));
+    }
+
+    fn on_disconnected(&mut self) {
+        self.finish(Err("disconnected".into()));
+    }
+}
+
+struct QueueFactory {
+    queue: String,
+    delete: bool,
+    done: Arc<Mutex<Option<Result<(), String>>>>,
+}
+
+impl AmqpClientHandlerFactory for QueueFactory {
+    fn create(&self) -> Box<dyn AmqpClientDriver> {
+        Box::new(QueueDriver {
+            queue: self.queue.clone(),
+            delete: self.delete,
+            done: Arc::clone(&self.done),
+        })
     }
 }
 
@@ -181,7 +307,8 @@ fn wait_for(
 #[test]
 fn publish_consume_roundtrip() {
     let (host, port, user, pass) = broker_creds();
-    let queue = format!("hopf.amqp1.integ.{}", std::process::id());
+    let declared = TestQueue::declare(format!("hopf.amqp1.integ.{}", std::process::id()));
+    let queue = declared.name.clone();
 
     let state = Arc::new(Mutex::new(State::default()));
     let rt = Arc::new(Runtime::start(RuntimeConfig::default()).expect("runtime"));
@@ -224,7 +351,8 @@ fn amqps_publish_consume_roundtrip_over_implicit_tls() {
     }
     let connector = hopf_core::connector_from_pem(&ca_path, &[]).expect("tls connector");
 
-    let queue = format!("hopf.amqp1.integ.tls.{}", std::process::id());
+    let declared = TestQueue::declare(format!("hopf.amqp1.integ.tls.{}", std::process::id()));
+    let queue = declared.name.clone();
     let state = Arc::new(Mutex::new(State::default()));
     let rt = Arc::new(Runtime::start(RuntimeConfig::default()).expect("runtime"));
     Amqp1Client::new(host, tls_port)

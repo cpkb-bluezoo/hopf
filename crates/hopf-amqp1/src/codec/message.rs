@@ -316,18 +316,18 @@ impl MessageParser {
         loop {
             match self.state {
                 State::Streaming { remaining } => {
-                    if !self.scratch.is_empty() {
-                        let n = (remaining as usize).min(self.scratch.len());
-                        let chunk: Vec<u8> = self.scratch.drain(..n).collect();
-                        if n > 0 {
-                            handler.data_chunk(&chunk);
-                        }
-                        self.state = State::Streaming { remaining: remaining - n as u32 };
-                        continue;
-                    }
+                    // Before looking for more: what is buffered now belongs
+                    // to the next section.
                     if remaining == 0 {
                         handler.end_data();
                         self.state = State::AwaitingSection;
+                        continue;
+                    }
+                    if !self.scratch.is_empty() {
+                        let n = (remaining as usize).min(self.scratch.len());
+                        let chunk: Vec<u8> = self.scratch.drain(..n).collect();
+                        handler.data_chunk(&chunk);
+                        self.state = State::Streaming { remaining: remaining - n as u32 };
                         continue;
                     }
                     if input.is_empty() {
@@ -704,5 +704,27 @@ mod tests {
         assert_eq!(h.data, b"one");
         assert_eq!(h2.data, b"two");
         assert!(h2.errors.is_empty());
+    }
+
+    /// What follows a data section is often already buffered when the section
+    /// ends: another data section, or a footer.
+    #[test]
+    fn sections_after_a_data_section_in_the_same_chunk_are_read() {
+        let mut bytes = data_section_header(3);
+        bytes.extend_from_slice(b"one");
+        bytes.extend(data_section_header(3));
+        bytes.extend_from_slice(b"two");
+        // On a thread of its own, so that a parser that goes round for ever
+        // fails the test instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut parser = MessageParser::new();
+            let mut got = Collect::default();
+            parser.feed(&bytes, &mut got);
+            parser.end_message(&mut got);
+            tx.send((got.data, got.ended_data, got.ended_message, got.errors.len())).ok();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the parser never returned");
+        assert_eq!(got, (b"onetwo".to_vec(), 2, 1, 0));
     }
 }
