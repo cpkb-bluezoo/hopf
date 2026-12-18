@@ -20,7 +20,12 @@ type WriteFn = fn(&mut dyn Endpoint, &[u8]);
 /// write. Each message is made as the connection has room for it, so that a
 /// zone transfer to a slow client is not held whole.
 #[derive(Default, Clone)]
-pub(super) struct Outbox(Arc<Mutex<VecDeque<Pending>>>);
+pub(super) struct Outbox {
+    queue: Arc<Mutex<VecDeque<Pending>>>,
+    /// Close the connection's sending side after an answer: a DoQ stream
+    /// carries one query.
+    finish: bool,
+}
 
 struct Pending {
     messages: Encoded,
@@ -29,6 +34,16 @@ struct Pending {
 }
 
 impl Outbox {
+    /// For a connection that carries a single query, and is closed once that
+    /// is answered.
+    #[cfg(feature = "doq")]
+    pub(super) fn for_one_query() -> Self {
+        Self {
+            finish: true,
+            ..Self::default()
+        }
+    }
+
     /// Send the answer to one query: at once if it is a single message,
     /// otherwise after any transfer already being written.
     fn send(&self, endpoint: &mut dyn Endpoint, mut messages: Encoded, outstanding: Option<Outstanding>, write: WriteFn) {
@@ -37,20 +52,28 @@ impl Outbox {
         };
         let Some(second) = messages.next() else {
             write(endpoint, &first);
+            self.sent(endpoint);
             return;
         };
-        self.0.lock().unwrap().push_back(Pending {
+        self.queue.lock().unwrap().push_back(Pending {
             messages: Box::new([first, second].into_iter().chain(messages)),
             outstanding,
         });
         self.pump(endpoint, write);
     }
 
+    /// An answer has been written whole.
+    fn sent(&self, endpoint: &mut dyn Endpoint) {
+        if self.finish {
+            endpoint.close();
+        }
+    }
+
     /// Write while there is room, and ask to be called back when there is
     /// none.
     fn pump(&self, endpoint: &mut dyn Endpoint, write: WriteFn) {
         loop {
-            let mut queue = self.0.lock().unwrap();
+            let mut queue = self.queue.lock().unwrap();
             let Some(front) = queue.front_mut() else {
                 return;
             };
@@ -70,6 +93,7 @@ impl Outbox {
                     drop(queue);
                     if let Some(done) = done {
                         drop(done.outstanding);
+                        self.sent(endpoint);
                     }
                 }
             }

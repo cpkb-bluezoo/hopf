@@ -486,12 +486,13 @@ fn a_large_zone_transfers_over_doq() {
     use hopf_quic::{connect_quic, QuicClientConfig, QuicConnectConfig};
     use std::sync::{mpsc, Arc};
 
-    /// Asks for the zone, and reports when the closing SOA has arrived.
+    /// Asks for the zone, and reports when the server has finished the stream,
+    /// with how many records came if the closing SOA was among them.
     struct Axfr {
         buf: Vec<u8>,
         records: usize,
         soas: usize,
-        done: mpsc::Sender<usize>,
+        done: mpsc::Sender<Option<usize>>,
     }
 
     impl ProtocolHandler for Axfr {
@@ -517,13 +518,12 @@ fn a_large_zone_transfers_over_doq() {
                 self.buf.drain(..2 + len);
                 self.records += message.answers.len();
                 self.soas += message.answers.iter().filter(|r| r.raw_type == 6).count();
-                if self.soas == 2 {
-                    let _ = self.done.send(self.records);
-                }
             }
         }
 
-        fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+        fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {
+            let _ = self.done.send((self.soas == 2).then_some(self.records));
+        }
 
         fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &std::io::Error) {}
     }
@@ -564,7 +564,8 @@ fn a_large_zone_transfers_over_doq() {
     ))
     .unwrap();
 
-    assert_eq!(finished.recv_timeout(Duration::from_secs(60)).expect("the transfer stalled"), records + 1);
+    let got = finished.recv_timeout(Duration::from_secs(60)).expect("the stream was never finished");
+    assert_eq!(got, Some(records + 1));
     client.shutdown();
     server.shutdown();
 }
