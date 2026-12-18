@@ -611,7 +611,8 @@ impl ProtocolHandler for SocksConnectionHandler {
                         return;
                     }
                     Phase::Relay(other, activity) => {
-                        crate::relay::forward(activity, other, &self.metrics.bytes_upstream, data);
+                        let counter = &self.metrics.bytes_upstream;
+                        crate::relay::forward(activity, &activity.upstream, endpoint, other, counter, data);
                         *data = &[];
                         return;
                     }

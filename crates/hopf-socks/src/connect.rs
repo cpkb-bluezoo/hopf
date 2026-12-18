@@ -189,9 +189,11 @@ impl ProtocolHandler for SocksUpstreamHandler {
         self.shared.set_outcome(ConnectOutcome::Connected(endpoint.handle()));
     }
 
-    fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+    fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
         hopf_core::with_slice(buf, |data| {
-            crate::relay::forward(&self.shared.activity, &self.client, &self.metrics.bytes_downstream, data);
+            let activity = &self.shared.activity;
+            let counter = &self.metrics.bytes_downstream;
+            crate::relay::forward(activity, &activity.downstream, endpoint, &self.client, counter, data);
             *data = &[];
         });
     }

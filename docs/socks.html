@@ -214,6 +214,7 @@
 </tr>
 </tbody>
 </table>
+<p>A CONNECT or BIND relay goes at the pace of its slower side. While the receiving connection has no room, the sending one is not read (above 256&nbsp;KiB waiting in either direction, until it falls to 64&nbsp;KiB), so TCP holds the sender back and the proxy's memory stays bounded however much is sent. A relay whose receiver takes nothing for the idle timeout is closed, and the sender released; what is already queued for that receiver is kept until it reads or disconnects.</p>
 <p>An unrecognized address type (SOCKS5) gets the specific RFC 1928 §6 <code>AddressTypeNotSupported</code> reply rather than a bare connection close, once the request's version and command framing are already known-good. A destination a hostname resolves to more than one address is checked against <em>every</em> resolved address, not just the first - if any is denied, the whole request is rejected, so a multi-answer DNS response can't bypass the policy by ordering.</p>
       <h2 id="authentication">Authentication</h2>
 <p>The server offers no-auth (<code>0x00</code>) by default. Attaching a <code>SocksAuthenticator</code> to <code>SocksConnectionHandlerFactory::with_authenticator</code> flips two things at once: SOCKS5 no longer offers no-auth even if the client asks for it (only <code>0x02</code>, username/password, is selected), and SOCKS4/4a requests - which carry no credential field to check - are rejected outright rather than treated as an implicit identity claim.</p>

@@ -1555,3 +1555,128 @@ fn client_udp_associate_rejects_socks4_outright() {
     thread::sleep(Duration::from_millis(300));
     assert!(sender.lock().unwrap().is_none(), "SOCKS4 has no UDP ASSOCIATE — on_ready must never fire");
 }
+
+/// More than the loopback socket buffers and a connection's outbound limit
+/// can hold between them.
+const MORE_THAN_FITS: usize = 32 * 1024 * 1024;
+
+/// A CONNECT through a fresh proxy: the client's end and the target's.
+fn relayed_pair() -> (Arc<Runtime>, TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = listener.local_addr().unwrap();
+    let (rt, proxy) = start_socks_server(Arc::new(AllowAll), None);
+
+    let mut client = TcpStream::connect(proxy).unwrap();
+    client.write_all(&[0x05, 1, 0x00]).unwrap();
+    assert_eq!(read_exact_within(&mut client, 2, Duration::from_secs(5)), vec![0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&target.port().to_be_bytes());
+    client.write_all(&req).unwrap();
+    let reply = read_exact_within(&mut client, 10, Duration::from_secs(5));
+    assert_eq!(reply[1], 0x00, "expected Succeeded reply");
+
+    let (accepted, _) = listener.accept().unwrap();
+    (rt, client, accepted)
+}
+
+/// Send far more than can be buffered from `from` while `to` reads nothing,
+/// then read it all. The sender must be made to wait, and nothing be lost.
+fn a_slow_reader_holds_the_sender_back(mut from: TcpStream, mut to: TcpStream) {
+    let byte = |i: usize| (i / 7 % 251) as u8;
+    let mut writing = from.try_clone().unwrap();
+    writing.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
+    let writer = thread::spawn(move || {
+        let data: Vec<u8> = (0..MORE_THAN_FITS).map(byte).collect();
+        writing.write_all(&data)
+    });
+
+    thread::sleep(Duration::from_secs(1));
+    assert!(!writer.is_finished(), "everything was accepted from the sender with nothing reading it");
+
+    to.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut got = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while got < MORE_THAN_FITS {
+        let n = match to.read(&mut buf) {
+            Ok(0) => panic!("relay closed after {got} of {MORE_THAN_FITS} bytes"),
+            Ok(n) => n,
+            Err(e) => panic!("after {got} of {MORE_THAN_FITS} bytes: {e}"),
+        };
+        assert!(buf[..n].iter().enumerate().all(|(i, &b)| b == byte(got + i)), "corrupted near byte {got}");
+        got += n;
+    }
+    writer.join().unwrap().unwrap();
+    // Still usable.
+    from.write_all(b"after").unwrap();
+    assert_eq!(read_exact_within(&mut to, 5, Duration::from_secs(5)), b"after");
+}
+
+#[test]
+fn a_slow_target_holds_the_client_back() {
+    let (_rt, client, target) = relayed_pair();
+    a_slow_reader_holds_the_sender_back(client, target);
+}
+
+#[test]
+fn a_slow_client_holds_the_target_back() {
+    let (_rt, client, target) = relayed_pair();
+    a_slow_reader_holds_the_sender_back(target, client);
+}
+
+/// What was sent before the sender closed is still delivered, however long the
+/// receiver takes to read it.
+#[test]
+fn nothing_is_lost_when_a_held_back_sender_closes() {
+    let (_rt, mut client, mut target) = relayed_pair();
+    let writer = thread::spawn(move || client.write_all(&vec![7u8; MORE_THAN_FITS]));
+    thread::sleep(Duration::from_millis(500));
+    target.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut got = Vec::new();
+    target.read_to_end(&mut got).unwrap();
+    writer.join().unwrap().unwrap();
+    assert_eq!(got.len(), MORE_THAN_FITS);
+}
+
+#[test]
+fn both_directions_carry_far_more_than_fits_at_once() {
+    let (_rt, client, target) = relayed_pair();
+    let ends = [(client.try_clone().unwrap(), 1u8), (target.try_clone().unwrap(), 2u8)];
+    let writers = ends.map(|(mut end, byte)| {
+        thread::spawn(move || end.write_all(&vec![byte; MORE_THAN_FITS]))
+    });
+    let readers = [(client, 2u8), (target, 1u8)].map(|(mut end, byte)| {
+        thread::spawn(move || {
+            end.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut got = 0;
+            while got < MORE_THAN_FITS {
+                let n = end.read(&mut buf).unwrap();
+                assert!(n > 0, "closed after {got} bytes");
+                assert!(buf[..n].iter().all(|&b| b == byte));
+                got += n;
+            }
+            // Kept open until the other direction is done too.
+            end
+        })
+    });
+    let _ends = readers.map(|reader| reader.join().unwrap());
+    for writer in writers {
+        writer.join().unwrap().unwrap();
+    }
+}
+
+/// A side that goes away while the other is held back still takes the relay
+/// down, so the sender does not wait for ever.
+#[test]
+fn a_reader_that_leaves_releases_a_held_back_sender() {
+    let (_rt, client, mut target) = relayed_pair();
+    target.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    let writer = thread::spawn(move || target.write_all(&vec![0u8; MORE_THAN_FITS]));
+    thread::sleep(Duration::from_millis(500));
+    drop(client);
+    let err = writer.join().unwrap().expect_err("the relay should have closed");
+    assert!(
+        !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+        "still waiting: {err}"
+    );
+}
