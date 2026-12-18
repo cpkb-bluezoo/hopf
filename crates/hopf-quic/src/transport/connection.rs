@@ -202,6 +202,16 @@ struct ClientRestart {
     congestion: CongestionAlgorithm,
 }
 
+/// RFC 9000 section 10.2: what is left of a connection this side has closed.
+/// It answers further packets with its CONNECTION_CLOSE until `until`.
+struct Closing {
+    until: Instant,
+    /// The datagram that said so, sent again as it is (section 10.2.1). There
+    /// is none if there were no keys to say it with.
+    close: Option<(Transmit, Vec<u8>)>,
+    received: u32,
+}
+
 /// In-tree QUIC connection.
 pub struct Connection {
     side: Side,
@@ -245,6 +255,8 @@ pub struct Connection {
     handshake_done: bool,
     handshake_done_pending: bool,
     closed: bool,
+    /// Kept while a connection this side closed is in its closing period.
+    closing: Option<Closing>,
     idle_timeout: Duration,
     /// Local advertised idle timeout in ms (0 = infinite).
     local_idle_timeout_ms: u64,
@@ -612,6 +624,7 @@ impl Connection {
             handshake_done: false,
             handshake_done_pending: false,
             closed: false,
+            closing: None,
             idle_timeout,
             local_idle_timeout_ms,
             last_activity: now,
@@ -778,6 +791,7 @@ impl Connection {
             handshake_done: false,
             handshake_done_pending: false,
             closed: false,
+            closing: None,
             idle_timeout,
             local_idle_timeout_ms,
             last_activity: now,
@@ -1002,7 +1016,7 @@ impl Connection {
     /// Next timeout (idle, keep-alive, or loss detection).
     pub fn poll_timeout(&self) -> Option<Instant> {
         if self.closed {
-            return None;
+            return self.closing.as_ref().map(|c| c.until);
         }
         let idle = self.last_activity + self.idle_timeout;
         let mut next = idle;
@@ -1034,6 +1048,9 @@ impl Connection {
     /// Handle timeout.
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.closed {
+            if self.closing.as_ref().is_some_and(|c| now >= c.until) {
+                self.closing = None;
+            }
             return;
         }
         self.handle_probe_timeout(now);
@@ -1115,8 +1132,31 @@ impl Connection {
         self.closed = true;
         let mut payload = Vec::new();
         writer::connection_close_app(&mut payload, error_code.0, reason.as_ref());
-        self.queue_packet(SpaceId::Data, payload, Vec::new(), true, false, now);
+        let sent = self.queue_packet(SpaceId::Data, payload, Vec::new(), true, false, now);
+        self.begin_closing(now, sent);
         self.flush_pending_packets(now);
+    }
+
+    /// Start the closing period, of three probe timeouts (RFC 9000 section
+    /// 10.2). `sent` says the CONNECTION_CLOSE is the last datagram queued.
+    fn begin_closing(&mut self, now: Instant, sent: bool) {
+        self.closing = Some(Closing {
+            until: now + 3 * self.probe_timeout(),
+            close: self.transmits.back().filter(|_| sent).cloned(),
+            received: 0,
+        });
+    }
+
+    /// Whether the connection is over, closing period or not.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Whether there is nothing left to do for the connection, so it may be
+    /// discarded. A connection the peer closed, or that timed out, is at once;
+    /// one closed from this side is after its closing period.
+    pub fn is_drained(&self) -> bool {
+        self.closed && self.closing.is_none()
     }
 
     /// Handle an endpoint→connection event: an inbound datagram, or the
@@ -1421,6 +1461,14 @@ impl Connection {
     /// Receive a decrypted-path datagram (may contain coalesced packets).
     pub fn handle_packet(&mut self, now: Instant, data: &[u8]) {
         if self.closed {
+            // Closing: say so again, after the 1st, 2nd, 4th, 8th... datagram
+            // (RFC 9000 section 10.2.1 asks for a limit).
+            if let Some(closing) = &mut self.closing {
+                closing.received = closing.received.saturating_add(1);
+                if closing.received.is_power_of_two() {
+                    self.transmits.extend(closing.close.clone());
+                }
+            }
             return;
         }
         self.last_activity = now;
@@ -2274,14 +2322,19 @@ impl Connection {
         let mut payload = Vec::new();
         writer::connection_close(&mut payload, code, reason.as_bytes());
         let now = self.last_activity;
-        for space in [SpaceId::Data, SpaceId::Handshake, SpaceId::Initial] {
-            if self.space(space).secrets.is_some() && self.queue_packet(space, payload.clone(), Vec::new(), false, false, now) {
-                break;
-            }
-        }
+        let sent = [SpaceId::Data, SpaceId::Handshake, SpaceId::Initial].into_iter().any(|space| {
+            self.space(space).secrets.is_some() && self.queue_packet(space, payload.clone(), Vec::new(), false, false, now)
+        });
+        self.begin_closing(now, sent);
         self.events.push_back(Event::ConnectionLost {
             reason: ConnectionError::TransportError { code, reason: reason.to_string() },
         });
+    }
+
+    /// Close with a transport error, as a protocol violation would.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) fn fail_for_test(&mut self, code: u64) {
+        self.fail_transport(code, "test");
     }
 
     fn maybe_establish(&mut self) {
@@ -7575,5 +7628,38 @@ mod tests {
         assert_eq!(conn.remote_address(), old, "client did not return to its old path");
         assert_eq!(conn.rem_cid, old_cid);
         assert!(conn.probe.is_none());
+    }
+
+    /// RFC 9000 section 10.2.1: a closed connection answers further packets
+    /// with its CONNECTION_CLOSE, less and less often, until the closing
+    /// period of three probe timeouts is over.
+    #[test]
+    fn a_closed_connection_repeats_its_close_until_the_closing_period_ends() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let mut buf = Vec::new();
+        while conn.poll_transmit(now, &mut buf).is_some() {}
+        conn.close(now, VarInt::from_u32(7), Bytes::new());
+        assert!(conn.poll_transmit(now, &mut buf).is_some(), "the close itself");
+        let close = buf.clone();
+        assert!(conn.poll_transmit(now, &mut buf).is_none());
+
+        let remote = conn.path.remote;
+        let mut repeats = 0;
+        for _ in 0..16 {
+            conn.handle_datagram_from(now, remote, &[0x40; 64]);
+            while conn.poll_transmit(now, &mut buf).is_some() {
+                assert_eq!(buf, close);
+                repeats += 1;
+            }
+        }
+        assert_eq!(repeats, 5, "after datagrams 1, 2, 4, 8 and 16");
+
+        let end = conn.poll_timeout().expect("the end of the closing period");
+        assert!(end > now && end <= now + Duration::from_secs(10), "{:?}", end - now);
+        conn.handle_timeout(end);
+        assert_eq!(conn.poll_timeout(), None);
+        conn.handle_datagram_from(end, remote, &[0x40; 64]);
+        assert!(conn.poll_transmit(end, &mut buf).is_none(), "answered after the closing period");
     }
 }

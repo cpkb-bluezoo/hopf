@@ -50,6 +50,10 @@ fn security_info_from_conn(conn: &Connection) -> SecurityInfo {
 }
 
 pub(crate) enum DriverCmd {
+    /// Look into the driver, from a test.
+    #[cfg(all(test, feature = "integration"))]
+    #[allow(private_interfaces)] // only this module's tests send it
+    Inspect(Box<dyn FnOnce(&mut Driver) + Send>),
     StreamWritable { stream_id: StreamId },
     StreamReadable { stream_id: StreamId },
     StreamClose { stream_id: StreamId },
@@ -149,12 +153,21 @@ impl QuicDriverHandle {
     ///
     /// The driver will flush any queued application writes (e.g. H3 GOAWAY),
     /// then send CONNECTION_CLOSE on every open connection, transmit those
-    /// datagrams, and only then stop.  Using just `active.store(false)` would
-    /// skip all of that.
+    /// datagrams, tell each stream's handler it is `disconnected`, and only
+    /// then stop. So do not call this holding a lock those handlers take.
+    /// Dropping the handle does the same.
     pub fn shutdown(mut self) {
         let _ = self.cmd_tx.send(DriverCmd::Shutdown);
         let _ = self.waker.wake();
         self.join_driver_thread();
+    }
+
+    /// From now on neither [`Self::shutdown`] nor dropping the handle waits
+    /// for the driver thread: it closes its connections and stops in its own
+    /// time. For an owner that may let go while holding a lock that a stream
+    /// handler takes.
+    pub fn detach(&mut self) {
+        self.join = None;
     }
 
     /// Whether the driver thread is still running (not shut down). A live
@@ -598,6 +611,9 @@ struct ConnSlot {
     local_keys: HashMap<StreamKey, StreamId>,
     /// RFC 9221 DATAGRAMs that hit `SendDatagramError::Blocked`.
     pending_app_datagrams: std::collections::VecDeque<Bytes>,
+    /// The connection is over and its streams have been told. The slot stays
+    /// while the transport is still closing.
+    ended: bool,
 }
 
 fn spawn_driver(
@@ -1022,6 +1038,7 @@ impl Driver {
                             app: None,
                             local_keys: HashMap::new(),
                             pending_app_datagrams: std::collections::VecDeque::new(),
+                            ended: false,
                         },
                     );
                     // 0-RTT: open the first bi stream (and any queued
@@ -1092,10 +1109,16 @@ impl Driver {
             self.detect_migrations();
             self.drive_apps();
             self.flush_all_transmits()?;
+            self.discard_drained();
             self.sync_udp_interest(poll)?;
         }
 
-        if self.shutting_down {
+        // The loop ends only once the driver is shut down or its handle
+        // dropped, and in the latter case the command may still be unread.
+        if !self.shutting_down {
+            self.notify_disconnecting();
+        }
+        {
             // Final pass: flush any application bytes written during
             // `notify_disconnecting` (e.g. H3 GOAWAY on the control stream),
             // then send QUIC CONNECTION_CLOSE on every open connection and
@@ -1110,6 +1133,7 @@ impl Driver {
                 if let Some(slot) = self.connections.get_mut(ch) {
                     slot.conn.close(now, VarInt::from_u32(0), Bytes::new());
                 }
+                self.end_connection(*ch, None);
             }
             let _ = self.flush_all_transmits();
             self.active.store(false, Ordering::Release);
@@ -1210,6 +1234,8 @@ impl Driver {
                     self.shutting_down = true;
                 }
                 DriverCmd::Task(task) => task(),
+                #[cfg(all(test, feature = "integration"))]
+                DriverCmd::Inspect(look) => look(self),
                 DriverCmd::ScheduleTimer {
                     delay,
                     callback,
@@ -1288,7 +1314,8 @@ impl Driver {
                 "open_bi is only supported on client (non-hooks) drivers",
             ));
         }
-        let Some(ch) = self.connections.keys().next().copied() else {
+        let live = self.connections.iter().find(|(_, s)| !s.conn.is_closed());
+        let Some(ch) = live.map(|(ch, _)| *ch) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "no QUIC connection to open a stream on",
@@ -1420,6 +1447,7 @@ impl Driver {
                         app: None,
                         local_keys: HashMap::new(),
                         pending_app_datagrams: std::collections::VecDeque::new(),
+                        ended: false,
                     },
                 );
             }
@@ -1469,6 +1497,9 @@ impl Driver {
 
         // App events.
         while let Some(slot) = self.connections.get_mut(&ch) {
+            if slot.ended {
+                break;
+            }
             let event = slot.conn.poll();
             let Some(event) = event else { break };
             match event {
@@ -1810,11 +1841,7 @@ impl Driver {
                     }
                 }
                 DatagramDecode::CloseConnection { error_code } => {
-                    if let Some(slot) = self.connections.get_mut(&ch) {
-                        if let Ok(code) = VarInt::from_u64(u64::from(error_code)) {
-                            slot.conn.close(Instant::now(), code, Bytes::new());
-                        }
-                    }
+                    self.close_connection(ch, u64::from(error_code));
                     return;
                 }
             }
@@ -2265,10 +2292,7 @@ impl Driver {
             io::ErrorKind::ConnectionAborted,
             format!("connection closed with application error {error_code:#x}"),
         );
-        for (_, mut stream) in slot.streams.drain() {
-            stream.endpoint.mark_closed();
-            stream.handler.error(&mut stream.endpoint, &err);
-        }
+        self.end_connection(ch, Some(err));
     }
 
     /// Tear down a stream. `err` is `Some` for abnormal teardown
@@ -2290,26 +2314,52 @@ impl Driver {
         }
     }
 
-    /// Tear down every stream on a lost connection. Clean local shutdown
+    /// A connection the transport reports as lost. Clean local shutdown
     /// (`LocallyClosed`) still calls `disconnected`; every other
     /// [`ConnectionError`] is mapped to an `io::Error` and delivered via
-    /// `ProtocolHandler::error` (Gumdrop `QuicConnectionCloseException`
-    /// pattern) so protocols can read application / transport error codes.
+    /// `ProtocolHandler::error` so protocols can read application /
+    /// transport error codes.
     fn on_connection_lost(&mut self, ch: ConnectionHandle, reason: ConnectionError) {
-        let err = connection_lost_io_error(reason);
-        self.endpoint.forget(ch);
-        if let Some(mut slot) = self.connections.remove(&ch) {
-            let ids: Vec<_> = slot.streams.keys().copied().collect();
-            for id in ids {
-                if let Some(mut stream) = slot.streams.remove(&id) {
-                    stream.endpoint.mark_closed();
-                    match &err {
-                        Some(e) => stream.handler.error(&mut stream.endpoint, e),
-                        None => stream.handler.disconnected(&mut stream.endpoint),
-                    }
+        self.end_connection(ch, connection_lost_io_error(reason));
+    }
+
+    /// The connection is over, however that came about: tell its streams
+    /// (`error` with `err`, or `disconnected` without) and let go of what
+    /// would write to it. [`Self::discard_drained`] removes the rest once the
+    /// transport has finished with it.
+    fn end_connection(&mut self, ch: ConnectionHandle, err: Option<io::Error>) {
+        let Some(slot) = self.connections.get_mut(&ch) else {
+            return;
+        };
+        if std::mem::replace(&mut slot.ended, true) {
+            return;
+        }
+        slot.app = None;
+        slot.client_pending_open = false;
+        slot.pending_open_bi.clear();
+        slot.pending_app_datagrams.clear();
+        for (_, mut stream) in slot.streams.drain() {
+            if !std::mem::replace(&mut stream.app_notified, true) {
+                stream.endpoint.mark_closed();
+                match &err {
+                    Some(e) => stream.handler.error(&mut stream.endpoint, e),
+                    None => stream.handler.disconnected(&mut stream.endpoint),
                 }
             }
         }
+    }
+
+    /// Forget the connections that have ended and have nothing left to send
+    /// or answer (RFC 9000 section 10.2).
+    fn discard_drained(&mut self) {
+        let endpoint = &mut self.endpoint;
+        self.connections.retain(|ch, slot| {
+            let keep = !(slot.ended && slot.conn.is_drained());
+            if !keep {
+                endpoint.forget(*ch);
+            }
+            keep
+        });
     }
 
     fn flush_all_transmits(&mut self) -> io::Result<()> {
@@ -4914,6 +4964,222 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(total.load(SeqCst), SIZE, "transfer stalled");
+        server.shutdown();
+    }
+
+    fn inspect<R: Send + 'static>(
+        handle: &QuicDriverHandle,
+        look: impl FnOnce(&mut Driver) -> R + Send + 'static,
+    ) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle
+            .cmd_tx
+            .send(DriverCmd::Inspect(Box::new(move |driver| {
+                let _ = tx.send(look(driver));
+            })))
+            .unwrap();
+        let _ = handle.waker.wake();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..250 {
+            if ready() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    type Ended = Arc<StdMutex<Option<String>>>;
+
+    /// Records what reached a server stream and how it ended, and may close
+    /// the whole connection once data arrives.
+    struct Watched {
+        close_with: Option<u32>,
+        got: Arc<StdMutex<Vec<u8>>>,
+        ended: Ended,
+    }
+
+    impl ProtocolHandler for Watched {
+        fn connected(&mut self, _: &mut dyn Endpoint) {}
+        fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+            hopf_core::with_slice(buf, |data| {
+                self.got.lock().unwrap().extend_from_slice(data);
+                *data = &[];
+            });
+            if let Some(code) = self.close_with.take() {
+                endpoint.close_connection(code);
+            }
+        }
+        fn disconnected(&mut self, _: &mut dyn Endpoint) {
+            self.ended.lock().unwrap().get_or_insert_with(|| "disconnected".into());
+        }
+        fn error(&mut self, _: &mut dyn Endpoint, err: &io::Error) {
+            self.ended.lock().unwrap().get_or_insert_with(|| format!("error: {err}"));
+        }
+    }
+
+    /// A server and a client with one stream that has said "request".
+    struct Pair {
+        server: QuicDriverHandle,
+        client: QuicDriverHandle,
+        server_got: Arc<StdMutex<Vec<u8>>>,
+        server_ended: Ended,
+        client_ended: Ended,
+    }
+
+    fn pair(server_closes_with: Option<u32>) -> Pair {
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
+        let server_got = Arc::new(StdMutex::new(Vec::new()));
+        let server_ended = Ended::default();
+        let (got, ended) = (Arc::clone(&server_got), Arc::clone(&server_ended));
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(move || {
+                Box::new(Watched {
+                    close_with: server_closes_with,
+                    got: Arc::clone(&got),
+                    ended: Arc::clone(&ended),
+                }) as Box<dyn ProtocolHandler>
+            }),
+        ))
+        .unwrap();
+        let client_ended = Ended::default();
+        let ended = Arc::clone(&client_ended);
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            Arc::new(move || {
+                Box::new(Ending { then: None, ended: Arc::clone(&ended) }) as Box<dyn ProtocolHandler>
+            }),
+        ))
+        .unwrap();
+        Pair { server, client, server_got, server_ended, client_ended }
+    }
+
+    impl Pair {
+        fn connections(handle: &QuicDriverHandle) -> usize {
+            inspect(handle, |driver| driver.connections.len())
+        }
+
+        fn wait_for_request(&self) {
+            eventually("the request", || self.server_got.lock().unwrap().as_slice() == b"request");
+        }
+    }
+
+    #[test]
+    fn a_connection_the_server_closed_is_discarded_after_its_closing_period() {
+        let pair = pair(Some(7));
+        eventually("the client to hear of the close", || pair.client_ended.lock().unwrap().is_some());
+        eventually("the server to discard the connection", || Pair::connections(&pair.server) == 0);
+        assert!(pair.server_ended.lock().unwrap().as_deref().is_some_and(|e| e.starts_with("error: ")));
+        pair.client.shutdown();
+        pair.server.shutdown();
+    }
+
+    #[test]
+    fn open_bi_fails_once_the_client_has_closed_its_connection() {
+        let pair = pair(None);
+        pair.wait_for_request();
+        inspect(&pair.client, |driver| {
+            let ch = *driver.connections.keys().next().expect("a connection");
+            driver.close_connection(ch, 0);
+        });
+        let again = pair.client.open_bi(Arc::new(|| Box::new(NopHandler) as Box<dyn ProtocolHandler>));
+        assert!(again.is_err(), "a stream was accepted on a closed connection");
+        eventually("the client to discard the connection", || Pair::connections(&pair.client) == 0);
+        pair.client.shutdown();
+        pair.server.shutdown();
+    }
+
+    #[test]
+    fn a_transport_error_close_reaches_the_peer() {
+        let pair = pair(None);
+        pair.wait_for_request();
+        inspect(&pair.server, |driver| {
+            let slot = driver.connections.values_mut().next().expect("a connection");
+            slot.conn.fail_for_test(0x0a);
+        });
+        eventually("the client to hear of the error", || pair.client_ended.lock().unwrap().is_some());
+        eventually("the server to discard the connection", || Pair::connections(&pair.server) == 0);
+        pair.client.shutdown();
+        pair.server.shutdown();
+    }
+
+    #[test]
+    fn shutting_the_driver_down_tells_its_streams() {
+        let pair = pair(None);
+        pair.wait_for_request();
+        let Pair { server, client, server_ended, .. } = pair;
+        server.shutdown();
+        assert_eq!(server_ended.lock().unwrap().as_deref(), Some("disconnected"));
+        client.shutdown();
+    }
+
+    #[test]
+    fn a_datagram_that_closes_the_connection_tells_its_streams() {
+        struct CloseOnDatagram(Ended);
+        impl QuicConnection for CloseOnDatagram {
+            fn connected(&mut self, _api: &mut dyn QuicConnApi) {}
+            fn accept_bi(&mut self, _stream_id: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(Watched {
+                    close_with: None,
+                    got: Arc::default(),
+                    ended: Arc::clone(&self.0),
+                })
+            }
+            fn accept_uni(&mut self, _stream_id: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(NopHandler)
+            }
+            fn decode_datagram(&mut self, _data: &[u8]) -> DatagramDecode {
+                DatagramDecode::CloseConnection { error_code: 0x33 }
+            }
+        }
+        /// Sends a request and then a datagram.
+        struct RequestThenDatagram;
+        impl ProtocolHandler for RequestThenDatagram {
+            fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+                endpoint.send(b"request");
+                let handle = endpoint.handle();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(200));
+                    handle.with_endpoint(|ep| ep.send_datagram(b"boom").unwrap());
+                });
+            }
+            fn receive(&mut self, _: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+                hopf_core::with_slice(buf, |data| *data = &[]);
+            }
+            fn disconnected(&mut self, _: &mut dyn Endpoint) {}
+            fn error(&mut self, _: &mut dyn Endpoint, _: &io::Error) {}
+        }
+
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
+        let ended = Ended::default();
+        let at_server = Arc::clone(&ended);
+        let server = listen_quic_hooks(crate::QuicListenHooksConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(move || Box::new(CloseOnDatagram(Arc::clone(&at_server))) as Box<dyn QuicConnection>),
+        ))
+        .unwrap();
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            Arc::new(|| Box::new(RequestThenDatagram) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        eventually("the server's stream to be told", || ended.lock().unwrap().is_some());
+        eventually("the server to discard the connection", || {
+            inspect(&server, |driver| driver.connections.len()) == 0
+        });
+        client.shutdown();
         server.shutdown();
     }
 }

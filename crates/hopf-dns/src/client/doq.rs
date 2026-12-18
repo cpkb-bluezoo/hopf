@@ -8,8 +8,9 @@
 //! rather than dialled fresh every time — matching [`super::TcpDnsConnectionPool`]
 //! for TCP/DoT.
 //!
-//! Driver handles are retained on the pool until it is dropped (dropping a
-//! [`QuicDriverHandle`] shuts down the driver).
+//! Driver handles are retained on the pool until it is dropped. Dropping a
+//! [`QuicDriverHandle`] shuts the driver down; the pool does not wait for its
+//! thread, so queries still in flight then fail a moment later.
 //!
 //! **0-RTT / session resumption:** reusing a live connection avoids a full
 //! handshake on subsequent queries. hopf-quic PEM builders leave TLS early
@@ -110,12 +111,15 @@ impl DoqConnectionPool {
             self.entries.remove(&server);
         }
 
-        let handle = connect_quic(QuicConnectConfig::new(
+        let mut handle = connect_quic(QuicConnectConfig::new(
             server,
             Arc::clone(client),
             server_name.to_string(),
             factory,
         ))?;
+        // The pool is used, and dropped from, under its owner's lock, which
+        // the handlers of queries still in flight take.
+        handle.detach();
         self.entries.insert(
             server,
             DoqPoolEntry {

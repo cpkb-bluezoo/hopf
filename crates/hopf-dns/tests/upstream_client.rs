@@ -782,3 +782,75 @@ fn doq_queries_that_race_the_handshake_are_answered_or_recover() {
 
 #[allow(dead_code)]
 fn unused(_: UdpSocket) {}
+
+/// Replacing a pooled connection must not wait for the old one's streams to
+/// be told: the caller may hold a lock their handlers take, as the resolver
+/// does.
+#[cfg(feature = "doq")]
+#[test]
+fn doq_pool_can_replace_a_connection_under_a_lock_its_handlers_take() {
+    use hopf_dns::client::{DnsClientTransportHandler, DoqConnectionPool};
+
+    struct TakesLock(Arc<Mutex<DoqConnectionPool>>, mpsc::Sender<()>);
+    impl DnsClientTransportHandler for TakesLock {
+        fn on_response(&mut self, _server: SocketAddr, _data: &[u8]) {}
+        fn on_error(&mut self, _server: SocketAddr, _err: std::io::Error) {
+            drop(self.0.lock().unwrap());
+            let _ = self.1.send(());
+        }
+    }
+
+    use hopf_core::{HandshakeConfig, HandshakeMode, HandshakeRole};
+    use hopf_dns::server::{
+        listen_dns_doq, DnsQueryCallback, DnsQueryHandler, DnsService, DnsServiceHandle, QueryContext,
+    };
+
+    /// Never answers, and says that it has been asked.
+    struct Hold(Mutex<mpsc::Sender<()>>, Mutex<Vec<DnsQueryCallback>>);
+    impl DnsQueryHandler for Hold {
+        fn handle_query(&self, _q: &DnsMessage, _ctx: &QueryContext, callback: DnsQueryCallback) {
+            self.1.lock().unwrap().push(callback);
+            let _ = self.0.lock().unwrap().send(());
+        }
+    }
+
+    let server_id = Identity::new("localhost");
+    let server_config = hopf_quic::server_config_from_tls_builder(
+        &hopf_core::ServerTlsBuilder::new()
+            .credentials(server_id.credentials())
+            .alpn(&[b"doq"]),
+    )
+    .unwrap();
+    let (asked, was_asked) = mpsc::channel();
+    let handle = DnsServiceHandle::new(DnsService::with_handler(Hold(Mutex::new(asked), Mutex::default())));
+    let driver = listen_dns_doq("127.0.0.1:0".parse().unwrap(), server_config, handle).unwrap();
+    let mut trust = hopf_core::crypto::TrustStore::new();
+    trust.add_anchor(server_id.der());
+    let client_config = Arc::new(hopf_quic::QuicClientConfig::from_handshake(HandshakeConfig {
+        role: HandshakeRole::Client,
+        mode: HandshakeMode::Quic,
+        alpn: vec![Bytes::from_static(b"doq")],
+        trust_store: Some(trust),
+        ..Default::default()
+    }));
+    let addr = driver.local_addr;
+    let pool = Arc::new(Mutex::new(DoqConnectionPool::new()));
+    let (told, hears) = mpsc::channel();
+    let hang = query(1, "hang-1.test").serialize().unwrap();
+
+    let handler = Box::new(TakesLock(Arc::clone(&pool), told.clone()));
+    pool.lock().unwrap().send_query(addr, &client_config, "localhost", &hang, handler).unwrap();
+    was_asked.recv_timeout(Duration::from_secs(5)).expect("the server never saw the first query");
+
+    // Another server name for the same address: the connection is replaced.
+    let (done, replaced) = mpsc::channel();
+    let shared = Arc::clone(&pool);
+    thread::spawn(move || {
+        let handler = Box::new(TakesLock(Arc::clone(&shared), told));
+        let _ = shared.lock().unwrap().send_query(addr, &client_config, "other.test", &hang, handler);
+        let _ = done.send(());
+    });
+    replaced.recv_timeout(Duration::from_secs(5)).expect("deadlocked replacing the connection");
+    hears.recv_timeout(Duration::from_secs(5)).expect("the first query was never told");
+    driver.shutdown();
+}
