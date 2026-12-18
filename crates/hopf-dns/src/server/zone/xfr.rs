@@ -3,7 +3,10 @@
 //! Server side of zone transfer: AXFR (RFC 5936) and IXFR (RFC 1995)
 //! response messages.
 
-use super::model::{serial_gt, Zone};
+use std::iter::{self, Peekable};
+use std::sync::Arc;
+
+use super::model::{serial_gt, JournalEntry, Zone};
 use crate::wire::{DnsMessage, DnsResourceRecord, FLAG_AA, FLAG_RA};
 
 /// Payload budget per message. Well under the 64 KiB a TCP message may
@@ -15,64 +18,86 @@ fn estimate(rr: &DnsResourceRecord) -> usize {
     rr.name.len() + 2 + 10 + rr.rdata.len()
 }
 
-/// Pack `rrs` into response messages for `query`. The question is echoed in
-/// the first message only (RFC 5936 §2.2.1).
-fn pack(query: &DnsMessage, rrs: Vec<DnsResourceRecord>) -> Vec<DnsMessage> {
-    let shell = |first: bool| {
-        let mut m = query.response_template(0);
-        m.flags &= !FLAG_RA;
-        m.flags |= FLAG_AA;
-        if !first {
-            m.questions.clear();
+type Records = Box<dyn Iterator<Item = DnsResourceRecord> + Send>;
+
+/// The response messages of one transfer, each packed when it is asked for, so
+/// that a zone is never held a second time. The question is echoed in the
+/// first message only (RFC 5936 §2.2.1).
+pub(crate) struct XfrMessages {
+    template: DnsMessage,
+    records: Peekable<Records>,
+    first: bool,
+    done: bool,
+}
+
+impl Iterator for XfrMessages {
+    type Item = DnsMessage;
+
+    fn next(&mut self) -> Option<DnsMessage> {
+        if self.done {
+            return None;
         }
-        m
-    };
-    let mut out = Vec::new();
-    let mut cur = shell(true);
-    let mut size = 0;
-    for rr in rrs {
-        let n = estimate(&rr);
-        if size > 0 && size + n > MESSAGE_BUDGET {
-            out.push(std::mem::replace(&mut cur, shell(false)));
-            size = 0;
+        let mut message = self.template.clone();
+        if !std::mem::take(&mut self.first) {
+            message.questions.clear();
         }
-        size += n;
-        cur.answers.push(rr);
+        let mut size = 0;
+        while let Some(rr) = self.records.peek() {
+            let n = estimate(rr);
+            if size > 0 && size + n > MESSAGE_BUDGET {
+                break;
+            }
+            size += n;
+            message.answers.extend(self.records.next());
+        }
+        self.done = self.records.peek().is_none();
+        Some(message)
     }
-    out.push(cur);
-    out
+}
+
+fn pack(query: &DnsMessage, records: impl Iterator<Item = DnsResourceRecord> + Send + 'static) -> XfrMessages {
+    let mut template = query.response_template(0);
+    template.flags &= !FLAG_RA;
+    template.flags |= FLAG_AA;
+    XfrMessages {
+        template,
+        records: (Box::new(records) as Records).peekable(),
+        first: true,
+        done: false,
+    }
 }
 
 /// AXFR: SOA, every other record, SOA again.
-pub(crate) fn axfr(query: &DnsMessage, zone: &Zone) -> Vec<DnsMessage> {
-    let mut rrs = zone.records();
-    rrs.push(zone.soa_record());
-    pack(query, rrs)
+pub(crate) fn axfr(query: &DnsMessage, zone: &Zone) -> XfrMessages {
+    pack(query, zone.record_stream().chain(iter::once(zone.soa_record())))
+}
+
+/// One step of history in RFC 1995 order: the old SOA, then what went; the new
+/// SOA, then what came.
+fn difference(entry: &Arc<JournalEntry>) -> Vec<DnsResourceRecord> {
+    let is_soa = |r: &&DnsResourceRecord| r.raw_type == TYPE_SOA;
+    let side = |records: &[DnsResourceRecord]| {
+        let soa = records.iter().filter(is_soa);
+        soa.chain(records.iter().filter(|r| !is_soa(r))).cloned().collect::<Vec<_>>()
+    };
+    let mut out = side(&entry.deleted);
+    out.extend(side(&entry.added));
+    out
 }
 
 /// IXFR for a client at `client_serial` (RFC 1995 §4): nothing to do, the
 /// journalled differences, or (when the journal does not reach back) an
 /// AXFR-style full transfer.
-pub(crate) fn ixfr(query: &DnsMessage, zone: &Zone, client_serial: u32) -> Vec<DnsMessage> {
+pub(crate) fn ixfr(query: &DnsMessage, zone: &Zone, client_serial: u32) -> XfrMessages {
     let current = zone.soa_record();
     if !serial_gt(zone.serial(), client_serial) {
-        return pack(query, vec![current]);
+        return pack(query, iter::once(current));
     }
     let Some(entries) = zone.changes_since(client_serial) else {
         return axfr(query, zone);
     };
-    let mut rrs = vec![current.clone()];
-    for e in entries {
-        // Old SOA, then what went; new SOA, then what came.
-        let (old_soa, deleted): (Vec<_>, Vec<_>) = e.deleted.into_iter().partition(|r| r.raw_type == TYPE_SOA);
-        let (new_soa, added): (Vec<_>, Vec<_>) = e.added.into_iter().partition(|r| r.raw_type == TYPE_SOA);
-        rrs.extend(old_soa);
-        rrs.extend(deleted);
-        rrs.extend(new_soa);
-        rrs.extend(added);
-    }
-    rrs.push(current);
-    pack(query, rrs)
+    let differences = entries.into_iter().flat_map(|e| difference(&e));
+    pack(query, iter::once(current.clone()).chain(differences).chain(iter::once(current)))
 }
 
 #[cfg(test)]
@@ -80,6 +105,14 @@ mod tests {
     use super::*;
     use crate::wire::{DnsQuestion, DnsType};
     use std::net::Ipv4Addr;
+
+    fn axfr(query: &DnsMessage, zone: &Zone) -> Vec<DnsMessage> {
+        super::axfr(query, zone).collect()
+    }
+
+    fn ixfr(query: &DnsMessage, zone: &Zone, client_serial: u32) -> Vec<DnsMessage> {
+        super::ixfr(query, zone, client_serial).collect()
+    }
 
     fn zone_with(n: usize) -> Zone {
         let mut text = String::from("$TTL 60\n@ SOA ns h 1 2 3 4 5\n NS ns\nns A 192.0.2.1\n");

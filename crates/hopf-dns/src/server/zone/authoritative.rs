@@ -17,6 +17,7 @@ use super::options::{ZoneFileMode, ZoneOptions};
 use super::rdata::TYPE_HINFO;
 use super::{update, xfr};
 use crate::server::handler::{DnsQueryCallback, DnsQueryHandler, HandlerOutcome, QueryContext};
+use crate::server::messages;
 use crate::server::minimal_any::{MinimalAnyDisabled, MinimalAnyEnabled, MinimalAnyPolicy};
 use crate::wire::{
     normalize_name, DnsClass, DnsMessage, DnsResourceRecord, DnsType, FLAG_AA, FLAG_RA, FLAG_TC,
@@ -440,7 +441,7 @@ fn transfer(
     if !slot.options.allow_transfer.allows(ctx.peer().ip(), ctx.tsig_key()) {
         return HandlerOutcome::Respond(plain(query, RCODE_REFUSED));
     }
-    let messages = if q.raw_qtype == TYPE_IXFR {
+    let mut responses = if q.raw_qtype == TYPE_IXFR {
         // RFC 1995 §3: the client's SOA is in the authority section.
         let have = query
             .authorities
@@ -459,14 +460,16 @@ fn transfer(
         // RFC 5936 §4.2 wants AXFR on TCP. A one-message IXFR may go over
         // UDP (RFC 1995 §2); anything else is truncated so the client
         // retries over TCP.
-        if q.raw_qtype == TYPE_IXFR && messages.len() == 1 {
-            return HandlerOutcome::Respond(messages.into_iter().next().unwrap());
+        if q.raw_qtype == TYPE_IXFR {
+            if let (Some(only), None) = (responses.next(), responses.next()) {
+                return HandlerOutcome::Respond(only);
+            }
         }
         let mut r = authoritative(query, RCODE_NOERROR);
         r.flags |= FLAG_TC;
         return HandlerOutcome::Respond(r);
     }
-    HandlerOutcome::Sequence(messages)
+    HandlerOutcome::Sequence(messages(responses))
 }
 
 /// Build the response to an ordinary query against one zone.

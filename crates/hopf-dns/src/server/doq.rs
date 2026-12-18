@@ -9,7 +9,7 @@ use std::sync::Arc;
 use hopf_core::{Endpoint, ProtocolHandler};
 use hopf_quic::{listen_quic, QuicDriverHandle, QuicListenConfig, QuicServerConfig};
 
-use crate::server::framed::{dispatch_to_endpoint, write_length_prefixed, ConnectionState};
+use crate::server::framed::{dispatch_to_endpoint, write_length_prefixed, ConnectionState, Outbox};
 use crate::server::{DnsServiceHandle, DnsTransport};
 
 /// ALPN for DoQ.
@@ -31,6 +31,7 @@ pub fn listen_dns_doq(
                 service: svc.clone(),
                 buf: Vec::new(),
                 conn: ConnectionState::default(),
+                outbox: Outbox::default(),
             }) as Box<dyn ProtocolHandler>
         }),
     ))
@@ -40,6 +41,7 @@ struct DoqServerHandler {
     service: DnsServiceHandle,
     buf: Vec<u8>,
     conn: ConnectionState,
+    outbox: Outbox,
 }
 
 impl ProtocolHandler for DoqServerHandler {
@@ -65,6 +67,7 @@ impl ProtocolHandler for DoqServerHandler {
                     DnsTransport::Doq,
                     write_length_prefixed,
                     None,
+                    &self.outbox,
                 ) {
                     // RFC 9250 §4.3: a malformed DNS message on the stream is
                     // a protocol violation, not something to silently drop.

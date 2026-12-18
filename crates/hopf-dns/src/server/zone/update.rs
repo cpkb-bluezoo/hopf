@@ -303,12 +303,12 @@ mod tests {
         apply(&mut primary, &update(vec![], vec![a("new.example.com", [1, 1, 1, 1])]));
         apply(&mut primary, &update(vec![], vec![special("host.example.com", 1, CLASS_ANY, vec![])]));
         for e in primary.changes_since(10).unwrap() {
-            secondary.apply_diff(e.deleted, e.added).unwrap();
+            secondary.apply_diff(e.deleted.clone(), e.added.clone()).unwrap();
         }
         assert_eq!(secondary.records(), primary.records());
         assert_eq!(secondary.serial(), 12);
         // A diff that does not start at our serial is rejected.
         let stale = primary.changes_since(10).unwrap().remove(0);
-        assert!(secondary.apply_diff(stale.deleted, stale.added).is_err());
+        assert!(secondary.apply_diff(stale.deleted.clone(), stale.added.clone()).is_err());
     }
 }

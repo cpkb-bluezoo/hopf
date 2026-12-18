@@ -55,7 +55,7 @@ rcgen = { workspace = true }
 # crates.io before this crate is, and a dev-dependency with a version has to
 # resolve there.
 hopf-otel = { path = "../hopf-otel" }
-hopf-core = { workspace = true, features = ["ed448"] }
+hopf-core = { workspace = true, features = ["ed448", "testing"] }
 
 [[test]]
 name = "authoritative"

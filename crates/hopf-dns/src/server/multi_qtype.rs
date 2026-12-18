@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use super::handler::{DnsQueryCallback, DnsQueryHandler, HandlerOutcome, QueryContext};
 use super::telemetry::Telemetry;
-use super::{DnsServerMetrics, MessageSink};
+use super::{messages, one, DnsServerMetrics, MessageSink, Messages};
 use crate::multi_qtype::{
     add_edns_option, encode_mqtype_response_option, find_mqtype_option, without_option, EDNS_OPTION_MQTYPE_QUERY,
 };
@@ -75,18 +75,23 @@ pub(super) fn merge(
     query: Arc<DnsMessage>,
     ctx: QueryContext,
     extra: Vec<DnsType>,
-    mut primary: Vec<DnsMessage>,
+    mut primary: Messages,
     done: MessageSink,
 ) {
     metrics.lock().unwrap().mqtype_queries += 1;
-    let rcode = (primary.len() == 1).then(|| primary[0].rcode());
+    let first = primary.next();
+    let single = primary.peek().is_none();
+    let Some(mut first) = first else {
+        return done(primary);
+    };
+    let rcode = single.then(|| first.rcode());
     match rcode {
         Some(RCODE_NXDOMAIN) => {
             // The name does not exist, so no type of it does: every extra
             // type is answered, with nothing.
             telemetry.multi_qtype(ctx.transport(), 0);
-            add_edns_option(&mut primary[0], &encode_mqtype_response_option(&extra));
-            done(primary);
+            add_edns_option(&mut first, &encode_mqtype_response_option(&extra));
+            done(one(first));
         }
         Some(RCODE_NOERROR) if !extra.is_empty() => {
             let mut sub_queries = Vec::with_capacity(extra.len());
@@ -107,10 +112,10 @@ pub(super) fn merge(
             metrics.lock().unwrap().mqtype_subqueries += sub_queries.len() as u64;
             telemetry.multi_qtype(ctx.transport(), sub_queries.len() as u64);
             let gather = Arc::new(Mutex::new(Gather {
-                slots: vec![None; sub_queries.len()],
+                slots: sub_queries.iter().map(|_| None).collect(),
                 remaining: sub_queries.len(),
                 finish: Some(Box::new(move |slots| {
-                    let mut response = primary.remove(0);
+                    let mut response = first;
                     let mut covered = Vec::new();
                     for (t, slot) in extra.iter().zip(slots) {
                         // A decline, an error or a sequence leaves the type
@@ -123,7 +128,7 @@ pub(super) fn merge(
                         }
                     }
                     add_edns_option(&mut response, &encode_mqtype_response_option(&covered));
-                    done(vec![response]);
+                    done(one(response));
                 })),
             }));
             for (index, sub) in sub_queries.iter().enumerate() {
@@ -148,10 +153,8 @@ pub(super) fn merge(
         }
         _ => {
             telemetry.multi_qtype(ctx.transport(), 0);
-            if let Some(first) = primary.first_mut() {
-                add_edns_option(first, &encode_mqtype_response_option(&[]));
-            }
-            done(primary);
+            add_edns_option(&mut first, &encode_mqtype_response_option(&[]));
+            done(messages(std::iter::once(first).chain(primary)));
         }
     }
 }

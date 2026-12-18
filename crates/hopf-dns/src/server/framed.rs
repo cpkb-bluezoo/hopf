@@ -3,6 +3,7 @@
 //! Length-prefixed DNS over a byte stream (RFC 1035 §4.2.2): cleartext TCP
 //! here, and the shared framing handler used by the DoT listener.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,7 +11,71 @@ use std::sync::{Arc, Mutex};
 
 use hopf_core::{ConnHandle, Endpoint, ProtocolHandler, Runtime, SecurityInfo, TcpListenerConfig};
 
-use super::{ConnectionInfo, DnsServiceHandle, DnsTransport, WireSink};
+use super::{ConnectionInfo, DnsServiceHandle, DnsTransport, Encoded};
+
+/// Writes one response, framed, to a connection.
+type WriteFn = fn(&mut dyn Endpoint, &[u8]);
+
+/// The answers of several messages that a stream connection has still to
+/// write. Each message is made as the connection has room for it, so that a
+/// zone transfer to a slow client is not held whole.
+#[derive(Default, Clone)]
+pub(super) struct Outbox(Arc<Mutex<VecDeque<Pending>>>);
+
+struct Pending {
+    messages: Encoded,
+    /// The query is in flight until its last message has been written.
+    outstanding: Option<Outstanding>,
+}
+
+impl Outbox {
+    /// Send the answer to one query: at once if it is a single message,
+    /// otherwise after any transfer already being written.
+    fn send(&self, endpoint: &mut dyn Endpoint, mut messages: Encoded, outstanding: Option<Outstanding>, write: WriteFn) {
+        let Some(first) = messages.next() else {
+            return;
+        };
+        let Some(second) = messages.next() else {
+            write(endpoint, &first);
+            return;
+        };
+        self.0.lock().unwrap().push_back(Pending {
+            messages: Box::new([first, second].into_iter().chain(messages)),
+            outstanding,
+        });
+        self.pump(endpoint, write);
+    }
+
+    /// Write while there is room, and ask to be called back when there is
+    /// none.
+    fn pump(&self, endpoint: &mut dyn Endpoint, write: WriteFn) {
+        loop {
+            let mut queue = self.0.lock().unwrap();
+            let Some(front) = queue.front_mut() else {
+                return;
+            };
+            if endpoint.write_room() == 0 {
+                drop(queue);
+                let outbox = self.clone();
+                endpoint.on_write_ready(Some(Box::new(move |endpoint| outbox.pump(endpoint, write))));
+                return;
+            }
+            match front.messages.next() {
+                Some(bytes) => {
+                    drop(queue);
+                    write(endpoint, &bytes);
+                }
+                None => {
+                    let done = queue.pop_front();
+                    drop(queue);
+                    if let Some(done) = done {
+                        drop(done.outstanding);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Cleartext DNS over TCP (RFC 1035 §4.2.2, RFC 7766). Required for zone
 /// transfers and for clients that retry a truncated UDP answer.
@@ -116,7 +181,7 @@ enum ReplyState {
     /// that arrives now is written directly, with no hop.
     Dispatching,
     /// Answered during dispatch; the dispatcher writes it on its way out.
-    Answered(Vec<Vec<u8>>),
+    Answered(Encoded, Option<Outstanding>),
     /// Dispatch has returned: an answer must re-enter the connection's
     /// reactor.
     Detached,
@@ -126,21 +191,23 @@ enum ReplyState {
 /// `endpoint`, however and wherever it is produced. Returns `false` if
 /// `payload` is not a DNS message.
 ///
-/// Answered inline, the responses are written to `endpoint` before this
-/// returns. Answered later, possibly from another thread, they are written
+/// A single response answered inline is written to `endpoint` before this
+/// returns; several are written from `outbox` as there is room. Answered later, possibly from another thread, they are written
 /// when the connection's own reactor runs the task queued through its
 /// [`ConnHandle`](hopf_core::ConnHandle), so the endpoint is only ever
 /// touched on its reactor and several queries may be outstanding at once
 /// (RFC 7766 §6.2.1.1 lets their answers come back in any order).
 /// `write` frames and sends one response.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_to_endpoint(
     service: &DnsServiceHandle,
     endpoint: &mut dyn Endpoint,
     payload: &[u8],
     conn: &ConnectionInfo,
     transport: DnsTransport,
-    write: fn(&mut dyn Endpoint, &[u8]),
+    write: WriteFn,
     in_flight: Option<&Arc<InFlight>>,
+    outbox: &Outbox,
 ) -> bool {
     let state = Arc::new(Mutex::new(ReplyState::Dispatching));
     let handle = endpoint.handle();
@@ -148,29 +215,25 @@ pub(super) fn dispatch_to_endpoint(
     // Finished when the answer is written, or when the service lets go of
     // `reply` without ever calling it.
     let outstanding = in_flight.map(|f| Outstanding::begin(f, handle.clone()));
-    let reply: WireSink = Box::new(move |responses| {
+    let later = outbox.clone();
+    let reply = Box::new(move |responses: Encoded| {
         let mut state = shared.lock().unwrap();
         match *state {
-            ReplyState::Dispatching => *state = ReplyState::Answered(responses),
+            ReplyState::Dispatching => *state = ReplyState::Answered(responses, outstanding),
             _ => {
                 drop(state);
                 handle.with_endpoint(move |ep| {
                     if ep.is_open() {
-                        for bytes in &responses {
-                            write(ep, bytes);
-                        }
+                        later.send(ep, responses, outstanding, write);
                     }
-                    drop(outstanding);
                 });
             }
         }
     });
-    let accepted = service.dispatch_wire_with(payload, conn, transport, reply);
+    let accepted = service.service().dispatch_encoded(payload, conn, transport, reply);
     let answered = std::mem::replace(&mut *state.lock().unwrap(), ReplyState::Detached);
-    if let ReplyState::Answered(responses) = answered {
-        for bytes in &responses {
-            write(endpoint, bytes);
-        }
+    if let ReplyState::Answered(responses, outstanding) = answered {
+        outbox.send(endpoint, responses, outstanding, write);
     }
     accepted
 }
@@ -228,6 +291,7 @@ pub(super) struct FramedServerHandler {
     buf: Vec<u8>,
     conn: ConnectionState,
     in_flight: Arc<InFlight>,
+    outbox: Outbox,
 }
 
 impl FramedServerHandler {
@@ -239,6 +303,7 @@ impl FramedServerHandler {
             buf: Vec::new(),
             conn: ConnectionState::default(),
             in_flight,
+            outbox: Outbox::default(),
         }
     }
 
@@ -287,6 +352,7 @@ impl FramedServerHandler {
                 self.transport,
                 write_length_prefixed,
                 Some(&self.in_flight),
+                &self.outbox,
             );
         }
         self.buf.drain(..used);
@@ -312,3 +378,7 @@ impl ProtocolHandler for FramedServerHandler {
 
     fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
 }
+
+#[cfg(test)]
+#[path = "framed_tests.rs"]
+mod tests;

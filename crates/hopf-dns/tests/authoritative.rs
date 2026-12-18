@@ -411,3 +411,160 @@ fn tsig_gates_transfers_and_updates_and_a_secondary_signs_its_requests() {
     secondary.stop();
     rt.shutdown();
 }
+
+/// A primary's zone of `hosts` TXT records of 250 bytes each.
+fn large_zone(hosts: usize) -> Zone {
+    let mut text = zone_text(1, 3600, 86400);
+    let filler = "x".repeat(250);
+    for i in 0..hosts {
+        text.push_str(&format!("host{i:05} TXT \"{filler}\"\n"));
+    }
+    Zone::from_zone_text(&text, Some("example.org")).unwrap()
+}
+
+/// A zone larger than a connection will queue is transferred whole to a client
+/// that is slow to read it.
+#[test]
+fn a_large_zone_transfers_to_a_slow_client() {
+    let zone = large_zone(40_000);
+    let records = zone.record_count();
+    let rt = Runtime::start(Default::default()).unwrap();
+    let handler = AuthoritativeZoneHandler::builder().zone_with(zone, primary_options()).build().unwrap();
+    let node = Node::start(&rt, free_port(), handler);
+
+    let mut s = TcpStream::connect(node.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let query = DnsMessage::new(3, 0, vec![DnsQuestion::opaque("example.org", 252, 1)], vec![], vec![], vec![]);
+    let bytes = query.serialize().unwrap();
+    s.write_all(&(bytes.len() as u16).to_be_bytes()).unwrap();
+    s.write_all(&bytes).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let (mut got, mut soas, mut size) = (0, 0, 0);
+    while soas < 2 {
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).unwrap_or_else(|e| panic!("after {got} of {records} records: {e}"));
+        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+        s.read_exact(&mut buf).unwrap_or_else(|e| panic!("after {got} of {records} records: {e}"));
+        let message = DnsMessage::parse(&buf).unwrap();
+        got += message.answers.len();
+        soas += message.answers.iter().filter(|r| r.raw_type == 6).count();
+        size += buf.len();
+    }
+    assert_eq!(got, records + 1);
+    assert!(size > 8 * 1024 * 1024, "only {size} bytes");
+    node.stop();
+    rt.shutdown();
+}
+
+/// The signature chain holds over a transfer of many messages, each signed as
+/// it is sent.
+#[test]
+fn a_signed_transfer_of_many_messages_verifies() {
+    let zone = large_zone(3000);
+    let records = zone.record_count();
+    let rt = Runtime::start(Default::default()).unwrap();
+    let options = primary_options().allow_transfer(Acl::tsig_key("xfer-key"));
+    let handler = AuthoritativeZoneHandler::builder().zone_with(zone, options).build().unwrap();
+    let node = Node::start_with(&rt, free_port(), handler, Some(TsigKeyring::new().with_key(tsig_key(1))));
+    let client = ZoneClient::new().with_tsig(tsig_key(1));
+    match client.transfer(node.addr, "example.org", None).unwrap() {
+        Transfer::Full(got) => assert_eq!(got.len(), records),
+        other => panic!("{other:?}"),
+    }
+    node.stop();
+    rt.shutdown();
+}
+
+/// Over DoQ the transfer is written to its stream as the stream has room.
+#[cfg(all(feature = "doq", feature = "server"))]
+#[test]
+fn a_large_zone_transfers_over_doq() {
+    use hopf_core::crypto::TrustStore;
+    use hopf_core::{Bytes, Endpoint, HandshakeConfig, HandshakeMode, HandshakeRole, ProtocolHandler, ServerTlsBuilder};
+    use hopf_dns::server::listen_dns_doq;
+    use hopf_quic::{connect_quic, QuicClientConfig, QuicConnectConfig};
+    use std::sync::{mpsc, Arc};
+
+    /// Asks for the zone, and reports when the closing SOA has arrived.
+    struct Axfr {
+        buf: Vec<u8>,
+        records: usize,
+        soas: usize,
+        done: mpsc::Sender<usize>,
+    }
+
+    impl ProtocolHandler for Axfr {
+        fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+            let query = DnsMessage::new(0, 0, vec![DnsQuestion::opaque("example.org", 252, 1)], vec![], vec![], vec![]);
+            let bytes = query.serialize().unwrap();
+            endpoint.send(&(bytes.len() as u16).to_be_bytes());
+            endpoint.send(&bytes);
+            endpoint.close();
+        }
+
+        fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+            hopf_core::with_slice(buf, |data| {
+                self.buf.extend_from_slice(data);
+                *data = &[];
+            });
+            while self.buf.len() >= 2 {
+                let len = usize::from(u16::from_be_bytes([self.buf[0], self.buf[1]]));
+                if self.buf.len() < 2 + len {
+                    break;
+                }
+                let message = DnsMessage::parse(&self.buf[2..2 + len]).unwrap();
+                self.buf.drain(..2 + len);
+                self.records += message.answers.len();
+                self.soas += message.answers.iter().filter(|r| r.raw_type == 6).count();
+                if self.soas == 2 {
+                    let _ = self.done.send(self.records);
+                }
+            }
+        }
+
+        fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+
+        fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &std::io::Error) {}
+    }
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let credentials = hopf_core::server_credentials_from_pem_bytes(
+        cert.cert.pem().as_bytes(),
+        cert.key_pair.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let server_config =
+        hopf_quic::server_config_from_tls_builder(&ServerTlsBuilder::new().credentials(credentials).alpn(&[b"doq"]))
+            .unwrap();
+    let mut trust = TrustStore::new();
+    trust.add_anchor(Bytes::copy_from_slice(cert.cert.der()));
+    let client_config = Arc::new(QuicClientConfig::from_handshake(HandshakeConfig {
+        role: HandshakeRole::Client,
+        mode: HandshakeMode::Quic,
+        alpn: vec![Bytes::from_static(b"doq")],
+        trust_store: Some(trust),
+        ..Default::default()
+    }));
+
+    let zone = large_zone(40_000);
+    let records = zone.record_count();
+    let handler = AuthoritativeZoneHandler::builder().zone_with(zone, primary_options()).build().unwrap();
+    let handle = DnsServiceHandle::new(DnsService::with_handler(handler));
+    let server = listen_dns_doq("127.0.0.1:0".parse().unwrap(), server_config, handle).unwrap();
+
+    let (done, finished) = mpsc::channel();
+    let client = connect_quic(QuicConnectConfig::new(
+        server.local_addr,
+        client_config,
+        "localhost".to_string(),
+        Arc::new(move || {
+            Box::new(Axfr { buf: Vec::new(), records: 0, soas: 0, done: done.clone() }) as Box<dyn ProtocolHandler>
+        }),
+    ))
+    .unwrap();
+
+    assert_eq!(finished.recv_timeout(Duration::from_secs(60)).expect("the transfer stalled"), records + 1);
+    client.shutdown();
+    server.shutdown();
+}

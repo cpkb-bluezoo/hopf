@@ -110,7 +110,26 @@ pub const DEFAULT_MAX_IN_FLIGHT: usize = 128;
 
 /// Where the messages that answer one request are delivered, exactly once,
 /// possibly from another thread.
-type MessageSink = Box<dyn FnOnce(Vec<DnsMessage>) + Send>;
+type MessageSink = Box<dyn FnOnce(Messages) + Send>;
+
+/// The messages that answer one request, each made when it is wanted: a zone
+/// transfer is not held whole.
+pub(crate) type Messages = std::iter::Peekable<Box<dyn Iterator<Item = DnsMessage> + Send>>;
+
+pub(crate) fn messages<I>(messages: I) -> Messages
+where
+    I: IntoIterator<Item = DnsMessage>,
+    I::IntoIter: Send + 'static,
+{
+    (Box::new(messages.into_iter()) as Box<dyn Iterator<Item = DnsMessage> + Send>).peekable()
+}
+
+fn one(message: DnsMessage) -> Messages {
+    messages(std::iter::once(message))
+}
+
+/// [`Messages`] as they go on the wire, encoded one at a time.
+pub(crate) type Encoded = Box<dyn Iterator<Item = Vec<u8>> + Send>;
 
 /// Where the encoded responses to one wire request are delivered, exactly
 /// once, possibly from another thread. Empty means there is nothing to send.
@@ -337,7 +356,7 @@ impl DnsService {
                 let _ = tx.send(responses);
             }),
         );
-        rx.recv().expect("a dispatched message is always answered")
+        rx.recv().expect("a dispatched message is always answered").collect()
     }
 
     /// The cookie exchange around [`Self::dispatch_handler`]; `done` receives
@@ -354,8 +373,8 @@ impl DnsService {
         let done = if self.telemetry.enabled() {
             self.telemetry.query(transport);
             let (telemetry, started) = (self.telemetry.clone(), std::time::Instant::now());
-            let observed: MessageSink = Box::new(move |responses| {
-                let rcode = responses.first().map_or(0, DnsMessage::rcode);
+            let observed: MessageSink = Box::new(move |mut responses| {
+                let rcode = responses.peek().map_or(0, DnsMessage::rcode);
                 telemetry.response(transport, rcode, started.elapsed());
                 done(responses)
             });
@@ -365,7 +384,7 @@ impl DnsService {
         };
         match crate::cookie::parse_client_cookie(&query.additionals) {
             ClientCookieOption::Absent => self.dispatch_handler(query, conn, transport, tsig_key, done),
-            ClientCookieOption::Malformed => done(vec![query.response_template(RCODE_FORMERR)]),
+            ClientCookieOption::Malformed => done(one(query.response_template(RCODE_FORMERR))),
             ClientCookieOption::Present { client, server } => {
                 let ip_bytes = ip_octets(peer.ip());
                 let mut m = self.metrics.lock().unwrap();
@@ -380,13 +399,15 @@ impl DnsService {
                 self.telemetry.cookie(transport, verified);
                 let option = self.cookies.encode_response_edns_option(&client, &ip_bytes);
                 let with_cookie: MessageSink = Box::new(move |mut out| {
-                    crate::multi_qtype::add_edns_option(&mut out[0], &option);
+                    if let Some(first) = out.peek_mut() {
+                        crate::multi_qtype::add_edns_option(first, &option);
+                    }
                     done(out)
                 });
                 if verified {
                     self.dispatch_handler(query, conn, transport, tsig_key, with_cookie);
                 } else {
-                    with_cookie(vec![query.response_template(0)]);
+                    with_cookie(one(query.response_template(0)));
                 }
             }
         }
@@ -406,7 +427,7 @@ impl DnsService {
         self.metrics.lock().unwrap().queries += 1;
         // RFC 1035 §4.1.1: a message with QR set is a response, not a query.
         if !query.is_query() {
-            return done(vec![query.response_template(RCODE_NOTIMP)]);
+            return done(one(query.response_template(RCODE_NOTIMP)));
         }
         let ctx = QueryContext::from_connection(
             conn,
@@ -420,7 +441,7 @@ impl DnsService {
         let non_query = query.opcode() != OPCODE_QUERY;
         if !non_query && query.questions.is_empty() {
             // RFC 1035 §4.1.2: the question section must not be empty.
-            return done(vec![query.response_template(RCODE_FORMERR)]);
+            return done(one(query.response_template(RCODE_FORMERR)));
         }
         let fallback = if non_query { RCODE_NOTIMP } else { 0 };
         let request = Arc::clone(&query);
@@ -440,12 +461,11 @@ impl DnsService {
             });
         let callback = DnsQueryCallback::new(move |outcome| {
             let responses = match outcome {
-                HandlerOutcome::Respond(resp) => vec![resp],
-                HandlerOutcome::Sequence(seq) if !seq.is_empty() => seq,
-                HandlerOutcome::Sequence(_) | HandlerOutcome::Decline => {
-                    vec![request.response_template(fallback)]
-                }
-                HandlerOutcome::Error(rcode) => vec![request.response_template(rcode)],
+                HandlerOutcome::Respond(resp) => one(resp),
+                // Never empty: the callback declines an empty one.
+                HandlerOutcome::Sequence(seq) => seq,
+                HandlerOutcome::Decline => one(request.response_template(fallback)),
+                HandlerOutcome::Error(rcode) => one(request.response_template(rcode)),
             };
             match multi {
                 Some((extra, handler, metrics, telemetry, ctx)) => {
@@ -539,6 +559,18 @@ impl DnsService {
         transport: DnsTransport,
         reply: WireSink,
     ) -> bool {
+        self.dispatch_encoded(raw, conn, transport, Box::new(move |encoded| reply(encoded.collect())))
+    }
+
+    /// [`Self::dispatch_wire_with`] for a listener that sends a transfer as
+    /// it goes: each message is encoded and signed when it is taken.
+    pub(crate) fn dispatch_encoded(
+        &self,
+        raw: &[u8],
+        conn: &ConnectionInfo,
+        transport: DnsTransport,
+        reply: Box<dyn FnOnce(Encoded) + Send>,
+    ) -> bool {
         let now = tsig::now();
         let use_tsig = !self.keyring.is_empty() && transport != DnsTransport::Doq;
         let mut signer: Option<(String, Vec<u8>)> = None;
@@ -568,7 +600,7 @@ impl DnsService {
                         .map(|reply_bytes| tsig::error_reply(&reply_bytes, &rec, e.code(), now));
                     self.telemetry.query(transport);
                     self.telemetry.response(transport, RCODE_NOTAUTH, std::time::Duration::ZERO);
-                    reply(bytes.into_iter().collect());
+                    reply(Box::new(bytes.into_iter()));
                     return true;
                 }
             },
@@ -576,45 +608,39 @@ impl DnsService {
         let key_name = signer.as_ref().map(|(name, _)| name.clone());
         let udp_limit = query.requested_udp_payload_size() as usize;
         let keyring = Arc::clone(&self.keyring);
-        let done: MessageSink = Box::new(move |mut responses| {
-            if transport == DnsTransport::Udp {
-                responses.truncate(1);
-            }
-            let mut out: Vec<Vec<u8>> = Vec::with_capacity(responses.len());
-            for mut resp in responses {
+        let done: MessageSink = Box::new(move |responses| {
+            let limit = if transport == DnsTransport::Udp { 1 } else { usize::MAX };
+            let mut signer = signer;
+            let mut first = true;
+            // Ends early if a message cannot be encoded.
+            reply(Box::new(responses.take(limit).map_while(move |mut resp| {
                 if transport == DnsTransport::Doq {
                     resp.id = 0;
                 }
-                let Ok(mut bytes) = resp.serialize() else {
-                    return reply(Vec::new());
-                };
+                let mut bytes = resp.serialize().ok()?;
                 if transport == DnsTransport::Udp && bytes.len() > udp_limit {
                     resp.answers.clear();
                     resp.authorities.clear();
                     resp.additionals.clear();
                     resp.flags |= FLAG_TC;
-                    let Ok(truncated) = resp.serialize() else {
-                        return reply(Vec::new());
-                    };
-                    bytes = truncated;
+                    bytes = resp.serialize().ok()?;
                 }
-                out.push(bytes);
-            }
-            if let Some((name, request_mac)) = signer {
-                if let Some(key) = keyring.get(&name) {
-                    let mut prior = request_mac;
-                    for (i, bytes) in out.iter_mut().enumerate() {
+                if let Some((name, prior)) = signer.as_mut() {
+                    if let Some(key) = keyring.get(name) {
                         let chain = Chain {
-                            prior_mac: Some(&prior),
+                            prior_mac: Some(prior),
                             unsigned_since: &[],
                         };
-                        let (signed, mac) = tsig::sign(bytes, key, chain, i > 0, now);
-                        *bytes = signed;
-                        prior = mac;
+                        // Timed as it is sent: a long transfer outlasts the
+                        // signature's fudge.
+                        let (signed, mac) = tsig::sign(&bytes, key, chain, !first, tsig::now());
+                        bytes = signed;
+                        *prior = mac;
                     }
                 }
-            }
-            reply(out)
+                first = false;
+                Some(bytes)
+            })));
         });
         self.dispatch_message(Arc::new(query), conn, transport, key_name.as_deref(), done);
         true

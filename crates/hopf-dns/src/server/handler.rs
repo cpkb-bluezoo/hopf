@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 
 use hopf_core::{Bytes, Runtime, SecurityInfo};
 
-use super::DnsServerMetrics;
+use super::{messages, DnsServerMetrics, Messages};
 use crate::wire::DnsMessage;
 
 /// Transport a message arrived on.
@@ -309,13 +309,12 @@ impl std::fmt::Debug for QueryContext {
 }
 
 /// What a handler decided.
-#[derive(Debug, Clone)]
 pub(crate) enum HandlerOutcome {
     /// One response message.
     Respond(DnsMessage),
     /// Several response messages for one query (AXFR/IXFR on stream
     /// transports). Never empty.
-    Sequence(Vec<DnsMessage>),
+    Sequence(Messages),
     /// Not this handler's business; try the next handler in a chain.
     ///
     /// For a QUERY the shell falls back to an empty `NOERROR`; for another
@@ -370,7 +369,22 @@ impl DnsQueryCallback {
     /// transport that cannot carry more than one (UDP) only the first is
     /// sent; an empty list is a [`decline`](Self::decline).
     pub fn respond_sequence(self, responses: Vec<DnsMessage>) {
-        if responses.is_empty() {
+        self.respond_stream(responses);
+    }
+
+    /// [`respond_sequence`](Self::respond_sequence) for messages made as they
+    /// are wanted, for an answer too large to hold whole: a stream connection
+    /// takes the next one when it has room to send it, so a slow client is
+    /// not queued for. `responses` is advanced on the connection's own
+    /// thread, so it must not block, and it is dropped if the connection goes
+    /// away first.
+    pub fn respond_stream<I>(self, responses: I)
+    where
+        I: IntoIterator<Item = DnsMessage>,
+        I::IntoIter: Send + 'static,
+    {
+        let mut responses = messages(responses);
+        if responses.peek().is_none() {
             self.decline();
         } else {
             self.complete(HandlerOutcome::Sequence(responses));

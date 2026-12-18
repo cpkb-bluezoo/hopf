@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn axfr_from_the_server_side_reassembles() {
         let z = zone();
-        let got = feed(XfrCollector::new(None), &xfr::axfr(&q(TYPE_AXFR), &z)).unwrap();
+        let got = feed(XfrCollector::new(None), &xfr::axfr(&q(TYPE_AXFR), &z).collect::<Vec<_>>()).unwrap();
         match got {
             Some(Transfer::Full(rrs)) => assert_eq!(rrs, z.records()),
             other => panic!("{other:?}"),
@@ -528,7 +528,7 @@ mod tests {
             let upd = build_update("example.com", vec![], vec![add(n, i)]);
             assert!(update::apply(&mut z, &upd).changed);
         }
-        match feed(XfrCollector::new(Some(base)), &xfr::ixfr(&q(TYPE_IXFR), &z, base)).unwrap() {
+        match feed(XfrCollector::new(Some(base)), &xfr::ixfr(&q(TYPE_IXFR), &z, base).collect::<Vec<_>>()).unwrap() {
             Some(Transfer::Incremental(diffs)) => {
                 assert_eq!(diffs.len(), 2);
                 let mut copy = zone();
@@ -540,11 +540,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            feed(XfrCollector::new(Some(z.serial())), &xfr::ixfr(&q(TYPE_IXFR), &z, z.serial())).unwrap(),
+            feed(XfrCollector::new(Some(z.serial())), &xfr::ixfr(&q(TYPE_IXFR), &z, z.serial()).collect::<Vec<_>>()).unwrap(),
             Some(Transfer::UpToDate)
         );
         // Journal does not reach back: an AXFR-style answer to an IXFR.
-        match feed(XfrCollector::new(Some(3)), &xfr::ixfr(&q(TYPE_IXFR), &z, 3)).unwrap() {
+        match feed(XfrCollector::new(Some(3)), &xfr::ixfr(&q(TYPE_IXFR), &z, 3).collect::<Vec<_>>()).unwrap() {
             Some(Transfer::Full(rrs)) => assert_eq!(rrs, z.records()),
             other => panic!("{other:?}"),
         }
@@ -557,7 +557,7 @@ mod tests {
             text.push_str(&format!("host{i}.long-owner-name-so-messages-fill-up A 10.0.{}.{}\n", i / 250, i % 250));
         }
         let z = Zone::from_zone_text(&text, Some("example.com")).unwrap();
-        let msgs = xfr::axfr(&q(TYPE_AXFR), &z);
+        let msgs = xfr::axfr(&q(TYPE_AXFR), &z).collect::<Vec<_>>();
         assert!(msgs.len() > 1);
         match feed(XfrCollector::new(None), &msgs).unwrap() {
             Some(Transfer::Full(rrs)) => assert_eq!(rrs.len(), z.record_count()),
@@ -598,7 +598,7 @@ mod tests {
             }
             Zone::from_zone_text(&text, Some("example.com")).unwrap()
         };
-        let msgs = xfr::axfr(&q(TYPE_AXFR), &z);
+        let msgs = xfr::axfr(&q(TYPE_AXFR), &z).collect::<Vec<_>>();
         assert!(msgs.len() >= sign_which.len(), "{} messages", msgs.len());
         let request = q(TYPE_AXFR).serialize().unwrap();
         let (_, request_mac) = tsig::sign(&request, &key(), Chain::default(), false, tsig::now());

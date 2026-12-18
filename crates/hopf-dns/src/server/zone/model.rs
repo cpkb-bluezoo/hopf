@@ -6,6 +6,8 @@
 //! the root zone's origin is the empty string.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Bound;
+use std::sync::Arc;
 
 use super::error::ZoneError;
 use crate::wire::{decode_name, normalize_name, DnsClass, DnsResourceRecord, DnsType, SoaData};
@@ -68,14 +70,16 @@ pub(crate) struct JournalEntry {
 pub struct Zone {
     origin: String,
     default_ttl: u32,
-    names: BTreeMap<String, Vec<DnsResourceRecord>>,
+    /// Shared with transfers in progress: a change copies only the table of
+    /// names, and the records of the names it touches.
+    names: Arc<BTreeMap<String, Arc<Vec<DnsResourceRecord>>>>,
     /// For each name, how many owner names lie strictly below it. A name
     /// with descendants exists even when it owns no records (an empty
     /// non-terminal, RFC 8020 §2), so it is NODATA rather than NXDOMAIN.
     below: HashMap<String, usize>,
     soa: SoaData,
     soa_ttl: u32,
-    journal: VecDeque<JournalEntry>,
+    journal: VecDeque<Arc<JournalEntry>>,
 }
 
 /// RFC 1982 serial-number "greater than".
@@ -105,7 +109,7 @@ impl Zone {
         let mut zone = Self {
             origin,
             default_ttl,
-            names: BTreeMap::new(),
+            names: Arc::default(),
             below: HashMap::new(),
             soa: SoaData {
                 mname: String::new(),
@@ -153,27 +157,26 @@ impl Zone {
     /// Enforces RFC 1034 §3.6.2: a CNAME owns its name alone. Silently drops
     /// an exact duplicate (RFC 2181 §5).
     fn insert(&mut self, rr: DnsResourceRecord) -> Result<(), ZoneError> {
-        let existed = self.names.contains_key(&rr.name);
-        let list = self.names.entry(rr.name.clone()).or_default();
-        if list.iter().any(|r| same_rr(r, &rr)) {
-            return Ok(());
-        }
-        let conflicts = if rr.raw_type == TYPE_CNAME {
-            !list.is_empty()
-        } else {
-            list.iter().any(|r| r.raw_type == TYPE_CNAME)
-        };
-        if conflicts {
-            if !existed {
-                self.names.remove(&rr.name);
+        let existing = self.names.get(&rr.name);
+        let existed = existing.is_some();
+        if let Some(list) = existing {
+            if list.iter().any(|r| same_rr(r, &rr)) {
+                return Ok(());
             }
-            return Err(ZoneError::new(format!(
-                "CNAME and other data at {}",
-                display(&rr.name)
-            )));
+            let conflicts = if rr.raw_type == TYPE_CNAME {
+                !list.is_empty()
+            } else {
+                list.iter().any(|r| r.raw_type == TYPE_CNAME)
+            };
+            if conflicts {
+                return Err(ZoneError::new(format!(
+                    "CNAME and other data at {}",
+                    display(&rr.name)
+                )));
+            }
         }
         let name = rr.name.clone();
-        list.push(rr);
+        Arc::make_mut(Arc::make_mut(&mut self.names).entry(name.clone()).or_default()).push(rr);
         if !existed {
             self.count_below(&name, 1);
         }
@@ -197,14 +200,24 @@ impl Zone {
 
     /// RFC 2181 §5.2: every RR of an RRset has the same TTL; use the lowest.
     fn harmonise_ttls(&mut self) {
-        for list in self.names.values_mut() {
-            let mut lowest: HashMap<u16, u32> = HashMap::new();
-            for r in list.iter() {
-                let e = lowest.entry(r.raw_type).or_insert(r.ttl);
-                *e = (*e).min(r.ttl);
-            }
-            for r in list.iter_mut() {
-                r.ttl = lowest[&r.raw_type];
+        // Found first, so that what needs no change is not copied.
+        let uneven: Vec<(String, HashMap<u16, u32>)> = self
+            .names
+            .iter()
+            .filter_map(|(name, list)| {
+                let mut lowest: HashMap<u16, u32> = HashMap::new();
+                for r in list.iter() {
+                    let e = lowest.entry(r.raw_type).or_insert(r.ttl);
+                    *e = (*e).min(r.ttl);
+                }
+                list.iter().any(|r| r.ttl != lowest[&r.raw_type]).then(|| (name.clone(), lowest))
+            })
+            .collect();
+        for (name, lowest) in uneven {
+            if let Some(list) = Arc::make_mut(&mut self.names).get_mut(&name) {
+                for r in Arc::make_mut(list) {
+                    r.ttl = lowest[&r.raw_type];
+                }
             }
         }
         if let Some(soa) = self.names.get(&self.origin).and_then(|l| l.iter().find(|r| r.raw_type == TYPE_SOA)) {
@@ -215,15 +228,17 @@ impl Zone {
     // ---- mutation (RFC 2136 updates, zone transfers) ----
 
     fn remove_exact(&mut self, rr: &DnsResourceRecord) -> bool {
-        let Some(list) = self.names.get_mut(&rr.name) else {
+        let Some(pos) = self.names.get(&rr.name).and_then(|l| l.iter().position(|r| same_rr(r, rr))) else {
             return false;
         };
-        let Some(pos) = list.iter().position(|r| same_rr(r, rr)) else {
+        let names = Arc::make_mut(&mut self.names);
+        let Some(list) = names.get_mut(&rr.name) else {
             return false;
         };
+        let list = Arc::make_mut(list);
         list.remove(pos);
         if list.is_empty() {
-            self.names.remove(&rr.name);
+            names.remove(&rr.name);
             let name = rr.name.clone();
             self.count_below(&name, -1);
         }
@@ -276,8 +291,8 @@ impl Zone {
 
     /// Give every record of an RRset `ttl`, journalling the replacement.
     fn retime(&mut self, name: &str, rtype: u16, ttl: u32, ch: &mut Change) {
-        if let Some(list) = self.names.get_mut(name) {
-            for r in list.iter_mut().filter(|r| r.raw_type == rtype) {
+        if let Some(list) = Arc::make_mut(&mut self.names).get_mut(name) {
+            for r in Arc::make_mut(list).iter_mut().filter(|r| r.raw_type == rtype) {
                 ch.deleted.push(r.clone());
                 r.ttl = ttl;
                 ch.added.push(r.clone());
@@ -331,7 +346,7 @@ impl Zone {
             .names
             .get(&name)
             .into_iter()
-            .flatten()
+            .flat_map(|l| l.iter())
             .filter(|r| !(at_apex && (r.raw_type == TYPE_SOA || r.raw_type == TYPE_NS)))
             .cloned()
             .collect();
@@ -366,12 +381,12 @@ impl Zone {
             ch.added.push(new.clone());
             self.set_soa(new, data);
         }
-        self.journal.push_back(JournalEntry {
+        self.journal.push_back(Arc::new(JournalEntry {
             from,
             to: self.soa.serial,
             deleted: ch.deleted,
             added: ch.added,
-        });
+        }));
         while self.journal.len() > JOURNAL_LIMIT {
             self.journal.pop_front();
         }
@@ -380,12 +395,12 @@ impl Zone {
 
     /// Records changed since `serial`, oldest first, if the journal reaches
     /// back that far without a gap (RFC 1995 §4).
-    pub(crate) fn changes_since(&self, serial: u32) -> Option<Vec<JournalEntry>> {
-        let mut out: Vec<JournalEntry> = Vec::new();
+    pub(crate) fn changes_since(&self, serial: u32) -> Option<Vec<Arc<JournalEntry>>> {
+        let mut out: Vec<Arc<JournalEntry>> = Vec::new();
         let mut at = serial;
         for e in &self.journal {
             if e.from == at {
-                out.push(e.clone());
+                out.push(Arc::clone(e));
                 at = e.to;
             }
         }
@@ -440,12 +455,12 @@ impl Zone {
         new_soa.name = self.origin.clone();
         self.set_soa(new_soa, data);
         self.harmonise_ttls();
-        self.journal.push_back(JournalEntry {
+        self.journal.push_back(Arc::new(JournalEntry {
             from,
             to: self.soa.serial,
             deleted,
             added,
-        });
+        }));
         while self.journal.len() > JOURNAL_LIMIT {
             self.journal.pop_front();
         }
@@ -514,16 +529,35 @@ impl Zone {
 
     /// Every record, SOA first (the AXFR order, RFC 5936 §2.2).
     pub fn records(&self) -> Vec<DnsResourceRecord> {
-        let mut out = vec![self.soa_record()];
-        for list in self.names.values() {
-            out.extend(list.iter().filter(|r| !(r.raw_type == TYPE_SOA && r.name == self.origin)).cloned());
-        }
-        out
+        self.record_stream().collect()
+    }
+
+    /// [`Self::records`] one at a time, of the zone as it is now: later
+    /// changes are not seen, and a record is copied only when it is asked for.
+    pub(crate) fn record_stream(&self) -> impl Iterator<Item = DnsResourceRecord> + Send + 'static {
+        let names = Arc::clone(&self.names);
+        let mut after: Option<String> = None;
+        let lists = std::iter::from_fn(move || {
+            let (name, list) = match &after {
+                None => names.iter().next(),
+                Some(after) => names.range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded)).next(),
+            }?;
+            after = Some(name.clone());
+            Some(Arc::clone(list))
+        });
+        let origin = self.origin.clone();
+        std::iter::once(self.soa_record()).chain(lists.flat_map(move |list| {
+            let origin = origin.clone();
+            (0..list.len()).filter_map(move |i| {
+                let r = &list[i];
+                (!(r.raw_type == TYPE_SOA && r.name == origin)).then(|| r.clone())
+            })
+        }))
     }
 
     /// Number of records, including the SOA.
     pub fn record_count(&self) -> usize {
-        self.names.values().map(Vec::len).sum()
+        self.names.values().map(|l| l.len()).sum()
     }
 
     /// Whether `name` owns any record, or has owners below it.
@@ -601,7 +635,7 @@ impl Zone {
             if !self.is_within(&target) {
                 continue;
             }
-            for a in self.names.get(&target).into_iter().flatten() {
+            for a in self.names.get(&target).into_iter().flat_map(|l| l.iter()) {
                 if matches!(a.rtype, Some(DnsType::A) | Some(DnsType::Aaaa)) && !out.iter().any(|g| same_rr(g, a)) {
                     out.push(a.clone());
                 }
