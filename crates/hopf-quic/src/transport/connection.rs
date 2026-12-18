@@ -49,6 +49,12 @@ const MAX_DATAGRAM_SIZE: usize = 1200;
 
 /// Minimum size of a datagram carrying an Initial packet (RFC 9000 §14.1).
 const MIN_INITIAL_DATAGRAM_SIZE: usize = 1200;
+/// APPLICATION_ERROR, which stands for an application's own code where that
+/// may not be sent (RFC 9000 section 10.2.3).
+const APPLICATION_ERROR: u64 = 0x0c;
+/// A TLS alert's error code is this plus its description (RFC 9001 section
+/// 4.8).
+const CRYPTO_ERROR: u64 = 0x100;
 /// TRANSPORT_PARAMETER_ERROR (RFC 9000 section 20.1).
 const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
 /// RFC 9000 section 20.1: the peer sent more data than it was allowed.
@@ -206,9 +212,9 @@ struct ClientRestart {
 /// It answers further packets with its CONNECTION_CLOSE until `until`.
 struct Closing {
     until: Instant,
-    /// The datagram that said so, sent again as it is (section 10.2.1). There
-    /// is none if there were no keys to say it with.
-    close: Option<(Transmit, Vec<u8>)>,
+    /// The datagrams that said so, sent again as they are (section 10.2.1).
+    /// There are none if there were no keys to say it with.
+    close: Vec<(Transmit, Vec<u8>)>,
     received: u32,
 }
 
@@ -1130,19 +1136,43 @@ impl Connection {
         }
         self.qlog_connection_closed(crate::qlog_events::TRIGGER_CLEAN);
         self.closed = true;
-        let mut payload = Vec::new();
-        writer::connection_close_app(&mut payload, error_code.0, reason.as_ref());
-        let sent = self.queue_packet(SpaceId::Data, payload, Vec::new(), true, false, now);
-        self.begin_closing(now, sent);
+        let mut application = Vec::new();
+        writer::connection_close_app(&mut application, error_code.0, reason.as_ref());
+        // Section 10.2.3: the application's code and reason stay out of
+        // Initial and Handshake packets.
+        let mut handshake = Vec::new();
+        writer::connection_close(&mut handshake, APPLICATION_ERROR, b"");
+        let queued = self.queue_close(now, &handshake, application);
+        self.begin_closing(now, queued);
         self.flush_pending_packets(now);
     }
 
+    /// Queue CONNECTION_CLOSE where the peer can read it (RFC 9000 section
+    /// 10.2.3): in 1-RTT once the handshake is confirmed, and until then at
+    /// every level there are keys for. `handshake` is the frame for Initial
+    /// and Handshake packets, `application` the one for 1-RTT and 0-RTT.
+    /// Returns how many datagrams that took.
+    fn queue_close(&mut self, now: Instant, handshake: &[u8], application: Vec<u8>) -> usize {
+        let before = self.transmits.len();
+        self.queue_packet(SpaceId::Data, application, Vec::new(), false, false, now);
+        if !self.handshake_done {
+            // Handshake first: a client that sends it has no more use for
+            // Initial keys, and drops them.
+            for space in [SpaceId::Handshake, SpaceId::Initial] {
+                if self.space(space).secrets.is_some() {
+                    self.queue_packet(space, handshake.to_vec(), Vec::new(), false, false, now);
+                }
+            }
+        }
+        self.transmits.len() - before
+    }
+
     /// Start the closing period, of three probe timeouts (RFC 9000 section
-    /// 10.2). `sent` says the CONNECTION_CLOSE is the last datagram queued.
-    fn begin_closing(&mut self, now: Instant, sent: bool) {
+    /// 10.2). The last `queued` datagrams are the CONNECTION_CLOSE.
+    fn begin_closing(&mut self, now: Instant, queued: usize) {
         self.closing = Some(Closing {
             until: now + 3 * self.probe_timeout(),
-            close: self.transmits.back().filter(|_| sent).cloned(),
+            close: self.transmits.iter().skip(self.transmits.len() - queued).cloned().collect(),
             received: 0,
         });
     }
@@ -1466,7 +1496,7 @@ impl Connection {
             if let Some(closing) = &mut self.closing {
                 closing.received = closing.received.saturating_add(1);
                 if closing.received.is_power_of_two() {
-                    self.transmits.extend(closing.close.clone());
+                    self.transmits.extend(closing.close.iter().cloned());
                 }
             }
             return;
@@ -2131,14 +2161,9 @@ impl Connection {
     }
 
     fn apply_tls_events(&mut self, events: TlsBridgeEvents) {
-        if let Some(msg) = events.failed {
-            self.closed = true;
-            self.events.push_back(Event::ConnectionLost {
-                reason: ConnectionError::TransportError {
-                    code: 0x100,
-                    reason: msg,
-                },
-            });
+        if let Some(error) = events.failed {
+            // The peer is given the alert, not our account of it.
+            self.fail_with(CRYPTO_ERROR + u64::from(error.alert.code()), "", error.message);
             return;
         }
         if let Some((c, s)) = events.handshake_keys {
@@ -2311,23 +2336,26 @@ impl Connection {
     }
 
     /// Close the connection with a transport error: tell the peer with a
-    /// CONNECTION_CLOSE (type 0x1c) in the highest packet space we have keys
-    /// for, and report it locally.
+    /// CONNECTION_CLOSE (type 0x1c), and report it locally.
     fn fail_transport(&mut self, code: u64, reason: &'static str) {
+        self.fail_with(code, reason, reason.to_string());
+    }
+
+    /// [`Self::fail_transport`], sending the peer `wire_reason` while keeping
+    /// `reason` here.
+    fn fail_with(&mut self, code: u64, wire_reason: &str, reason: String) {
         if self.closed {
             return;
         }
         self.qlog_connection_closed(crate::qlog_events::TRIGGER_ERROR);
         self.closed = true;
         let mut payload = Vec::new();
-        writer::connection_close(&mut payload, code, reason.as_bytes());
+        writer::connection_close(&mut payload, code, wire_reason.as_bytes());
         let now = self.last_activity;
-        let sent = [SpaceId::Data, SpaceId::Handshake, SpaceId::Initial].into_iter().any(|space| {
-            self.space(space).secrets.is_some() && self.queue_packet(space, payload.clone(), Vec::new(), false, false, now)
-        });
-        self.begin_closing(now, sent);
+        let queued = self.queue_close(now, &payload, payload.clone());
+        self.begin_closing(now, queued);
         self.events.push_back(Event::ConnectionLost {
-            reason: ConnectionError::TransportError { code, reason: reason.to_string() },
+            reason: ConnectionError::TransportError { code, reason },
         });
     }
 
@@ -7637,6 +7665,7 @@ mod tests {
     fn a_closed_connection_repeats_its_close_until_the_closing_period_ends() {
         let now = Instant::now();
         let mut conn = test_client(now);
+        conn.handshake_done = true;
         let mut buf = Vec::new();
         while conn.poll_transmit(now, &mut buf).is_some() {}
         conn.close(now, VarInt::from_u32(7), Bytes::new());

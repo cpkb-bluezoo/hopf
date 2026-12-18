@@ -1525,4 +1525,118 @@ mod tests {
         }
         assert!(refused, "not closed with PROTOCOL_VIOLATION");
     }
+
+    /// A client's connection and the server's, part way through a handshake.
+    struct Meeting {
+        client: Connection,
+        listener: Endpoint,
+        server: Option<(ConnectionHandle, Connection)>,
+        now: Instant,
+    }
+
+    impl Meeting {
+        fn new(server: ServerConfig, client: ClientConfig) -> Self {
+            let now = Instant::now();
+            let (_, client) = endpoint(false).connect(now, client, remote(), "localhost").unwrap();
+            Self { client, listener: listening(server), server: None, now }
+        }
+
+        fn client_to_server(&mut self) {
+            let mut buf = Vec::new();
+            for datagram in datagrams(&mut self.client, self.now) {
+                match self.listener.handle(self.now, remote(), None, None, datagram.clone(), &mut buf) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        self.server = Some(self.listener.accept(incoming, self.now, &mut buf, None).unwrap());
+                    }
+                    Some(DatagramEvent::ConnectionEvent(..)) => {
+                        let now = self.now;
+                        self.server().handle_datagram_from(now, remote(), &datagram);
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+        }
+
+        fn server_to_client(&mut self) {
+            let now = self.now;
+            for datagram in datagrams(&mut self.server.as_mut().expect("a connection").1, now) {
+                self.client.handle_datagram_from(now, remote(), &datagram);
+            }
+        }
+
+        fn server(&mut self) -> &mut Connection {
+            &mut self.server.as_mut().expect("a connection").1
+        }
+    }
+
+    /// The error code of the CONNECTION_CLOSE that ended `conn`, and whether
+    /// it was the application's.
+    fn closed_by_peer(conn: &mut Connection) -> (u64, bool) {
+        use crate::transport::types::ConnectionError;
+        while let Some(event) = conn.poll() {
+            match event {
+                Event::ConnectionLost { reason: ConnectionError::ConnectionClosed { error_code, .. } } => {
+                    return (error_code.0, false);
+                }
+                Event::ConnectionLost { reason: ConnectionError::ApplicationClosed { error_code, .. } } => {
+                    return (error_code.0, true);
+                }
+                _ => {}
+            }
+        }
+        panic!("the peer never said it had closed");
+    }
+
+    /// RFC 9001 section 4.8: a TLS alert is a CONNECTION_CLOSE with its
+    /// description added to 0x0100.
+    #[test]
+    fn a_server_that_fails_the_tls_handshake_says_why() {
+        let (server, pem) = crate::config::server_config_self_signed(&["localhost"], &[b"test"]).unwrap();
+        let client = crate::config::client_config_for_pem_bytes(&pem, &[b"other"]).unwrap();
+        let mut meeting = Meeting::new(server.transport(), client.transport());
+        meeting.client_to_server();
+        meeting.server_to_client();
+        // no_application_protocol (RFC 7301)
+        assert_eq!(closed_by_peer(&mut meeting.client), (0x100 + 120, false));
+    }
+
+    #[test]
+    fn a_client_that_rejects_the_server_certificate_says_why() {
+        let (server, _) = crate::config::server_config_self_signed(&["localhost"], &[b"test"]).unwrap();
+        let (_, other_pem) = crate::config::server_config_self_signed(&["localhost"], &[b"test"]).unwrap();
+        let client = crate::config::client_config_for_pem_bytes(&other_pem, &[b"test"]).unwrap();
+        let mut meeting = Meeting::new(server.transport(), client.transport());
+        meeting.client_to_server();
+        meeting.server_to_client();
+        meeting.client_to_server();
+        let (code, application) = closed_by_peer(meeting.server());
+        assert!(!application && (0x101..0x200).contains(&code), "{code:#x}");
+    }
+
+    /// RFC 9000 section 10.2.3: before the handshake is done a close goes at
+    /// every level the peer might be able to read, and an application's
+    /// error becomes APPLICATION_ERROR there.
+    #[test]
+    fn a_server_closing_during_the_handshake_is_heard() {
+        let (server, client) = tls_pair();
+        let mut meeting = Meeting::new(server, client);
+        meeting.client_to_server();
+        // The server's flight is lost: the client has Initial keys only.
+        let now = meeting.now;
+        datagrams(meeting.server(), now);
+        meeting.server().close(now, crate::transport::types::VarInt::from_u32(7), Bytes::new());
+        meeting.server_to_client();
+        assert_eq!(closed_by_peer(&mut meeting.client), (0x0c, false));
+    }
+
+    #[test]
+    fn a_client_closing_during_the_handshake_is_heard() {
+        let (server, client) = tls_pair();
+        let mut meeting = Meeting::new(server, client);
+        meeting.client_to_server();
+        let now = meeting.now;
+        meeting.client.close(now, crate::transport::types::VarInt::from_u32(7), Bytes::new());
+        meeting.client_to_server();
+        assert_eq!(closed_by_peer(meeting.server()), (0x0c, false));
+    }
 }

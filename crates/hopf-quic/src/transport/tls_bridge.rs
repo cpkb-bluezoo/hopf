@@ -5,8 +5,8 @@
 use bytes::Bytes;
 use hopf_core::security::SecurityInfo;
 use hopf_core::tls::{
-    HandshakeConfig, HandshakeEngine, HandshakeMode, HandshakeRole, QuicSecrets, Tls13Aead, TlsEventSink,
-    TlsProtocolError, TlsTimerKind, TrafficSecret, VerifyRequest,
+    AlertDescription, HandshakeConfig, HandshakeEngine, HandshakeMode, HandshakeRole, QuicSecrets, Tls13Aead,
+    TlsEventSink, TlsProtocolError, TlsTimerKind, TrafficSecret, VerifyRequest,
 };
 
 use crate::transport::packet::TransportParameters;
@@ -48,7 +48,7 @@ pub struct TlsBridgeEvents {
     /// Key-exchange group codepoint negotiated for this handshake.
     pub negotiated_group: Option<u16>,
     /// Protocol failure.
-    pub failed: Option<String>,
+    pub failed: Option<TlsProtocolError>,
     /// Current space for new outbound CRYPTO (updated as handshake progresses).
     pub write_space: SpaceId,
 }
@@ -121,13 +121,16 @@ impl TlsEventSink for Sink<'_> {
     }
 
     fn protocol_error(&mut self, err: TlsProtocolError) {
-        self.events.failed = Some(err.message);
+        self.events.failed = Some(err);
     }
 
     fn timeout(&mut self, _kind: TlsTimerKind) {}
 
     fn peer_closed(&mut self) {
-        self.events.failed = Some("peer closed during handshake".into());
+        self.events.failed = Some(TlsProtocolError::new(
+            AlertDescription::InternalError,
+            "peer closed during handshake",
+        ));
     }
 }
 
