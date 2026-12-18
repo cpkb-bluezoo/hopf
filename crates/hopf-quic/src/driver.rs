@@ -61,13 +61,8 @@ pub(crate) enum DriverCmd {
     /// (RFC 9000 §10.2 CONNECTION_CLOSE), e.g. an HTTP/3 connection-level
     /// protocol error.
     ConnectionClose { conn: ConnectionHandle, error_code: u64 },
-    /// Client mode: open another bidirectional stream on the live connection
-    /// and attach a handler from `factory`. `reply` reports whether the
-    /// open was accepted (queued until Connected, or opened immediately).
-    OpenBi {
-        factory: HandlerFactory,
-        reply: std::sync::mpsc::SyncSender<io::Result<()>>,
-    },
+    /// Client mode: there is something in the [`OpenQueue`].
+    OpenBi,
     ScheduleTimer {
         delay: Duration,
         callback: Task,
@@ -112,6 +107,8 @@ pub(crate) enum DriverCmd {
 
 /// Handle to a running QUIC driver thread (listen or dial).
 pub struct QuicDriverHandle {
+    /// Plain clients: where [`Self::open_bi`] leaves its factories.
+    opens: Option<OpenQueue>,
     cmd_tx: Sender<DriverCmd>,
     waker: Arc<Waker>,
     active: Arc<AtomicBool>,
@@ -129,6 +126,10 @@ pub struct QuicDriverHandle {
     /// Local UDP address after bind.
     pub local_addr: SocketAddr,
 }
+
+/// Streams asked for through [`QuicDriverHandle::open_bi`] and not yet taken
+/// up by the driver; `None` once the connection is over.
+type OpenQueue = Arc<Mutex<Option<Vec<HandlerFactory>>>>;
 
 impl QuicDriverHandle {
     fn join_driver_thread(&mut self) {
@@ -177,43 +178,38 @@ impl QuicDriverHandle {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Open another client-initiated bidirectional stream on the live
-    /// client connection, attaching a handler from `factory`.
+    /// Ask for another bi-directional stream on a client's connection.
     ///
-    /// Intended for connection reuse (e.g. DNS-over-QUIC: one QUIC
-    /// connection, one stream per query). Returns `Err` if the driver is
-    /// gone or there is no usable client connection — callers should dial
-    /// fresh in that case. If the handshake is still in progress and
-    /// 0-RTT is not available the open is queued and applied once
-    /// `Event::Connected` fires; when `Connection::has_0rtt` is true
-    /// the stream is opened immediately so data can ride as early data.
-    /// If the peer's stream-concurrency limit is exhausted (`MAX_STREAMS`,
-    /// RFC 9000 §4.6), the open is queued and applied when
-    /// `StreamEvent::Available` reports new credit — callers do not
-    /// need to retry.
+    /// This does not wait, and may be called from a handler's callback. The
+    /// stream is opened as soon as it can be: once the handshake completes
+    /// (at once where 0-RTT is available), and once the peer allows another
+    /// stream (RFC 9000 section 4.6). If the connection ends first, the
+    /// factory's handler is made all the same and told by
+    /// [`ProtocolHandler::error`], without `connected` having been called.
+    ///
+    /// Fails if the connection is already known to be over, in which case
+    /// the factory is not used and a new connection is needed.
     pub fn open_bi(&self, factory: HandlerFactory) -> io::Result<()> {
-        if !self.active.load(Ordering::Acquire) {
+        let Some(opens) = &self.opens else {
             return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "QUIC driver shut down",
+                io::ErrorKind::Unsupported,
+                "open_bi is only supported on client (non-hooks) drivers",
             ));
+        };
+        match opens.lock().unwrap().as_mut() {
+            Some(queue) => queue.push(factory),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no QUIC connection to open a stream on",
+                ))
+            }
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(DriverCmd::OpenBi {
-                factory,
-                reply: tx,
-            })
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::NotConnected, "QUIC driver shut down")
-            })?;
+        // A driver that has stopped has closed the queue, so this is only
+        // ever a nudge.
+        let _ = self.cmd_tx.send(DriverCmd::OpenBi);
         let _ = self.waker.wake();
-        rx.recv().unwrap_or_else(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "QUIC driver shut down before open_bi",
-            ))
-        })
+        Ok(())
     }
 
     /// Wake a hooks-mode (H3) connection's [`crate::QuicConnection::drive`]
@@ -637,6 +633,9 @@ fn spawn_driver(
     }
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCmd>();
+    let opens: Option<OpenQueue> =
+        matches!(mode, DriverMode::Client { .. }).then(|| Arc::new(Mutex::new(Some(Vec::new()))));
+    let opens2 = opens.clone();
     let active = Arc::new(AtomicBool::new(true));
     let active2 = Arc::clone(&active);
     let waker2 = Arc::clone(&waker);
@@ -656,6 +655,7 @@ fn spawn_driver(
         .spawn(move || {
             let mut driver = Driver {
                 mode,
+                opens: opens2,
                 endpoint,
                 transport,
                 local_addr,
@@ -682,10 +682,12 @@ fn spawn_driver(
                     "quic.driver.error",
                     format!("driver error: {e}"),
                 );
+                driver.abandon(&e);
             }
         })?;
 
     Ok(QuicDriverHandle {
+        opens,
         cmd_tx,
         waker,
         active,
@@ -955,6 +957,7 @@ enum DatagramTransport {
 
 struct Driver {
     mode: DriverMode,
+    opens: Option<OpenQueue>,
     endpoint: QuicEndpoint,
     transport: DatagramTransport,
     local_addr: SocketAddr,
@@ -1060,6 +1063,16 @@ impl Driver {
                         "quic.connect.error",
                         format!("connect: {e:?}"),
                     );
+                    let mut unopened = self.close_opens();
+                    if let DriverMode::Client { factory, .. } = &self.mode {
+                        unopened.insert(0, Arc::clone(factory));
+                    }
+                    let err = io::Error::other(format!("QUIC connect failed: {e:?}"));
+                    self.fail_unopened(ConnectionHandle(0), peer, SecurityInfo::default(), unopened, &err);
+                    if let DriverMode::ClientHooks { connection_factory, .. } = &self.mode {
+                        connection_factory().lost(&err);
+                    }
+                    self.active.store(false, Ordering::Release);
                     return Ok(());
                 }
             }
@@ -1256,10 +1269,7 @@ impl Driver {
                 DriverCmd::ConnectionClose { conn, error_code } => {
                     self.close_connection(conn, error_code);
                 }
-                DriverCmd::OpenBi { factory, reply } => {
-                    let result = self.open_bi_stream(factory);
-                    let _ = reply.send(result);
-                }
+                DriverCmd::OpenBi => self.take_opens(),
                 DriverCmd::WithStream { conn, stream_id, task } => {
                     if let Some(slot) = self.connections.get_mut(&conn) {
                         if let Some(stream) = slot.streams.get_mut(&stream_id) {
@@ -1306,35 +1316,84 @@ impl Driver {
         }
     }
 
-    /// Open (or queue) a client-initiated bi stream with an explicit factory.
-    fn open_bi_stream(&mut self, factory: HandlerFactory) -> io::Result<()> {
-        if !matches!(self.mode, DriverMode::Client { .. }) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "open_bi is only supported on client (non-hooks) drivers",
-            ));
-        }
-        let live = self.connections.iter().find(|(_, s)| !s.conn.is_closed());
-        let Some(ch) = live.map(|(ch, _)| *ch) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "no QUIC connection to open a stream on",
-            ));
+    fn take_opens(&mut self) {
+        let Some(opens) = &self.opens else {
+            return;
         };
-        let (pending, has_0rtt) = self
+        let queued = opens.lock().unwrap().as_mut().map(std::mem::take).unwrap_or_default();
+        for factory in queued {
+            self.open_bi_stream(factory);
+        }
+    }
+
+    /// Refuse any further [`QuicDriverHandle::open_bi`], and hand back what
+    /// had been asked for and not taken up.
+    fn close_opens(&self) -> Vec<HandlerFactory> {
+        self.opens
+            .as_ref()
+            .and_then(|opens| opens.lock().unwrap().take())
+            .unwrap_or_default()
+    }
+
+    /// Tell the handlers of streams that will now never be opened.
+    fn fail_unopened(
+        &mut self,
+        ch: ConnectionHandle,
+        remote: SocketAddr,
+        security: SecurityInfo,
+        factories: impl IntoIterator<Item = HandlerFactory>,
+        err: &io::Error,
+    ) {
+        for factory in factories {
+            // Closed from the start: there is no stream behind it.
+            let mut endpoint = QuicStreamEndpoint::new(
+                StreamId::CLIENT_BI_0,
+                ch,
+                self.local_addr,
+                remote,
+                security.clone(),
+                Arc::new(Mutex::new(StreamQueues::new())),
+                self.cmd_tx.clone(),
+                Arc::clone(&self.waker),
+                Arc::clone(&self.execute),
+            );
+            endpoint.mark_closed();
+            factory().error(&mut endpoint, &io::Error::new(err.kind(), err.to_string()));
+        }
+    }
+
+    /// The driver cannot go on: tell whoever is waiting on it.
+    fn abandon(&mut self, cause: &io::Error) {
+        let handles: Vec<ConnectionHandle> = self.connections.keys().copied().collect();
+        for ch in handles {
+            let err = io::Error::new(cause.kind(), format!("QUIC driver failed: {cause}"));
+            self.end_connection(ch, Some(err));
+        }
+        self.active.store(false, Ordering::Release);
+    }
+
+    /// Open a client-initiated bi stream with an explicit factory, or keep
+    /// it until one can be.
+    fn open_bi_stream(&mut self, factory: HandlerFactory) {
+        // The queue is closed as soon as the connection ends, so there is
+        // one that has not.
+        let Some((ch, pending, early, closed)) = self
             .connections
-            .get(&ch)
-            .map(|s| (s.client_pending_open, s.conn.has_0rtt()))
-            .unwrap_or((true, false));
+            .iter()
+            .find(|(_, s)| !s.ended)
+            .map(|(ch, s)| (*ch, s.client_pending_open, s.conn.has_0rtt(), s.conn.is_closed()))
+        else {
+            return;
+        };
         // Without 0-RTT, wait for Event::Connected. With 0-RTT available,
         // open immediately (and clear the first-stream pending latch if it
-        // is still set — e.g. a raced open_bi before run() finished the
-        // early-open path).
-        if pending && !has_0rtt {
+        // is still set, as for a raced open_bi before run() finished the
+        // early-open path). A closed connection is about to be ended.
+        if closed || (pending && !early) {
             if let Some(slot) = self.connections.get_mut(&ch) {
                 slot.pending_open_bi.push_back(factory);
             }
-            return Ok(());
+            return;
         }
         if pending {
             // Promote the dial's factory stream first, then this open_bi.
@@ -1350,10 +1409,9 @@ impl Driver {
             if let Some(slot) = self.connections.get_mut(&ch) {
                 slot.pending_open_bi.push_back(factory);
             }
-            return Ok(());
+            return;
         };
         self.attach_stream_with_factory(ch, id, factory);
-        Ok(())
     }
 
     fn on_udp_readable(&mut self, now: Instant) -> io::Result<()> {
@@ -2324,19 +2382,29 @@ impl Driver {
     }
 
     /// The connection is over, however that came about: tell its streams
-    /// (`error` with `err`, or `disconnected` without) and let go of what
+    /// (`error` with `err`, or `disconnected` without), the handlers still
+    /// waiting for a stream and the connection's hooks, and let go of what
     /// would write to it. [`Self::discard_drained`] removes the rest once the
     /// transport has finished with it.
     fn end_connection(&mut self, ch: ConnectionHandle, err: Option<io::Error>) {
+        if self.connections.get(&ch).is_none_or(|slot| slot.ended) {
+            return;
+        }
+        // Closed before any handler runs, so that one which asks for another
+        // stream is refused.
+        let queued = self.close_opens();
         let Some(slot) = self.connections.get_mut(&ch) else {
             return;
         };
-        if std::mem::replace(&mut slot.ended, true) {
-            return;
+        slot.ended = true;
+        let mut unopened = Vec::new();
+        if std::mem::take(&mut slot.client_pending_open) {
+            if let DriverMode::Client { factory, .. } = &self.mode {
+                unopened.push(Arc::clone(factory));
+            }
         }
-        slot.app = None;
-        slot.client_pending_open = false;
-        slot.pending_open_bi.clear();
+        unopened.extend(slot.pending_open_bi.drain(..));
+        unopened.extend(queued);
         slot.pending_app_datagrams.clear();
         for (_, mut stream) in slot.streams.drain() {
             if !std::mem::replace(&mut stream.app_notified, true) {
@@ -2346,6 +2414,24 @@ impl Driver {
                     None => stream.handler.disconnected(&mut stream.endpoint),
                 }
             }
+        }
+        let (remote, security) = (slot.remote, security_info_from_conn(&slot.conn));
+        let app = slot.app.take();
+
+        // What never got as far as a stream or the handshake has no clean
+        // end to report, so it is given a reason even for a local close.
+        let cause = match &err {
+            Some(e) => io::Error::new(e.kind(), e.to_string()),
+            None => io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed locally"),
+        };
+        self.fail_unopened(ch, remote, security, unopened, &cause);
+        let app = app.or_else(|| match &self.mode {
+            // A client's hooks are made at the handshake; make them now.
+            DriverMode::ClientHooks { connection_factory, .. } => Some(connection_factory()),
+            _ => None,
+        });
+        if let Some(mut app) = app {
+            app.lost(&cause);
         }
     }
 
@@ -5094,6 +5180,186 @@ mod tests {
         assert!(again.is_err(), "a stream was accepted on a closed connection");
         eventually("the client to discard the connection", || Pair::connections(&pair.client) == 0);
         pair.client.shutdown();
+        pair.server.shutdown();
+    }
+
+    type Heard = Arc<StdMutex<Vec<String>>>;
+
+    /// Records what a handler is told, and may do something when it fails.
+    struct Hearing {
+        heard: Heard,
+        on_connected: Option<Box<dyn FnOnce() + Send>>,
+        on_error: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl ProtocolHandler for Hearing {
+        fn connected(&mut self, _: &mut dyn Endpoint) {
+            self.heard.lock().unwrap().push("connected".into());
+            if let Some(then) = self.on_connected.take() {
+                then();
+            }
+        }
+        fn receive(&mut self, _: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+            buf.advance(buf.len());
+        }
+        fn disconnected(&mut self, _: &mut dyn Endpoint) {
+            self.heard.lock().unwrap().push("disconnected".into());
+        }
+        fn error(&mut self, _: &mut dyn Endpoint, err: &io::Error) {
+            self.heard.lock().unwrap().push(format!("error: {err}"));
+            if let Some(then) = self.on_error.take() {
+                then();
+            }
+        }
+    }
+
+    fn hearing(heard: &Heard) -> Arc<dyn Fn() -> Box<dyn ProtocolHandler> + Send + Sync> {
+        let heard = Arc::clone(heard);
+        Arc::new(move || {
+            Box::new(Hearing { heard: Arc::clone(&heard), on_connected: None, on_error: None })
+                as Box<dyn ProtocolHandler>
+        })
+    }
+
+    /// A server, and a client configuration its handshake cannot succeed
+    /// with: they have no application protocol in common.
+    fn mismatched() -> (QuicDriverHandle, Arc<QuicClientConfig>) {
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let client_cfg = client_config_for_pem_bytes(&pem, &[b"other"]).unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(NopHandler) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        (server, client_cfg)
+    }
+
+    #[test]
+    fn a_failed_handshake_reaches_every_handler_waiting_for_a_stream() {
+        let (server, client_cfg) = mismatched();
+        let (first, second) = (Heard::default(), Heard::default());
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            hearing(&first),
+        ))
+        .unwrap();
+        // The handshake may already have failed; then the open is refused.
+        let queued = client.open_bi(hearing(&second)).is_ok();
+        eventually("the dial's handler to hear", || !first.lock().unwrap().is_empty());
+        if queued {
+            eventually("the queued handler to hear", || !second.lock().unwrap().is_empty());
+        }
+        for heard in [&first, &second] {
+            let heard = heard.lock().unwrap();
+            assert!(heard.len() <= 1 && heard.iter().all(|h| h.starts_with("error: ")), "heard {heard:?}");
+        }
+        client.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn shutting_down_before_the_handshake_reaches_the_waiting_handler() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (_server, client_cfg) = mismatched();
+        let heard = Heard::default();
+        let client = connect_quic(QuicConnectConfig::new(
+            silent.local_addr().unwrap(),
+            client_cfg,
+            "localhost",
+            hearing(&heard),
+        ))
+        .unwrap();
+        client.shutdown();
+        let heard = heard.lock().unwrap();
+        assert!(heard.len() == 1 && heard[0].starts_with("error: "), "heard {heard:?}");
+    }
+
+    #[test]
+    fn a_failed_handshake_reaches_the_client_connection_hooks() {
+        struct Hooks(Heard);
+        impl crate::QuicConnection for Hooks {
+            fn connected(&mut self, _: &mut dyn crate::QuicConnApi) {
+                self.0.lock().unwrap().push("connected".into());
+            }
+            fn accept_bi(&mut self, _: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(NopHandler)
+            }
+            fn accept_uni(&mut self, _: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(NopHandler)
+            }
+            fn lost(&mut self, err: &io::Error) {
+                self.0.lock().unwrap().push(format!("lost: {err}"));
+            }
+        }
+        let (server, client_cfg) = mismatched();
+        let heard = Heard::default();
+        let hooks = Arc::clone(&heard);
+        let client = connect_quic_hooks(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            Arc::new(move || Box::new(Hooks(Arc::clone(&hooks))) as Box<dyn crate::QuicConnection>),
+        )
+        .unwrap();
+        eventually("the hooks to hear", || !heard.lock().unwrap().is_empty());
+        client.shutdown();
+        server.shutdown();
+        let heard = heard.lock().unwrap();
+        assert!(heard.len() == 1 && heard[0].starts_with("lost: "), "heard {heard:?}");
+    }
+
+    #[test]
+    fn a_driver_that_cannot_send_tells_the_waiting_handler() {
+        struct Unroutable;
+        impl crate::path::QuicDatagramPath for Unroutable {
+            fn send(&mut self, _: SocketAddr, _: &[u8], _: Option<u8>, _: Option<usize>) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "no route"))
+            }
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok("127.0.0.1:1".parse().unwrap())
+            }
+            fn is_open(&self) -> bool {
+                true
+            }
+        }
+        let (server, client_cfg) = mismatched();
+        let heard = Heard::default();
+        let client = crate::connect_quic_with_path(
+            QuicConnectConfig::new(server.local_addr, client_cfg, "localhost", hearing(&heard)),
+            Box::new(Unroutable),
+            "127.0.0.1:1".parse().unwrap(),
+        )
+        .unwrap();
+        eventually("the handler to hear", || !heard.lock().unwrap().is_empty());
+        assert!(heard.lock().unwrap()[0].contains("no route"), "heard {:?}", heard.lock().unwrap());
+        assert!(client.open_bi(hearing(&Heard::default())).is_err(), "a stream was accepted by a driver that had failed");
+        client.shutdown();
+        server.shutdown();
+    }
+
+    /// A handler may open another stream from a callback, which runs on the
+    /// thread that opens streams.
+    #[test]
+    fn a_handler_may_open_a_stream_from_its_callback() {
+        let pair = pair(None);
+        pair.wait_for_request();
+        let client = Arc::new(pair.client);
+        let (first, second) = (Heard::default(), Heard::default());
+        let (handle, seen, next) = (Arc::clone(&client), Arc::clone(&first), hearing(&second));
+        client
+            .open_bi(Arc::new(move || {
+                let (handle, next) = (Arc::clone(&handle), Arc::clone(&next));
+                Box::new(Hearing {
+                    heard: Arc::clone(&seen),
+                    on_connected: Some(Box::new(move || handle.open_bi(next).unwrap())),
+                    on_error: None,
+                }) as Box<dyn ProtocolHandler>
+            }))
+            .unwrap();
+        eventually("the stream opened from the callback", || !second.lock().unwrap().is_empty());
         pair.server.shutdown();
     }
 

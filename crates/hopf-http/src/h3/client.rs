@@ -30,9 +30,10 @@ use super::{frame, message_body, qpack, stream_phase, H3FrameHandler, H3Parser};
 /// [`crate::client::h3_session`] for the multi-request session that
 /// populates this from outside the driver thread).
 pub(crate) type PendingOpens = Arc<Mutex<std::collections::VecDeque<Arc<dyn ClientHandlerFactory>>>>;
-/// One-shot "the QUIC handshake completed" signal — see
-/// [`H3ClientConnection::connected`].
-pub(crate) type OnReady = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+/// One-shot signal of how the QUIC handshake came out: `Ok` once it has
+/// completed (see [`H3ClientConnection::connected`]), or why the connection
+/// ended without that.
+pub(crate) type OnReady = Arc<Mutex<Option<Box<dyn FnOnce(io::Result<()>) + Send>>>>;
 
 /// HTTP/3 client connection installed in the QUIC hooks driver.
 pub struct H3ClientConnection {
@@ -124,8 +125,21 @@ impl QuicConnection for H3ClientConnection {
         // factory for [`Self::new`]'s callers, or nothing yet for a
         // session that hasn't issued its first request).
         self.drain_pending_opens(api);
-        if let Some(cb) = self.on_ready.lock().unwrap().take() {
-            cb();
+        let on_ready = self.on_ready.lock().unwrap().take();
+        if let Some(cb) = on_ready {
+            cb(Ok(()));
+        }
+    }
+
+    fn lost(&mut self, err: &io::Error) {
+        let on_ready = self.on_ready.lock().unwrap().take();
+        if let Some(cb) = on_ready {
+            cb(Err(io::Error::new(err.kind(), err.to_string())));
+        }
+        // Requests that never got a stream: nothing else will tell them.
+        let waiting = std::mem::take(&mut *self.pending_opens.lock().unwrap());
+        for factory in waiting {
+            factory.create_handler().request_failed(&mut NullClientWriter(None), err);
         }
     }
 
@@ -187,16 +201,16 @@ pub fn connect_h3(
 /// returned queue and calls [`QuicDriverHandle::poke_hooks`] each time
 /// (the connection may not even be established yet; queued factories are
 /// opened once it is, same as [`connect_h3`]'s single eager stream).
-/// `on_ready` fires exactly once, from the driver thread, the moment the
-/// QUIC/TLS handshake completes — the caller's cue that issuing requests
-/// is now meaningful (nothing stops it earlier either, they'd just wait in
-/// the queue).
+/// `on_ready` fires exactly once, from the driver thread: with `Ok` when the
+/// QUIC/TLS handshake completes, the caller's cue that issuing requests is
+/// now meaningful (nothing stops it earlier either, they would wait in the
+/// queue), or with the reason if the connection ends without that.
 pub(crate) fn connect_h3_session(
     addr: SocketAddr,
     client_config: Arc<QuicClientConfig>,
     server_name: impl Into<String>,
     limits: HttpLimits,
-    on_ready: Box<dyn FnOnce() + Send>,
+    on_ready: Box<dyn FnOnce(io::Result<()>) + Send>,
 ) -> io::Result<(QuicDriverHandle, PendingOpens)> {
     let pending_opens: PendingOpens = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let pending_opens2 = Arc::clone(&pending_opens);

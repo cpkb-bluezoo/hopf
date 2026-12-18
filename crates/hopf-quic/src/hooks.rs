@@ -92,6 +92,12 @@ pub trait QuicConnection: Send {
     /// DATAGRAM support, payload too large, or DATAGRAM disabled locally).
     /// Default: ignore.
     fn datagram_send_failed(&mut self, _err: &std::io::Error) {}
+
+    /// The connection is over, for the reason in `err`. Called once, after
+    /// its streams have been told. A client's connection hears of this even
+    /// if the handshake never completed and [`Self::connected`] was not
+    /// called; a server's only if it was. Default: ignore.
+    fn lost(&mut self, _err: &std::io::Error) {}
 }
 
 /// How the driver should treat an inbound QUIC DATAGRAM (RFC 9221) after

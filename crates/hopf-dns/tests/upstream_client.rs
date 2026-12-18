@@ -854,3 +854,35 @@ fn doq_pool_can_replace_a_connection_under_a_lock_its_handlers_take() {
     hears.recv_timeout(Duration::from_secs(5)).expect("the first query was never told");
     driver.shutdown();
 }
+
+/// A query to a server whose certificate is not trusted fails as soon as the
+/// handshake does, not when its time runs out.
+#[cfg(feature = "doq")]
+#[test]
+fn doq_query_fails_at_once_when_the_handshake_does() {
+    use hopf_core::{HandshakeConfig, HandshakeMode, HandshakeRole};
+
+    let (driver, _) = doq_server();
+    let mut trust = hopf_core::crypto::TrustStore::new();
+    trust.add_anchor(Identity::new("localhost").der());
+    let client_config = Arc::new(hopf_quic::QuicClientConfig::from_handshake(HandshakeConfig {
+        role: HandshakeRole::Client,
+        mode: HandshakeMode::Quic,
+        alpn: vec![Bytes::from_static(b"doq")],
+        trust_store: Some(trust),
+        ..Default::default()
+    }));
+    let rt = Runtime::start(Default::default()).unwrap();
+    let config = UpstreamConfig {
+        timeout: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let c = UpstreamClient::doq(rt.pick_worker().clone(), driver.local_addr, "localhost", client_config, config);
+
+    let answer = ask(&c, query(1, "fast-0.test"));
+    let (result, _) = answer.recv_timeout(Duration::from_secs(5)).expect("the query was left to time out");
+    assert!(!matches!(result, Ok(_) | Err(UpstreamError::Timeout)), "got {result:?}");
+    c.close();
+    rt.shutdown();
+    driver.shutdown();
+}

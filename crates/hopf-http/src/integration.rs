@@ -2979,3 +2979,68 @@ fn a_body_source_is_read_only_as_fast_as_the_peer_takes_it() {
     assert_eq!(got.len() - head_end, BLOCKS * 16 * 1024);
     assert_eq!(produced.load(Ordering::SeqCst), BLOCKS);
 }
+
+/// A handshake that fails ends a session dial and a one-shot request: each
+/// is told, where it would otherwise wait for ever.
+#[test]
+fn h3_requests_hear_of_a_failed_handshake() {
+    use crate::client::h3_session::connect_h3_session;
+    use hopf_quic::{client_config_for_pem_bytes, server_config_self_signed, ALPN_H3};
+
+    let (server_cfg, _) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    // The client trusts some other certificate.
+    let (_, other_pem) = server_config_self_signed(&["localhost"], &[ALPN_H3]).unwrap();
+    let client_cfg = client_config_for_pem_bytes(&other_pem, &[ALPN_H3]).unwrap();
+    let server = crate::h3::listen_h3(
+        "127.0.0.1:0".parse().unwrap(),
+        server_cfg,
+        Arc::new(FixedServerFactory),
+        HttpLimits::default(),
+    )
+    .unwrap();
+
+    struct Recording(Arc<Mutex<GumdropOutcome>>);
+    impl HttpConnectionHandler for Recording {
+        fn on_connected(&mut self, _: &mut HttpClientSessionHandle) {
+            let mut out = self.0.lock().unwrap();
+            out.on_connected_called = true;
+            out.done = true;
+        }
+        fn on_error(&mut self, err: &io::Error) {
+            let mut out = self.0.lock().unwrap();
+            out.on_error_called = true;
+            out.error = Some(err.to_string());
+            out.done = true;
+        }
+    }
+    let session = Arc::new(Mutex::new(GumdropOutcome::default()));
+    connect_h3_session(
+        server.local_addr,
+        client_cfg.clone(),
+        "localhost",
+        "localhost",
+        server.local_addr.port(),
+        HttpLimits::default(),
+        Box::new(Recording(Arc::clone(&session))),
+    )
+    .unwrap();
+
+    let request = Arc::new(Mutex::new(Outcome::default()));
+    let _client = crate::connect_h3(
+        server.local_addr,
+        client_cfg,
+        "localhost",
+        Arc::new(GetFactory { out: Arc::clone(&request) }),
+        HttpLimits::default(),
+    )
+    .unwrap();
+
+    assert!(wait_gumdrop_done(&session, Duration::from_secs(5)), "the session dial was never answered");
+    {
+        let session = session.lock().unwrap();
+        assert!(session.on_error_called && !session.on_connected_called);
+    }
+    assert!(wait_done(&request, Duration::from_secs(5)), "the request was never answered");
+    assert!(request.lock().unwrap().failed.is_some());
+    server.shutdown();
+}

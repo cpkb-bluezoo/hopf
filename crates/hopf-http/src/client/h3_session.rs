@@ -413,11 +413,15 @@ pub(crate) fn connect_h3_session(
     let cell_for_ready = Arc::clone(&cell);
     let authority_for_ready = authority.clone();
 
-    let on_ready: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let Some(shared) = cell_for_ready.lock().unwrap().clone() else {
+    let on_ready: Box<dyn FnOnce(io::Result<()>) + Send> = Box::new(move |ready| {
+        let Some(mut h) = handler_for_ready.lock().unwrap().take() else {
             return;
         };
-        let Some(mut h) = handler_for_ready.lock().unwrap().take() else {
+        if let Err(e) = ready {
+            h.on_error(&e);
+            return;
+        }
+        let Some(shared) = cell_for_ready.lock().unwrap().clone() else {
             return;
         };
         let _ = &authority_for_ready;

@@ -64,7 +64,9 @@ pub trait ClientHandler: Send {
     /// The connection failed or was closed before the response completed
     /// (e.g. a peer GOAWAY that never reached this stream, or a transport
     /// error). Mutually exclusive with [`Self::response_complete`] — at
-    /// most one of the two fires per request. Default: ignore.
+    /// most one of the two fires per request. A connection that fails before
+    /// the request is sent ends it this way too, over HTTP/3 without
+    /// [`Self::start`] having been called. Default: ignore.
     fn request_failed(&mut self, _request: &mut dyn ClientWriter, _err: &std::io::Error) {}
 
     /// Whether this request accepts HTTP Datagrams (RFC 9297). Default: no.
