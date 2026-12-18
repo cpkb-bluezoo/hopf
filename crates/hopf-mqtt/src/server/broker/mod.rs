@@ -299,27 +299,31 @@ impl BrokerState {
         runtime: Arc<Runtime>,
         handle: ConnHandle,
     ) {
-        let client_id = {
-            let subs = self.subscribers.read().unwrap();
-            let Some(sub) = subs.get(&id) else {
-                return;
-            };
-            let still_this_orphan = sub.state.lock().unwrap().conn.is_none()
-                && sub.expiry_epoch.load(Ordering::Relaxed) == epoch;
-            if !still_this_orphan {
-                return;
+        let removed = {
+            // Checked and removed under one write lock, so that a resume
+            // cannot come between.
+            let mut subs = self.subscribers.write().unwrap();
+            let still_this_orphan = subs.get(&id).is_some_and(|sub| {
+                sub.state.lock().unwrap().conn.is_none()
+                    && sub.expiry_epoch.load(Ordering::Relaxed) == epoch
+            });
+            if still_this_orphan {
+                subs.remove(&id)
+            } else {
+                None
             }
-            sub.client_id.clone()
         };
-        self.subscribers.write().unwrap().remove(&id);
+        let Some(sub) = removed else {
+            return;
+        };
         self.topics.write().unwrap().unsubscribe_all(id);
         self.store.clear_offline(id);
         // No lock may be held from here: publishing takes others.
-        self.forget_client(&client_id, id);
+        self.forget_client(&sub.client_id, id);
         // Session lifetime ended — publish any Will still waiting on delay
         // (MQTT: Will Delay capped by Session Expiry means the Will fires
         // when the session expires if it hasn't already).
-        self.fire_delayed_will(self_arc, &client_id, u64::MAX, runtime, handle);
+        self.fire_delayed_will(self_arc, &sub.client_id, u64::MAX, runtime, handle);
     }
 
     /// Park `will` for `client_id` until [`Self::fire_delayed_will`]. Returns
@@ -985,6 +989,40 @@ mod tests {
             both.recv_timeout(std::time::Duration::from_secs(5)).expect("deadlocked");
         }
         assert_eq!(taken(&broker, watcher), [b"gone".to_vec()]);
+    }
+
+    /// A client reconnecting as its session expires gets either the old
+    /// session or a new one, and keeps it.
+    #[test]
+    fn a_session_resumed_as_it_expires_is_not_removed() {
+        let broker = Arc::new(BrokerState::new());
+        let runtime = test_runtime();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        for round in 0..20 {
+            let name = format!("c{round}");
+            let connect = || {
+                broker.register(&name, ProtocolVersion::V5, UNLIMITED_RECEIVE_MAXIMUM, false, noop_handle())
+            };
+            let (id, _, _) = connect();
+            let epoch = broker.orphan(id);
+            let (resumed, _, present) = std::thread::scope(|scope| {
+                // The expiry, then the reconnect, are left to queue for the
+                // session's lock.
+                let subscribers = broker.subscribers.read().unwrap();
+                let state = subscribers[&id].state.lock().unwrap();
+                scope.spawn(|| broker.expire_orphan(&broker, id, epoch, Arc::clone(&runtime), noop_handle()));
+                pause();
+                let resume = scope.spawn(connect);
+                pause();
+                drop(state);
+                drop(subscribers);
+                resume.join().unwrap()
+            });
+            assert!(
+                broker.is_connected(resumed),
+                "round {round}: the session was removed under its new connection (session present: {present})"
+            );
+        }
     }
 
     #[test]
