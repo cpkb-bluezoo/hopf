@@ -416,6 +416,9 @@ pub struct Connection {
     /// Size that STREAM and DATAGRAM packets are padded to while a send batch
     /// is being filled. Other packets keep their own size.
     batch_pad_to: Option<usize>,
+    /// When the 1-RTT acknowledgement now owed must be sent. `None` if it is
+    /// to go with the next flush, or nothing is owed.
+    ack_deadline: Option<Instant>,
     /// 1-RTT packet keys and their updates, built from the Data space's
     /// secrets when first needed.
     one_rtt: Option<Box<OneRttKeys>>,
@@ -745,6 +748,7 @@ impl Connection {
             probe_bypass: false,
             gso_pad_to: None,
             batch_pad_to: None,
+            ack_deadline: None,
             one_rtt: None,
             key_update_interval: None,
             rx_previous_keys: false,
@@ -927,6 +931,7 @@ impl Connection {
             probe_bypass: false,
             gso_pad_to: None,
             batch_pad_to: None,
+            ack_deadline: None,
             one_rtt: None,
             key_update_interval: None,
             rx_previous_keys: false,
@@ -1121,6 +1126,9 @@ impl Connection {
         if let Some(paced) = self.path.pacer.deadline() {
             next = next.min(paced);
         }
+        if let Some(ack) = self.ack_deadline {
+            next = next.min(ack);
+        }
         if let Some(probe) = self.probe_deadline() {
             next = next.min(probe);
         }
@@ -1156,6 +1164,9 @@ impl Connection {
         }
         self.handle_probe_timeout(now);
         self.path.mtu.raise_if_due(now);
+        if self.ack_deadline.is_some_and(|deadline| now >= deadline) {
+            self.flush_pending_packets(now);
+        }
 
         if let Some(interval) = self.keep_alive_interval {
             if self.established
@@ -2107,9 +2118,11 @@ impl Connection {
     /// Act on the frames of a packet that decrypted. `zero_rtt` tells a 0-RTT
     /// packet from a 1-RTT one, which share `SpaceId::Data`.
     fn on_decrypted(&mut self, space: SpaceId, zero_rtt: bool, pn: u64, payload: &[u8], now: Instant) {
+        let in_order;
         {
             let rx_ecn = self.rx_ecn;
             let sp = self.space_mut(space);
+            in_order = pn == sp.largest_received.map_or(0, |l| l + 1);
             if sp.largest_received.is_none_or(|l| pn > l) {
                 sp.largest_received = Some(pn);
                 sp.largest_received_at = Some(now);
@@ -2159,6 +2172,9 @@ impl Connection {
             self.handle_frame(space, frame, now);
         }
         if ack_eliciting {
+            if space == SpaceId::Data {
+                self.schedule_ack(zero_rtt, in_order, now);
+            }
             self.queue_acks(space, now);
         }
     }
@@ -2704,7 +2720,30 @@ impl Connection {
     /// Acknowledge what has arrived in `space` (RFC 9000 section 13.2):
     /// every received packet still tracked, as ranges, with the delay
     /// since the largest arrived, scaled by our ack_delay_exponent.
+    /// Decide when to acknowledge the 1-RTT data space (RFC 9000 section
+    /// 13.2): at once for a second ack-eliciting packet, one out of order or
+    /// marked Congestion Experienced, and anything before the handshake is
+    /// confirmed; otherwise within max_ack_delay.
+    fn schedule_ack(&mut self, zero_rtt: bool, in_order: bool, now: Instant) {
+        let immediate = zero_rtt
+            || !self.loss.handshake_confirmed()
+            || !in_order
+            || self.rx_ecn.is_some_and(ecn::is_congestion_experienced)
+            || self.space(SpaceId::Data).pending_ack.len() >= 2;
+        // Short of the advertised delay by the timer granularity.
+        let delay = Duration::from_millis(self.local_tp.max_ack_delay.saturating_sub(1));
+        let deadline = if immediate { now } else { now + delay };
+        self.ack_deadline = Some(self.ack_deadline.map_or(deadline, |d| d.min(deadline)));
+    }
+
     fn queue_acks(&mut self, space: SpaceId, now: Instant) {
+        if space == SpaceId::Data {
+            if self.ack_deadline.is_some_and(|deadline| now < deadline) {
+                return;
+            }
+            // Due. If it is withheld below, the next flush sends it.
+            self.ack_deadline = None;
+        }
         let sp = self.space_mut(space);
         if sp.pending_ack.is_empty() || sp.received.is_empty() {
             return;
@@ -2962,7 +3001,7 @@ impl Connection {
                 payload.resize(headroom, 0);
                 writer::stream_header(&mut payload, id, offset, len, fin);
                 let last = parts.len() - 1;
-                let mut frames = Vec::with_capacity(parts.len());
+                let mut frames = Vec::with_capacity(parts.len() + 1);
                 for (i, (at, part)) in parts.iter().enumerate() {
                     payload.extend_from_slice(part);
                     frames.push(RecoverableFrame::Stream {
@@ -2971,6 +3010,26 @@ impl Connection {
                         data: part.clone(),
                         fin: fin && i == last,
                     });
+                }
+                // Say in the same packet that this reaches the stream's
+                // limit, if it has room; `queue_blocked_hints` sends the
+                // frame by itself otherwise.
+                let mut hint = None;
+                if new_data {
+                    let room = self.max_datagram_size().saturating_sub(payload.len() + TAG_LEN);
+                    if let Some(st) = self.streams.get(&id) {
+                        let max = st.send.max_data;
+                        if st.send.blocked_on_peer() && st.send.blocked_sent_at != Some(max) {
+                            let mut frame = Vec::new();
+                            writer::stream_data_blocked(&mut frame, id, max);
+                            // The packet number may take up to 4 bytes.
+                            if frame.len() + 4 <= room {
+                                payload.extend_from_slice(&frame);
+                                frames.push(RecoverableFrame::StreamDataBlocked { id, max });
+                                hint = Some(max);
+                            }
+                        }
+                    }
                 }
                 self.gso_pad_to = self.batch_pad_to;
                 let queued = self.queue_packet_behind(SpaceId::Data, payload, headroom, frames, true, true, now);
@@ -2986,6 +3045,9 @@ impl Connection {
                     }
                     window_limited = true;
                     break;
+                }
+                if let (Some(max), Some(st)) = (hint, self.streams.get_mut(&id)) {
+                    st.send.blocked_sent_at = Some(max);
                 }
                 // Track STREAM sent under 0-RTT for reject→1-RTT retransmit.
                 if self.side == Side::Client
@@ -5697,20 +5759,85 @@ mod tests {
         let now = Instant::now();
         let mut conn = test_client(now);
         let id = conn.open_bi().expect("stream");
-        // The peer's stream limit leaves ten bytes to send, then a
-        // STREAM_DATA_BLOCKED to report it.
-        conn.streams.get_mut(&id).unwrap().send.max_data = 10;
+        // The peer's connection limit leaves ten bytes to send, then a
+        // DATA_BLOCKED to report it.
+        conn.conn_max_data = 10;
         conn.write_stream(id, &[0xab; 100]).unwrap();
 
         let mut buf = Vec::new();
         let tx = conn.poll_transmit_gso(now, 16, &mut buf).expect("gso transmit");
         assert_eq!(tx.segment_size, Some(1200), "the data packet is padded");
-        assert!(buf.len() < 1300, "STREAM_DATA_BLOCKED padded: {} bytes sent", buf.len());
+        assert!(buf.len() < 1300, "DATA_BLOCKED padded: {} bytes sent", buf.len());
 
         // A control packet with no data beside it.
         conn.pto_ping_pending[space_index(SpaceId::Data)] = true;
         conn.poll_transmit_gso(now, 16, &mut buf).expect("ping");
         assert!(buf.len() < 100, "PING padded to {} bytes", buf.len());
+    }
+
+    fn ping_payload() -> Vec<u8> {
+        let mut payload = Vec::new();
+        writer::ping(&mut payload);
+        payload
+    }
+
+    fn confirmed_client(now: Instant) -> Connection {
+        let mut conn = test_client(now);
+        conn.loss.set_handshake_confirmed(true);
+        conn
+    }
+
+    fn is_ack(frame: &Frame) -> bool {
+        matches!(frame, Frame::Ack { .. })
+    }
+
+    /// RFC 9000 sections 13.2.1 and 13.2.2: one ack-eliciting packet is
+    /// acknowledged within max_ack_delay, a second one at once.
+    #[test]
+    fn ack_waits_for_a_second_packet_or_max_ack_delay() {
+        let now = Instant::now();
+        let mut conn = confirmed_client(now);
+        let delay = Duration::from_millis(conn.local_tp.max_ack_delay);
+
+        conn.on_decrypted(SpaceId::Data, false, 0, &ping_payload(), now);
+        assert!(!carries(&drain_frames(&mut conn, now), is_ack), "acknowledged at once");
+        assert!(conn.poll_timeout().is_some_and(|t| t <= now + delay), "no acknowledgement timer");
+        conn.handle_timeout(now + delay);
+        assert!(carries(&drain_frames(&mut conn, now + delay), is_ack), "not acknowledged in time");
+
+        let later = now + delay * 2;
+        conn.on_decrypted(SpaceId::Data, false, 1, &ping_payload(), later);
+        assert!(!carries(&drain_frames(&mut conn, later), is_ack));
+        conn.on_decrypted(SpaceId::Data, false, 2, &ping_payload(), later);
+        assert!(carries(&drain_frames(&mut conn, later), is_ack), "second packet not acknowledged");
+    }
+
+    /// RFC 9000 section 13.2.1: a gap or a late packet tells the peer about
+    /// loss or reordering, so it is acknowledged at once.
+    #[test]
+    fn ack_is_immediate_out_of_order() {
+        let now = Instant::now();
+        let mut conn = confirmed_client(now);
+        conn.on_decrypted(SpaceId::Data, false, 3, &ping_payload(), now);
+        assert!(carries(&drain_frames(&mut conn, now), is_ack), "a gap");
+        conn.on_decrypted(SpaceId::Data, false, 1, &ping_payload(), now);
+        assert!(carries(&drain_frames(&mut conn, now), is_ack), "a late packet");
+    }
+
+    /// The STREAM packet that reaches the peer's limit says so itself.
+    #[test]
+    fn stream_data_blocked_travels_with_the_data() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let id = conn.open_bi().expect("stream");
+        conn.streams.get_mut(&id).unwrap().send.max_data = 10;
+        conn.write_stream(id, &[0xab; 100]).unwrap();
+        conn.flush_pending_packets(now);
+
+        let packets = drain_frames(&mut conn, now);
+        assert_eq!(packets.len(), 1, "{packets:?}");
+        assert!(carries(&packets, |f| matches!(f, Frame::Stream { .. })), "{packets:?}");
+        assert!(carries(&packets, |f| matches!(f, Frame::StreamDataBlocked { max: 10, .. })), "{packets:?}");
     }
 
     #[test]
@@ -8675,6 +8802,8 @@ mod tests {
         let packet = client_packet(conn, generation, pn, &ping_frame());
         let from = conn.remote_address();
         conn.handle_datagram_from(now, from, &packet);
+        // A lone packet is acknowledged when max_ack_delay is up.
+        conn.handle_timeout(now + Duration::from_millis(conn.local_tp.max_ack_delay));
         let mut acked = None;
         let mut buf = Vec::new();
         while conn.poll_transmit(now, &mut buf).is_some() {
@@ -8858,6 +8987,8 @@ mod tests {
         // ...but not a second one that nothing has acknowledged.
         conn.one_rtt_keys().unwrap().set_sent(1 << 23);
         from_client(&mut conn, now, 0, 1, &ping_frame());
+        // The limit is met when the acknowledgement is sent.
+        conn.handle_timeout(now + Duration::from_millis(conn.local_tp.max_ack_delay));
         assert_eq!(closed_with(&mut conn), Some(AEAD_LIMIT_REACHED));
     }
 

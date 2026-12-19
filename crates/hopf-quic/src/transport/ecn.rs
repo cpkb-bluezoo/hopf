@@ -45,6 +45,11 @@ pub(crate) fn count(counts: &mut EcnCounts, codepoint: u8) {
     }
 }
 
+/// Whether a received codepoint is Congestion Experienced.
+pub(crate) fn is_congestion_experienced(codepoint: u8) -> bool {
+    codepoint & 0b11 == CE
+}
+
 /// The ECN state of one packet number space.
 #[derive(Debug, Default)]
 pub(crate) struct EcnSpace {
