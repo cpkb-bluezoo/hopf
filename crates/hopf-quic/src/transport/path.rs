@@ -16,6 +16,8 @@ use crate::transport::types::ConnectionId;
 pub(crate) struct Path {
     /// The peer's address on this path.
     pub(crate) remote: SocketAddr,
+    /// Which of our sockets the path uses (see `Transmit::local`).
+    pub(crate) local: usize,
     /// Round-trip estimate and congestion controller.
     pub(crate) recovery: PathRecovery,
     /// Spreads stream data over the round trip (RFC 9002 section 7.7).
@@ -41,6 +43,7 @@ impl Path {
     pub(crate) fn new(id: u64, remote: SocketAddr, max_datagram_size: usize, congestion: CongestionAlgorithm) -> Self {
         Self {
             remote,
+            local: 0,
             recovery: PathRecovery::new(id, max_datagram_size, congestion),
             pacer: Pacer::new(max_datagram_size, CongestionController::initial_window(max_datagram_size)),
             mtu: Mtu::new(),

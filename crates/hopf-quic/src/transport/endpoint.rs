@@ -4,13 +4,14 @@
 
 use crate::token_store::{MemoryTokenStore, TokenStore};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use hopf_core::tls::HandshakeConfig;
 
+use crate::transport::packet::transport_params::PreferredAddress;
 use crate::transport::cid::CidMap;
 use crate::transport::connection::Connection;
 use crate::transport::packet::long_header::{self, TYPE_INITIAL};
@@ -90,6 +91,9 @@ pub struct ServerConfig {
     /// sends the disable_active_migration transport parameter. Default:
     /// `true`.
     pub allow_migration: bool,
+    /// The addresses to offer in the `preferred_address` transport
+    /// parameter, served by the listener's other sockets.
+    pub(crate) preferred_address: Option<(Option<SocketAddrV4>, Option<SocketAddrV6>)>,
 }
 
 impl ServerConfig {
@@ -116,6 +120,7 @@ impl ServerConfig {
             cid_generator: None,
             versions: QuicVersion::ALL.to_vec(),
             allow_migration: true,
+            preferred_address: None,
         }
     }
 }
@@ -357,6 +362,7 @@ impl Endpoint {
                     version: prefix.version,
                     packet: data,
                     ecn,
+                    local: 0,
                     address_validated,
                     retry_local_cid,
                 }));
@@ -412,6 +418,7 @@ impl Endpoint {
             size: packet.len(),
             segment_size: None,
             src_ip: None,
+            local: 0,
         }))
     }
 
@@ -471,6 +478,7 @@ impl Endpoint {
             size: send_buf.len(),
             segment_size: None,
             src_ip: None,
+            local: 0,
         }
     }
 
@@ -502,6 +510,20 @@ impl Endpoint {
         } else {
             incoming.orig_dst_cid.clone()
         };
+        // RFC 9000 section 5.1.1: the preferred address comes with the
+        // connection ID of sequence number 1. A zero-length ID could not
+        // tell its packets apart, so there is none to give then.
+        let preferred = server
+            .preferred_address
+            .filter(|_| self.cid_generator.cid_len() > 0)
+            .map(|(v4, v6)| {
+                let mut cid = self.new_local_cid();
+                while cid == local_cid {
+                    cid = self.new_local_cid();
+                }
+                let reset_token = self.reset_token(&cid);
+                PreferredAddress { v4, v6, cid, reset_token }
+            });
         let mut conn = Connection::new_server(
             now,
             incoming.remote,
@@ -521,12 +543,16 @@ impl Endpoint {
             server.flow.clone(),
             server.congestion,
             server.allow_migration,
+            preferred.clone(),
         );
         if incoming.address_validated {
             conn.mark_address_validated();
         }
         let handle = self.alloc_handle();
         self.cids.insert(local_cid, handle);
+        if let Some(preferred) = preferred {
+            self.cids.insert(preferred.cid, handle);
+        }
         // RFC 9000 section 7.2: the client addresses the ID it chose until
         // it hears from us, so the rest of its first flight, and any
         // retransmission of it, must find this connection.
@@ -534,7 +560,10 @@ impl Endpoint {
             self.cids.insert(incoming.dst_cid.clone(), handle);
         }
         conn.set_path_mtu_discovery(server.path_mtu_discovery);
+        conn.set_receiving_local(incoming.local);
+        conn.use_local(incoming.local);
         conn.handle_packet_ecn(now, incoming.ecn, &incoming.packet);
+        conn.set_receiving_local(0);
         Ok((handle, conn))
     }
 
@@ -568,6 +597,7 @@ impl Endpoint {
             size: packet.len(),
             segment_size: None,
             src_ip: None,
+            local: 0,
         })
     }
 
@@ -809,6 +839,7 @@ mod tests {
             version: QuicVersion::V1,
             packet: Bytes::new(),
             ecn: None,
+            local: 0,
             address_validated: validated,
             retry_local_cid,
         }

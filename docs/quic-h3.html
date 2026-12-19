@@ -204,6 +204,11 @@
 <td>Connection-level hooks (H3); same hardening default as plain listen</td>
 </tr>
 <tr>
+<td><code>QuicPreferredAddress</code></td>
+<td><code>new(bind)</code>, <code>advertised_as(address)</code></td>
+<td>Given to either listen config with <code>with_preferred_address</code>, once per address family: a second UDP socket whose address is offered in <code>preferred_address</code> for clients to move to after the handshake. It needs a concrete IP address</td>
+</tr>
+<tr>
 <td><code>QuicListenHardening</code></td>
 <td><code>require_address_validation</code>, Incoming caps, Retry/NEW_TOKEN lifetimes, <code>migration</code></td>
 <td>RFC 9000 §8 listen hardening. <code>high_security()</code> (default) requires a Retry round trip before accept, caps unfinished handshakes; <code>permissive()</code> accepts without Retry. A client presenting a good <code>NEW_TOKEN</code> token skips the round trip. <code>migration</code> sets <code>disable_active_migration</code></td>

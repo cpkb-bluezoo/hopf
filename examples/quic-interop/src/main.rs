@@ -23,7 +23,7 @@ use hopf_http::{
 use hopf_quic::{
     apply_server_transport_options, client_config_from_pem_with, connect_quic, hopf_server_config,
     listen_quic, server_config_from_pem_with, HopfTlsBuildParams, QuicConnectConfig,
-    QuicListenConfig, QuicListenHardening, QuicTlsOptions, QuicTransportOptions, QuicVersion,
+    QuicListenConfig, QuicListenHardening, QuicPreferredAddress, QuicTlsOptions, QuicTransportOptions, QuicVersion,
 };
 
 use crate::env::InteropEnv;
@@ -188,6 +188,18 @@ fn listen_hardening(case: TestCase) -> QuicListenHardening {
     h
 }
 
+/// The port of the preferred address offered in the migration test.
+const PREFERRED_PORT: u16 = 4443;
+
+/// This server's own addresses, by the names the runner gives them
+/// (`server4` and `server6`). Outside the runner there are none.
+fn preferred_addresses() -> Vec<SocketAddr> {
+    ["server4", "server6"]
+        .iter()
+        .filter_map(|host| (*host, PREFERRED_PORT).to_socket_addrs().ok()?.next())
+        .collect()
+}
+
 fn run_hq_server(interop: &InteropEnv, case: TestCase) -> io::Result<()> {
     let www = Arc::new(interop.www.clone());
     let factory: HandlerFactory = Arc::new({
@@ -197,7 +209,13 @@ fn run_hq_server(interop: &InteropEnv, case: TestCase) -> io::Result<()> {
     let server = build_server(interop, case)?;
     let addr = bind_wildcard(interop.port)?;
     eprintln!("hopf interop server listening on {addr} case {}", interop.test_case);
-    let cfg = QuicListenConfig::new(addr, server, factory).with_hardening(listen_hardening(case));
+    let mut cfg = QuicListenConfig::new(addr, server, factory).with_hardening(listen_hardening(case));
+    if case == TestCase::ConnectionMigration {
+        for address in preferred_addresses() {
+            eprintln!("hopf interop server offering preferred address {address}");
+            cfg = cfg.with_preferred_address(QuicPreferredAddress::new(address));
+        }
+    }
     let handle = listen_quic(cfg)?;
     loop {
         thread::sleep(Duration::from_secs(3600));

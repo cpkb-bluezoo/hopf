@@ -176,6 +176,9 @@ pub struct Transmit {
     pub segment_size: Option<usize>,
     /// Source IP hint (unused for echo).
     pub src_ip: Option<std::net::IpAddr>,
+    /// Which of the listener's sockets to send from: 0 is the one it was
+    /// bound to, the others serve its preferred addresses.
+    pub local: usize,
 }
 
 /// Application-facing connection events.
@@ -321,6 +324,8 @@ pub struct Incoming {
     pub(crate) packet: Bytes,
     /// ECN bits of the datagram that carried it.
     pub(crate) ecn: Option<u8>,
+    /// Which of the listener's sockets it arrived on.
+    pub(crate) local: usize,
     /// Whether the address was already validated (Retry/NEW_TOKEN).
     pub address_validated: bool,
     /// When set, accept must use this as the server's local CID (Retry SCID).

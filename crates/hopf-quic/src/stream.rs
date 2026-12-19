@@ -180,6 +180,10 @@ impl QuicStreamEndpoint {
     /// Refresh the cached remote address after a real connection migration
     /// (RFC 9000 §9) — `remote_addr()` would otherwise keep returning the
     /// address captured when this stream was opened.
+    pub(crate) fn set_local(&mut self, local: SocketAddr) {
+        self.local = local;
+    }
+
     pub(crate) fn set_remote(&mut self, remote: SocketAddr) {
         self.remote = remote;
     }

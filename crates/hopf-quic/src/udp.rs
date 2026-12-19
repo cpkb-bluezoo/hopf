@@ -77,6 +77,8 @@ pub(crate) struct PendingUdpSend {
     pub data: Vec<u8>,
     pub ecn: Option<u8>,
     pub segment_size: Option<usize>,
+    /// Which socket it goes out of (see `Transmit::local`).
+    pub local: usize,
 }
 
 impl PendingUdpSend {
@@ -86,6 +88,7 @@ impl PendingUdpSend {
             data: data.to_vec(),
             ecn: transmit.ecn,
             segment_size: transmit.segment_size,
+            local: transmit.local,
         }
     }
 }
@@ -674,12 +677,14 @@ mod tests {
             data: b"first".to_vec(),
             ecn: None,
             segment_size: None,
+            local: 0,
         });
         pending.enqueue(PendingUdpSend {
             destination: "127.0.0.1:2".parse().unwrap(),
             data: b"second".to_vec(),
             ecn: None,
             segment_size: None,
+            local: 0,
         });
 
         let seen = Arc::new(AtomicUsize::new(0));
@@ -707,6 +712,7 @@ mod tests {
             data: b"only".to_vec(),
             ecn: None,
             segment_size: None,
+            local: 0,
         });
 
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -840,6 +846,7 @@ mod tests {
             size: 3,
             segment_size: Some(1200),
             src_ip: None,
+            local: 0,
         };
         let pending = PendingUdpSend::from_transmit(&tx, b"abc");
         assert_eq!(pending.ecn, Some(0x02));

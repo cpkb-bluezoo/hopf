@@ -32,7 +32,7 @@ use crate::transport::packet::retry;
 use crate::transport::packet::short_header;
 use crate::transport::packet::version_negotiation;
 use crate::transport::version::{self, QuicVersion};
-use crate::transport::packet::transport_params::VersionInformation;
+use crate::transport::packet::transport_params::{PreferredAddress, VersionInformation};
 use crate::transport::packet::TransportParameters;
 use crate::transport::mtu::{self, BASE_DATAGRAM_SIZE};
 use crate::transport::path::Path;
@@ -325,13 +325,13 @@ pub struct Connection {
     pending_retire_cids: Vec<u64>,
     /// PATH_CHALLENGE data to answer with PATH_RESPONSE on the next flush,
     /// each on the path it arrived from.
-    pending_path_responses: VecDeque<([u8; 8], SocketAddr, usize)>,
+    pending_path_responses: VecDeque<([u8; 8], SocketAddr, usize, usize)>,
     /// The path being validated, if any.
     probe: Option<PathProbe>,
     /// Source address of the datagram being processed.
     rx_remote: Option<SocketAddr>,
     /// Where the packet being built goes, when not the current path.
-    tx_destination: Option<SocketAddr>,
+    tx_destination: Option<(SocketAddr, usize)>,
     /// The most it may measure, when that is an address we hold no path to.
     tx_limit: usize,
     /// Peer-initiated streams ever created, per direction: an index below
@@ -391,6 +391,8 @@ pub struct Connection {
     mtu_discovery: bool,
     /// The packet being queued is a path MTU probe.
     tx_mtu_probe: bool,
+    /// The socket the datagram being processed arrived on.
+    rx_local: usize,
     /// ECN bits of the datagram being processed.
     rx_ecn: Option<u8>,
     /// Peer's max_datagram_frame_size (0 = unsupported).
@@ -633,6 +635,7 @@ impl Connection {
             mtu_discovery: true,
             tx_mtu_probe: false,
             rx_ecn: None,
+            rx_local: 0,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -757,6 +760,7 @@ impl Connection {
         flow: FlowControlLimits,
         congestion: CongestionAlgorithm,
         allow_migration: bool,
+        preferred_address: Option<PreferredAddress>,
     ) -> Self {
         // RFC 9368 section 3: the server's Available Versions are its
         // deployment's versions; the Chosen Version is the one in use.
@@ -770,6 +774,7 @@ impl Connection {
             }),
             max_datagram_frame_size,
             disable_active_migration: !allow_migration,
+            preferred_address: preferred_address.clone(),
             ..Default::default()
         };
         if let Some(d) = max_idle_timeout {
@@ -793,6 +798,11 @@ impl Connection {
         let mut handshake = handshake;
         handshake.ticket_key = handshake.ticket_key.map(|k| version.ticket_keys(k));
         let tls = TlsBridge::start_server(handshake, &local_tp);
+        let mut local_cids = vec![LocalCid { seq: 0, cid: local_cid.clone(), reset_token: None, retired: false }];
+        if let Some(preferred) = preferred_address {
+            local_cids.push(LocalCid { seq: 1, cid: preferred.cid, reset_token: Some(preferred.reset_token), retired: false });
+        }
+        let next_local_cid_seq = local_cids.len() as u64;
         let mut conn = Self {
             side: Side::Server,
             version,
@@ -803,6 +813,7 @@ impl Connection {
             mtu_discovery: true,
             tx_mtu_probe: false,
             rx_ecn: None,
+            rx_local: 0,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -855,8 +866,8 @@ impl Connection {
             peer_bi_opened: 0,
             peer_uni_opened: 0,
             retiring: Vec::new(),
-            local_cids: vec![LocalCid { seq: 0, cid: local_cid.clone(), reset_token: None, retired: false }],
-            next_local_cid_seq: 1,
+            local_cids,
+            next_local_cid_seq,
             local_cids_requested: 0,
             pending_new_cids: Vec::new(),
             pending_new_tokens: Vec::new(),
@@ -1044,6 +1055,7 @@ impl Connection {
             size: buf.len(),
             segment_size: None,
             src_ip: None,
+            local: tx.local,
         })
     }
 
@@ -1252,6 +1264,27 @@ impl Connection {
         }
     }
 
+    /// [`Self::handle_event`] for a datagram that arrived on socket `local`.
+    pub(crate) fn handle_event_on(&mut self, local: usize, now: Instant, ev: ConnectionEvent) {
+        self.rx_local = local;
+        self.handle_event(now, ev);
+        self.rx_local = 0;
+    }
+
+    pub(crate) fn set_receiving_local(&mut self, local: usize) {
+        self.rx_local = local;
+    }
+
+    /// Send the current path's packets from socket `local`.
+    pub(crate) fn use_local(&mut self, local: usize) {
+        self.path.local = local;
+    }
+
+    /// The socket the current path uses.
+    pub(crate) fn local_socket(&self) -> usize {
+        self.path.local
+    }
+
     /// Poll connection→endpoint events.
     pub fn poll_endpoint_events(&mut self) -> Option<EndpointEvent> {
         self.endpoint_events.pop_front()
@@ -1339,14 +1372,53 @@ impl Connection {
     /// latest the client has sent: it is where the client now is (RFC 9000
     /// section 9.3).
     fn follow_peer(&mut self, remote: SocketAddr, now: Instant) {
-        if remote == self.path.remote {
+        let local = self.rx_local;
+        if remote == self.path.remote && local == self.path.local {
             self.path.dcid_received = self.rx_dcid.clone();
-        } else if self.previous_path.as_ref().is_some_and(|p| p.path.remote == remote) {
+        } else if self.previous_path.as_ref().is_some_and(|p| p.path.remote == remote && p.path.local == local) {
             // Back where it was validated before: nothing to prove again.
             self.abandon_migration();
+        } else if remote == self.path.remote {
+            self.move_to_local(local, now);
         } else {
             self.migrate_to(remote, now);
         }
+    }
+
+    /// Server: the client, at the address it had, now sends to another of
+    /// ours (its preferred address, or back from it). That is a different
+    /// network path, challenged at once so that the first datagram sent on
+    /// it carries the challenge; the client's address needs no proof again.
+    fn move_to_local(&mut self, local: usize, now: Instant) {
+        self.abandon_migration();
+        if local == self.path.local {
+            return;
+        }
+        let algorithm = self.path.recovery.congestion().algorithm();
+        let mut path = Path::new(self.next_path_id, self.path.remote, MAX_DATAGRAM_SIZE, algorithm);
+        self.next_path_id += 1;
+        path.local = local;
+        path.validated = self.path.validated;
+        path.dcid_received = self.rx_dcid.clone();
+        let moved_on_purpose = self.path.dcid_received.is_some() && self.path.dcid_received != self.rx_dcid;
+        self.path = path;
+        if moved_on_purpose {
+            // Section 9.5: not the ID the other address saw.
+            let old = self.rem_cid.clone();
+            if self.use_spare_peer_cid() {
+                self.retire_peer_cid(&old);
+            }
+        }
+        self.probe = Some(PathProbe {
+            remote: self.path.remote,
+            challenge: fresh_challenge(),
+            sent_at: None,
+            due_at: now,
+            attempts: 0,
+            ping_first: false,
+            fallback: None,
+        });
+        self.queue_path_and_cid_frames(now);
     }
 
     /// Server: send to `remote` from now on, within the anti-amplification
@@ -1358,12 +1430,13 @@ impl Connection {
         let algorithm = self.path.recovery.congestion().algorithm();
         let mut path = Path::new(self.next_path_id, remote, MAX_DATAGRAM_SIZE, algorithm);
         self.next_path_id += 1;
+        path.local = self.rx_local;
         path.validated = false;
         path.on_datagram_received(self.rx_len);
         path.dcid_received = self.rx_dcid.clone();
         let moved_on_purpose = self.path.dcid_received.is_some() && self.path.dcid_received != self.rx_dcid;
         // Section 9.4: a new port alone does not make a new network path.
-        let shares_recovery = remote.ip() == self.path.remote.ip();
+        let shares_recovery = remote.ip() == self.path.remote.ip() && path.local == self.path.local;
         if shares_recovery {
             std::mem::swap(&mut path.recovery, &mut self.path.recovery);
             std::mem::swap(&mut path.pacer, &mut self.path.pacer);
@@ -1518,6 +1591,7 @@ impl Connection {
             return;
         }
         if self.side == Side::Server {
+            self.probe = None;
             self.abandon_migration();
             return;
         }
@@ -2134,7 +2208,7 @@ impl Connection {
             }
             Frame::PathChallenge { data } => {
                 let from = self.rx_remote.unwrap_or(self.path.remote);
-                self.pending_path_responses.push_back((data, from, self.rx_len));
+                self.pending_path_responses.push_back((data, from, self.rx_local, self.rx_len));
             }
             Frame::PathResponse { data } => {
                 if self.probe.as_ref().is_some_and(|p| p.challenge == data) {
@@ -2987,12 +3061,12 @@ impl Connection {
     /// Queue a path validation frame for `to`, in a datagram padded to 1200
     /// bytes or to `limit` if that is less, using `cid` if not the current
     /// connection ID. Never retransmitted: a new one is sent instead.
-    fn queue_probe(&mut self, to: SocketAddr, cid: Option<ConnectionId>, payload: Vec<u8>, limit: usize, now: Instant) -> bool {
+    fn queue_probe(&mut self, to: (SocketAddr, usize), cid: Option<ConnectionId>, payload: Vec<u8>, limit: usize, now: Instant) -> bool {
         let pad = limit.min(MIN_INITIAL_DATAGRAM_SIZE);
         let padding = self.gso_pad_to;
         // A capped datagram must not be grown to suit a send batch.
         self.gso_pad_to = Some(if limit < MIN_INITIAL_DATAGRAM_SIZE { pad } else { padding.unwrap_or(0).max(pad) });
-        self.tx_destination = (to != self.path.remote).then_some(to);
+        self.tx_destination = (to != (self.path.remote, self.path.local)).then_some(to);
         self.tx_limit = limit;
         let current = cid.map(|cid| std::mem::replace(&mut self.rem_cid, cid));
         let queued = self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now);
@@ -3011,13 +3085,22 @@ impl Connection {
         if self.spaces[2].secrets.is_none() {
             return;
         }
-        while let Some((data, to, received)) = self.pending_path_responses.pop_front() {
+        while let Some((data, to, local, received)) = self.pending_path_responses.pop_front() {
             let mut payload = Vec::new();
             writer::path_response(&mut payload, &data);
+            // A client probing our preferred address: challenge it there in
+            // the same datagram, the first we send from that address.
+            if self.side == Side::Server && local != self.path.local {
+                writer::path_challenge(&mut payload, &fresh_challenge());
+            }
             // On the path the challenge came from, expanded to 1200 bytes
             // unless that path's amplification limit allows less. An address
             // we hold no path to gets three times what it just sent.
-            let previous_cid = self.previous_path.as_ref().filter(|p| p.path.remote == to).map(|p| p.rem_cid.clone());
+            let previous_cid = self
+                .previous_path
+                .as_ref()
+                .filter(|p| p.path.remote == to && p.path.local == local)
+                .map(|p| p.rem_cid.clone());
             let limit = if to == self.path.remote {
                 self.path.amplification_budget()
             } else if previous_cid.is_some() || self.side == Side::Client {
@@ -3025,8 +3108,8 @@ impl Connection {
             } else {
                 3 * received
             };
-            if !self.queue_probe(to, previous_cid, payload, limit, now) {
-                self.pending_path_responses.push_front((data, to, received));
+            if !self.queue_probe((to, local), previous_cid, payload, limit, now) {
+                self.pending_path_responses.push_front((data, to, local, received));
                 break;
             }
         }
@@ -3044,7 +3127,7 @@ impl Connection {
             let mut payload = Vec::new();
             writer::path_challenge(&mut payload, &probe.challenge);
             let limit = self.probe_pad_to();
-            if self.queue_probe(probe.remote, None, payload, limit, now) {
+            if self.queue_probe((probe.remote, self.path.local), None, payload, limit, now) {
                 if let Some(p) = self.probe.as_mut() {
                     p.sent_at = Some(now);
                 }
@@ -3052,7 +3135,7 @@ impl Connection {
         }
         // Challenge the path left behind too (section 9.3.3). Its answer
         // needs no matching: a client still there sends to us again.
-        if let Some((to, cid)) = self.previous_path.as_ref().filter(|p| p.challenge_due).map(|p| (p.path.remote, p.rem_cid.clone())) {
+        if let Some((to, cid)) = self.previous_path.as_ref().filter(|p| p.challenge_due).map(|p| ((p.path.remote, p.path.local), p.rem_cid.clone())) {
             let mut payload = Vec::new();
             writer::path_challenge(&mut payload, &fresh_challenge());
             if self.queue_probe(to, Some(cid), payload, usize::MAX, now) {
@@ -3554,13 +3637,14 @@ self.version,
             self.qlog_emit(PACKET_SENT, data);
         }
 
-        let destination = self.tx_destination.unwrap_or(self.path.remote);
+        let (destination, local) = self.tx_destination.unwrap_or((self.path.remote, self.path.local));
         let tx = Transmit {
             destination,
             ecn: mark.then_some(ecn::ECT0),
             size: packet.len(),
             segment_size: None,
             src_ip: None,
+            local,
         };
         if on_path {
             self.path.on_datagram_sent(tx.size);
@@ -4276,7 +4360,7 @@ self.version,
         let max_gso = if seg > size_limit { 1 } else { max_gso };
         let alone = max_gso == 1
             || self.transmits.front().is_none_or(|(next_tx, next)| {
-                next_tx.destination != first_tx.destination || next_tx.ecn != first_tx.ecn || next.len() > seg
+                next_tx.destination != first_tx.destination || next_tx.ecn != first_tx.ecn || next_tx.local != first_tx.local || next.len() > seg
             });
         if alone {
             *buf = first_data;
@@ -4316,6 +4400,7 @@ self.version,
             size: buf.len(),
             segment_size: if count > 1 { Some(seg) } else { None },
             src_ip: None,
+            local: first_tx.local,
         })
     }
 
@@ -4499,7 +4584,6 @@ mod tests {
     use crate::qlog::QlogSink;
     use crate::qlog_transport::{PACKET_LOST, PACKET_SENT, RECOVERY_METRICS_UPDATED};
     use std::sync::{Arc, Mutex};
-    use crate::transport::packet::transport_params::PreferredAddress;
     use hopf_core::crypto::kx_policy::KxPolicy;
     use hopf_core::tls::{HandshakeMode, HandshakeRole};
 
@@ -4657,6 +4741,7 @@ mod tests {
             FlowControlLimits::default(),
             CongestionAlgorithm::default(),
             true,
+            None,
         )
     }
 
@@ -7156,6 +7241,7 @@ mod tests {
             FlowControlLimits::default(),
             CongestionAlgorithm::default(),
             true,
+            None,
         );
         conn.spaces[2].secrets = Some(test_secrets());
         conn.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
@@ -7529,6 +7615,58 @@ mod tests {
         let (third, _) = send_one(&mut conn, now);
         peer_ack(&mut conn, now, 3, &[(third, third)], Some((2, 0, 1)));
         assert!(conn.congestion_window_for_tests() >= after);
+    }
+
+    /// Every datagram `conn` sends: the socket it goes out of and its frames.
+    fn drain_by_socket(conn: &mut Connection, now: Instant) -> Vec<(usize, Vec<Frame>)> {
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        while let Some(tx) = conn.poll_transmit(now, &mut buf) {
+            out.push((tx.local, peer_decrypt(conn, &buf).1));
+        }
+        out
+    }
+
+    fn challenged(frames: &[Frame]) -> bool {
+        frames.iter().any(|f| matches!(f, Frame::PathChallenge { .. }))
+    }
+
+    /// The client keeps its address and sends to another of ours: the first
+    /// datagram we send from there carries a PATH_CHALLENGE, whether the
+    /// client probes it first or just moves (RFC 9000 section 9.6).
+    #[test]
+    fn a_server_challenges_a_preferred_address_in_its_first_datagram_from_it() {
+        let now = Instant::now();
+        let mut probe = Vec::new();
+        writer::path_challenge(&mut probe, &[7; 8]);
+        for (what, payload, moves) in [("probe", probe, false), ("move", ping_frame(), true)] {
+            let mut conn = established_server(now);
+            let from = conn.remote_address();
+            let packet = peer_1rtt_packet(&conn, 1, &payload, 1200);
+            conn.set_receiving_local(1);
+            conn.handle_datagram_from(now, from, &packet);
+            conn.set_receiving_local(0);
+            let out = drain_by_socket(&mut conn, now);
+            let (_, first) = out.iter().find(|(socket, _)| *socket == 1).expect("a datagram from the new address");
+            assert!(challenged(first), "{what}: {first:?}");
+            assert_eq!(conn.local_socket(), usize::from(moves), "{what}");
+        }
+    }
+
+    /// A client that goes back to the address it had is followed there.
+    #[test]
+    fn a_server_follows_a_client_back_from_the_preferred_address() {
+        let now = Instant::now();
+        let mut conn = established_server(now);
+        let from = conn.remote_address();
+        for (pn, socket) in [(1, 1), (2, 0)] {
+            let packet = peer_1rtt_packet(&conn, pn, &ping_frame(), 1200);
+            conn.set_receiving_local(socket);
+            conn.handle_datagram_from(now, from, &packet);
+            conn.set_receiving_local(0);
+            drain_by_socket(&mut conn, now);
+            assert_eq!(conn.local_socket(), socket);
+        }
     }
 
     /// RFC 9000 section 9.3: a 1-RTT packet from a new address starts path

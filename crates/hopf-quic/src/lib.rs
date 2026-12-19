@@ -40,7 +40,7 @@ pub use config::{
     server_config_from_pem, server_config_from_pem_with, server_config_from_tls_builder, server_config_from_tls_builder_with,
     server_config_self_signed, server_config_self_signed_hopf, server_config_self_signed_with,
     server_config_self_signed_with_hopf, QuicClientConfig, QuicConnectConfig,
-    QuicListenConfig, QuicListenHardening, QuicListenHooksConfig, QuicServerConfig, QuicTlsOptions, QuicVersion,
+    QuicListenConfig, QuicListenHardening, QuicPreferredAddress, QuicListenHooksConfig, QuicServerConfig, QuicTlsOptions, QuicVersion,
     QuicTransportOptions,
 };
 pub use transport::quic_lb::{

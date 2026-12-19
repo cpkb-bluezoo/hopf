@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ use hopf_core::{
 };
 
 use crate::config::{
-    apply_listen_hardening, QuicClientConfig, QuicConnectConfig, QuicListenConfig,
+    apply_listen_hardening, QuicClientConfig, QuicConnectConfig, QuicListenConfig, QuicPreferredAddress,
     QuicListenHooksConfig,
 };
 use crate::error::{connection_lost_io_error, datagram_send_io_error, stream_stopped_io_error};
@@ -37,6 +37,8 @@ use crate::transport::types::{
 
 
 const UDP_TOKEN: Token = Token(0);
+/// The preferred-address sockets are numbered from here.
+const PREFERRED_TOKEN_BASE: usize = 16;
 const WAKE_TOKEN: Token = Token(1);
 
 /// Build a [`SecurityInfo`] from `conn`'s negotiated handshake data
@@ -290,6 +292,45 @@ impl Drop for QuicDriverHandle {
     }
 }
 
+type PreferredSockets = (Vec<(UdpSocket, SocketAddr)>, Option<(Option<SocketAddrV4>, Option<SocketAddrV6>)>);
+
+/// Bind the preferred-address sockets and work out what to offer clients.
+fn bind_preferred(addresses: &[QuicPreferredAddress]) -> io::Result<PreferredSockets> {
+    let invalid = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_string());
+    let mut sockets = Vec::new();
+    let (mut v4, mut v6) = (None, None);
+    for address in addresses {
+        let (socket, bound) = crate::udp::bind_udp(address.bind)?;
+        let mut offered = address.advertised.unwrap_or(bound);
+        if offered.port() == 0 {
+            offered.set_port(bound.port());
+        }
+        if offered.ip().is_unspecified() {
+            return Err(invalid("a preferred address must name the IP address clients are to use"));
+        }
+        let taken = match offered {
+            SocketAddr::V4(a) => v4.replace(a).is_some(),
+            SocketAddr::V6(a) => v6.replace(a).is_some(),
+        };
+        if taken {
+            return Err(invalid("one preferred address for each of IPv4 and IPv6 at most"));
+        }
+        sockets.push((socket, bound));
+    }
+    let offered = (!sockets.is_empty()).then_some((v4, v6));
+    Ok((sockets, offered))
+}
+
+fn refuse_preferred(addresses: &[QuicPreferredAddress]) -> io::Result<()> {
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a preferred address needs UDP sockets, not a datagram path",
+    ))
+}
+
 /// Bind UDP and accept QUIC connections; each bi-stream gets a handler from `config.factory`.
 pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
     let (socket, local_addr) = crate::udp::bind_udp(config.addr)?;
@@ -298,9 +339,13 @@ pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
     apply_listen_hardening(&mut server, &config.hardening);
     let require_address_validation = config.hardening.require_address_validation;
 
+    let (preferred, offered) = bind_preferred(&config.preferred_addresses)?;
+    let mut transport_config = server.as_ref().transport();
+    transport_config.preferred_address = offered;
+
     let endpoint = QuicEndpoint::new(
         EndpointConfig::default(),
-        Some(server.as_ref().transport()),
+        Some(transport_config),
         true,
         None,
     );
@@ -318,6 +363,7 @@ pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
         require_address_validation,
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
+        preferred,
     )
 }
 
@@ -328,6 +374,7 @@ pub fn listen_quic_with_path(
     path: Box<dyn crate::path::QuicDatagramPath>,
     local_addr: SocketAddr,
 ) -> io::Result<QuicDriverHandle> {
+    refuse_preferred(&config.preferred_addresses)?;
     let mut server = config.server;
     apply_listen_hardening(&mut server, &config.hardening);
     let require_address_validation = config.hardening.require_address_validation;
@@ -352,6 +399,7 @@ pub fn listen_quic_with_path(
         require_address_validation,
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
+        Vec::new(),
     )
 }
 
@@ -363,9 +411,13 @@ pub fn listen_quic_hooks(config: QuicListenHooksConfig) -> io::Result<QuicDriver
     apply_listen_hardening(&mut server, &config.hardening);
     let require_address_validation = config.hardening.require_address_validation;
 
+    let (preferred, offered) = bind_preferred(&config.preferred_addresses)?;
+    let mut transport_config = server.as_ref().transport();
+    transport_config.preferred_address = offered;
+
     let endpoint = QuicEndpoint::new(
         EndpointConfig::default(),
-        Some(server.as_ref().transport()),
+        Some(transport_config),
         true,
         None,
     );
@@ -383,6 +435,7 @@ pub fn listen_quic_hooks(config: QuicListenHooksConfig) -> io::Result<QuicDriver
         require_address_validation,
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
+        preferred,
     )
 }
 
@@ -393,6 +446,7 @@ pub fn listen_quic_hooks_with_path(
     path: Box<dyn crate::path::QuicDatagramPath>,
     local_addr: SocketAddr,
 ) -> io::Result<QuicDriverHandle> {
+    refuse_preferred(&config.preferred_addresses)?;
     let mut server = config.server;
     apply_listen_hardening(&mut server, &config.hardening);
     let require_address_validation = config.hardening.require_address_validation;
@@ -417,6 +471,7 @@ pub fn listen_quic_hooks_with_path(
         require_address_validation,
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
+        Vec::new(),
     )
 }
 
@@ -443,6 +498,7 @@ pub fn connect_quic(config: QuicConnectConfig) -> io::Result<QuicDriverHandle> {
         false,
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
+        Vec::new(),
     )
 }
 
@@ -474,6 +530,7 @@ pub fn connect_quic_with_path(
         false,
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
+        Vec::new(),
     )
 }
 
@@ -505,6 +562,7 @@ pub fn connect_quic_hooks(
         false,
         None,
         write_stall_timeout,
+        Vec::new(),
     )
 }
 
@@ -540,6 +598,7 @@ pub fn connect_quic_hooks_with_path(
         false,
         None,
         write_stall_timeout,
+        Vec::new(),
     )
 }
 
@@ -590,6 +649,8 @@ struct StreamSlot {
 struct ConnSlot {
     conn: Connection,
     remote: SocketAddr,
+    /// Which of our sockets the application was last told it is on.
+    local_socket: usize,
     streams: HashMap<StreamId, StreamSlot>,
     /// Client: still waiting to open the first bi stream (and drain any
     /// queued [`DriverCmd::OpenBi`]s). Cleared once that stream is queued -
@@ -621,6 +682,7 @@ fn spawn_driver(
     require_address_validation: bool,
     qlog_sink_factory: Option<QlogSinkFactory>,
     write_stall_timeout: Option<Duration>,
+    mut preferred: Vec<(UdpSocket, SocketAddr)>,
 ) -> io::Result<QuicDriverHandle> {
     let mut poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
@@ -630,6 +692,10 @@ fn spawn_driver(
     if let DatagramTransport::Socket(socket) = &mut transport {
         poll.registry()
             .register(socket, UDP_TOKEN, Interest::READABLE)?;
+    }
+    for (i, (socket, _)) in preferred.iter_mut().enumerate() {
+        poll.registry()
+            .register(socket, Token(PREFERRED_TOKEN_BASE + i), Interest::READABLE)?;
     }
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCmd>();
@@ -659,6 +725,7 @@ fn spawn_driver(
                 endpoint,
                 transport,
                 local_addr,
+                preferred,
                 connections: HashMap::new(),
                 cmd_rx,
                 cmd_tx: cmd_tx2,
@@ -961,6 +1028,8 @@ struct Driver {
     endpoint: QuicEndpoint,
     transport: DatagramTransport,
     local_addr: SocketAddr,
+    /// Sockets serving the preferred addresses: `Transmit::local` 1 onwards.
+    preferred: Vec<(UdpSocket, SocketAddr)>,
     connections: HashMap<ConnectionHandle, ConnSlot>,
     cmd_rx: Receiver<DriverCmd>,
     cmd_tx: Sender<DriverCmd>,
@@ -982,6 +1051,11 @@ struct Driver {
     /// Set when a `Shutdown` command has been processed.  The run loop
     /// performs a final flush + CONNECTION_CLOSE pass before exiting.
     shutting_down: bool,
+}
+
+/// The address of socket number `socket` (see `Transmit::local`).
+fn socket_address(preferred: &[(UdpSocket, SocketAddr)], primary: SocketAddr, socket: usize) -> SocketAddr {
+    socket.checked_sub(1).and_then(|i| preferred.get(i)).map_or(primary, |p| p.1)
 }
 
 fn attach_connection_qlog(
@@ -1034,6 +1108,7 @@ impl Driver {
                         ch,
                         ConnSlot {
                             conn,
+                            local_socket: 0,
                             remote: peer,
                             streams: HashMap::new(),
                             client_pending_open: pending_open,
@@ -1100,7 +1175,14 @@ impl Driver {
                             self.flush_pending_sends()?;
                             self.sync_udp_interest(poll)?;
                         }
-                        self.on_udp_readable(now)?;
+                        self.on_udp_readable(now, 0)?;
+                    }
+                    Token(token) if token >= PREFERRED_TOKEN_BASE => {
+                        if !self.pending_sends.is_empty() {
+                            self.flush_pending_sends()?;
+                            self.sync_udp_interest(poll)?;
+                        }
+                        self.on_udp_readable(now, token - PREFERRED_TOKEN_BASE + 1)?;
                     }
                     WAKE_TOKEN => {}
                     _ => {}
@@ -1168,14 +1250,22 @@ impl Driver {
         if desired != self.udp_interest {
             self.udp_interest = desired;
             poll.registry().reregister(socket, UDP_TOKEN, desired)?;
+            for (i, (socket, _)) in self.preferred.iter_mut().enumerate() {
+                poll.registry()
+                    .reregister(socket, Token(PREFERRED_TOKEN_BASE + i), desired)?;
+            }
         }
         Ok(())
     }
 
     fn flush_pending_sends(&mut self) -> io::Result<()> {
         let transport = &mut self.transport;
+        let preferred = &self.preferred;
         self.pending_sends.flush(|pending| match transport {
-            DatagramTransport::Socket(socket) => crate::udp::send_pending(socket, pending),
+            DatagramTransport::Socket(socket) => {
+                let socket = pending.local.checked_sub(1).and_then(|i| preferred.get(i)).map_or(&*socket, |p| &p.0);
+                crate::udp::send_pending(socket, pending)
+            }
             DatagramTransport::Path(path) => {
                 for payload in crate::udp::udp_payloads(&pending.data, pending.segment_size) {
                     path.send(pending.destination, payload, pending.ecn, None)?;
@@ -1310,7 +1400,7 @@ impl Driver {
                 DriverCmd::PathDatagram { data, source, ecn } => {
                     let now = Instant::now();
                     let data = bytes::BytesMut::from(&data[..]);
-                    let _ = self.handle_datagram(now, source, ecn, data);
+                    let _ = self.handle_datagram(now, 0, source, ecn, data);
                 }
             }
         }
@@ -1414,7 +1504,7 @@ impl Driver {
         self.attach_stream_with_factory(ch, id, factory);
     }
 
-    fn on_udp_readable(&mut self, now: Instant) -> io::Result<()> {
+    fn on_udp_readable(&mut self, now: Instant, local: usize) -> io::Result<()> {
         loop {
             let DatagramTransport::Socket(socket) = &self.transport else {
                 // Never actually reached — a `Path` transport has no fd
@@ -1423,13 +1513,14 @@ impl Driver {
                 // Defensive only.
                 return Ok(());
             };
+            let socket = local.checked_sub(1).and_then(|i| self.preferred.get(i)).map_or(socket, |p| &p.0);
             let (n, remote, ecn) = match crate::udp::recv_one(socket, &mut self.recv_buf) {
                 Ok(x) => x,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             };
             let data = bytes::BytesMut::from(&self.recv_buf[..n]);
-            self.handle_datagram(now, remote, ecn, data)?;
+            self.handle_datagram(now, local, remote, ecn, data)?;
         }
         Ok(())
     }
@@ -1442,6 +1533,7 @@ impl Driver {
     fn handle_datagram(
         &mut self,
         now: Instant,
+        local: usize,
         remote: SocketAddr,
         ecn: Option<u8>,
         data: bytes::BytesMut,
@@ -1452,15 +1544,17 @@ impl Driver {
                 .handle(now, remote, None, ecn, data.freeze(), &mut self.send_buf)
         {
             match event {
-                DatagramEvent::NewConnection(incoming) => {
+                DatagramEvent::NewConnection(mut incoming) => {
+                    incoming.local = local;
                     self.handle_incoming(incoming, remote, now)?;
                 }
                 DatagramEvent::ConnectionEvent(ch, event) => {
                     if let Some(slot) = self.connections.get_mut(&ch) {
-                        slot.conn.handle_event(now, event);
+                        slot.conn.handle_event_on(local, now, event);
                     }
                 }
-                DatagramEvent::Response(tx) => {
+                DatagramEvent::Response(mut tx) => {
+                    tx.local = local;
                     self.send_transmit(tx)?;
                 }
             }
@@ -1486,7 +1580,11 @@ impl Driver {
     ) -> io::Result<()> {
         // With high_security hardening, unvalidated Initials get a Retry.
         if self.require_address_validation && !incoming.remote_address_validated() {
-            if let Ok(tx) = self.endpoint.retry(incoming, &mut self.send_buf) { self.send_transmit(tx)? }
+            let local = incoming.local;
+            if let Ok(mut tx) = self.endpoint.retry(incoming, &mut self.send_buf) {
+                tx.local = local;
+                self.send_transmit(tx)?;
+            }
             return Ok(());
         }
 
@@ -1497,6 +1595,7 @@ impl Driver {
                 self.connections.insert(
                     ch,
                     ConnSlot {
+                        local_socket: conn.local_socket(),
                         conn,
                         remote,
                         streams: HashMap::new(),
@@ -1717,7 +1816,7 @@ impl Driver {
                         continue;
                     };
                     let remote = slot.remote;
-                    let local = self.local_addr;
+                    let local = socket_address(&self.preferred, self.local_addr, slot.local_socket);
                     let security = security_info_from_conn(&slot.conn);
                     let queues = stream_queues(&slot.conn, id);
                     let mut endpoint = QuicStreamEndpoint::new(
@@ -1844,11 +1943,15 @@ impl Driver {
     fn detect_migrations(&mut self) {
         for slot in self.connections.values_mut() {
             let current = slot.conn.remote_address();
-            if current == slot.remote {
+            let socket = slot.conn.local_socket();
+            if current == slot.remote && socket == slot.local_socket {
                 continue;
             }
             slot.remote = current;
+            slot.local_socket = socket;
+            let local = socket_address(&self.preferred, self.local_addr, socket);
             for stream in slot.streams.values_mut() {
+                stream.endpoint.set_local(local);
                 stream.endpoint.set_remote(current);
                 stream.handler.migrated(&mut stream.endpoint);
             }
@@ -1962,7 +2065,7 @@ impl Driver {
 
     fn attach_stream_dir(&mut self, ch: ConnectionHandle, id: StreamId, dir: Dir) {
         let (remote, local, security) = match self.connections.get(&ch) {
-            Some(s) => (s.remote, self.local_addr, security_info_from_conn(&s.conn)),
+            Some(s) => (s.remote, socket_address(&self.preferred, self.local_addr, s.local_socket), security_info_from_conn(&s.conn)),
             None => return,
         };
         let Some(queues) = self.connections.get(&ch).map(|s| stream_queues(&s.conn, id)) else {
@@ -2044,7 +2147,7 @@ impl Driver {
         factory: HandlerFactory,
     ) {
         let (remote, local, security) = match self.connections.get(&ch) {
-            Some(s) => (s.remote, self.local_addr, security_info_from_conn(&s.conn)),
+            Some(s) => (s.remote, socket_address(&self.preferred, self.local_addr, s.local_socket), security_info_from_conn(&s.conn)),
             None => return,
         };
         let Some(queues) = self.connections.get(&ch).map(|s| stream_queues(&s.conn, id)) else {
@@ -2482,7 +2585,10 @@ impl Driver {
         }
         let buf = &self.send_buf[..size];
         let result = match &mut self.transport {
-            DatagramTransport::Socket(socket) => crate::udp::send_transmit(socket, &transmit, buf),
+            DatagramTransport::Socket(socket) => {
+                let socket = transmit.local.checked_sub(1).and_then(|i| self.preferred.get(i)).map_or(&*socket, |p| &p.0);
+                crate::udp::send_transmit(socket, &transmit, buf)
+            }
             DatagramTransport::Path(path) => {
                 // Path transports don't speak Linux UDP_SEGMENT; deliver each
                 // GSO segment as its own datagram (short-header packets have
@@ -2717,6 +2823,96 @@ mod tests {
     }
         fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
         fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
+    }
+
+    /// Sends `ping`, and again once the connection has moved, noting where
+    /// it moved to and what came back.
+    struct MigratingClient {
+        got: Arc<StdMutex<Vec<u8>>>,
+        moved_to: Arc<StdMutex<Option<SocketAddr>>>,
+    }
+
+    impl ProtocolHandler for MigratingClient {
+        fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+            endpoint.send(b"ping");
+        }
+        fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+            hopf_core::with_slice(buf, |data| {
+                self.got.lock().unwrap().extend_from_slice(data);
+                *data = &[];
+            });
+        }
+        fn migrated(&mut self, endpoint: &mut dyn Endpoint) {
+            if let Ok(hopf_core::PeerAddr::Inet(address)) = endpoint.remote_addr() {
+                *self.moved_to.lock().unwrap() = Some(address);
+            }
+            endpoint.send(b"pong");
+        }
+        fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+        fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
+    }
+
+    fn reserve_udp_port(ip: &str) -> SocketAddr {
+        std::net::UdpSocket::bind(format!("{ip}:0")).unwrap().local_addr().unwrap()
+    }
+
+    /// RFC 9000 section 9.6: a client offered a preferred address ends up
+    /// there, and the connection carries on.
+    #[test]
+    fn a_client_moves_to_the_servers_preferred_address() {
+        for ip in ["127.0.0.1", "[::1]"] {
+            if std::net::UdpSocket::bind(format!("{ip}:0")).is_err() {
+                continue;
+            }
+            let preferred = reserve_udp_port(ip);
+            let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+            let config = QuicListenConfig::new(
+                format!("{ip}:0").parse().unwrap(),
+                server_cfg,
+                Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+            )
+            .with_preferred_address(crate::QuicPreferredAddress::new(preferred));
+            let server = listen_quic(config).unwrap();
+            let got = Arc::new(StdMutex::new(Vec::new()));
+            let moved_to = Arc::new(StdMutex::new(None));
+            let (got2, moved2) = (Arc::clone(&got), Arc::clone(&moved_to));
+            let client = connect_quic(QuicConnectConfig::new(
+                server.local_addr,
+                client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap(),
+                "localhost",
+                Arc::new(move || {
+                    Box::new(MigratingClient { got: Arc::clone(&got2), moved_to: Arc::clone(&moved2) })
+                        as Box<dyn ProtocolHandler>
+                }),
+            ))
+            .unwrap();
+            for _ in 0..200 {
+                if got.lock().unwrap().as_slice() == b"pingpong" {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(*moved_to.lock().unwrap(), Some(preferred), "{ip}");
+            // Past the time a failed validation would have sent it back.
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(*moved_to.lock().unwrap(), Some(preferred), "{ip}: came back");
+            assert_eq!(got.lock().unwrap().as_slice(), b"pingpong", "{ip}");
+            client.shutdown();
+            server.shutdown();
+        }
+    }
+
+    /// Clients cannot be told to send to a wildcard address.
+    #[test]
+    fn a_wildcard_preferred_address_is_refused() {
+        let (server_cfg, _) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let config = QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        )
+        .with_preferred_address(crate::QuicPreferredAddress::new("0.0.0.0:0".parse().unwrap()));
+        assert_eq!(listen_quic(config).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
     }
 
     /// Echo over a real UDP loopback with the hybrid ML-KEM policy on both

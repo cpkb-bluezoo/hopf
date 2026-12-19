@@ -194,6 +194,31 @@ impl QuicClientConfig {
     pub fn transport_config(&mut self, _t: Arc<()>) {}
 }
 
+/// A second address a listener offers in the `preferred_address` transport
+/// parameter (RFC 9000 section 9.6), for clients to move to once the
+/// handshake is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuicPreferredAddress {
+    pub(crate) bind: SocketAddr,
+    pub(crate) advertised: Option<SocketAddr>,
+}
+
+impl QuicPreferredAddress {
+    /// Listen on `bind` as well, and offer it to clients. Port `0` picks a
+    /// free one. The IP address must be one clients can reach: a wildcard is
+    /// refused unless [`Self::advertised_as`] names another.
+    pub fn new(bind: SocketAddr) -> Self {
+        Self { bind, advertised: None }
+    }
+
+    /// Offer clients `address` instead of the one bound, as behind a NAT.
+    /// Port `0` means the port bound.
+    pub fn advertised_as(mut self, address: SocketAddr) -> Self {
+        self.advertised = Some(address);
+        self
+    }
+}
+
 /// Listen (UDP bind) configuration — one [`hopf_core::ProtocolHandler`] per bi-stream.
 pub struct QuicListenConfig {
     /// Bind address (use port `0` for ephemeral).
@@ -206,6 +231,7 @@ pub struct QuicListenConfig {
     pub hardening: QuicListenHardening,
     /// Optional qlog sink factory (default: telemetry pipeline when enabled).
     pub qlog_sink_factory: Option<QlogSinkFactory>,
+    pub(crate) preferred_addresses: Vec<QuicPreferredAddress>,
 }
 
 impl QuicListenConfig {
@@ -217,12 +243,20 @@ impl QuicListenConfig {
             factory,
             hardening: QuicListenHardening::high_security(),
             qlog_sink_factory: None,
+            preferred_addresses: Vec::new(),
         }
     }
 
     /// Override listen hardening.
     pub fn with_hardening(mut self, hardening: QuicListenHardening) -> Self {
         self.hardening = hardening;
+        self
+    }
+
+    /// Offer a preferred address (RFC 9000 section 9.6). May be called
+    /// once for IPv4 and once for IPv6.
+    pub fn with_preferred_address(mut self, address: QuicPreferredAddress) -> Self {
+        self.preferred_addresses.push(address);
         self
     }
 
@@ -245,6 +279,7 @@ pub struct QuicListenHooksConfig {
     pub hardening: QuicListenHardening,
     /// Optional qlog sink factory (default: telemetry pipeline when enabled).
     pub qlog_sink_factory: Option<QlogSinkFactory>,
+    pub(crate) preferred_addresses: Vec<QuicPreferredAddress>,
 }
 
 impl QuicListenHooksConfig {
@@ -260,12 +295,20 @@ impl QuicListenHooksConfig {
             connection_factory,
             hardening: QuicListenHardening::high_security(),
             qlog_sink_factory: None,
+            preferred_addresses: Vec::new(),
         }
     }
 
     /// Override listen hardening.
     pub fn with_hardening(mut self, hardening: QuicListenHardening) -> Self {
         self.hardening = hardening;
+        self
+    }
+
+    /// Offer a preferred address (RFC 9000 section 9.6). May be called
+    /// once for IPv4 and once for IPv6.
+    pub fn with_preferred_address(mut self, address: QuicPreferredAddress) -> Self {
+        self.preferred_addresses.push(address);
         self
     }
 
