@@ -296,6 +296,19 @@
 </tbody>
 </table>
 <p>BBRv3 takes the larger share from a CUBIC flow where the buffer is 1 BDP or more, and two BBRv3 flows have not always reached equal shares after two minutes.</p>
+<p>The <code>quic-interop-runner</code> measurements below have hopf as the server, sending to each peer's client over a simulated 10 Mbit/s link with 15 ms delay each way and a 25-packet queue. <code>goodput</code> transfers 10 MiB alone; <code>crosstraffic</code> transfers 25 MiB against one TCP CUBIC connection. Each figure is the runner's mean of five repetitions, in kbit/s, from one run of each controller at commit <code>0388109</code>. The runner reports throughput only, so queueing delay and fairness rest on the simulator figures above.</p>
+<table>
+<thead><tr><th>Peer (client)</th><th>goodput: CUBIC</th><th>goodput: BBRv3</th><th>crosstraffic: CUBIC</th><th>crosstraffic: BBRv3</th></tr></thead>
+<tbody>
+<tr><td>msquic</td><td>9146</td><td>7298</td><td>no result</td><td>4962</td></tr>
+<tr><td>neqo</td><td>9512</td><td>9281</td><td>5206</td><td>5023</td></tr>
+<tr><td>ngtcp2</td><td>9429</td><td>9386</td><td>5553</td><td>4604</td></tr>
+<tr><td>picoquic</td><td>9479</td><td>9428</td><td>4110</td><td>4844</td></tr>
+<tr><td>quic-go</td><td>9519</td><td>9417</td><td>5302</td><td>6039</td></tr>
+<tr><td>quiche</td><td>9355</td><td>9287</td><td>5784</td><td>6330</td></tr>
+</tbody>
+</table>
+<p>Alone on the link, the two are within 3% of each other against five peers; against msquic BBRv3 reached about 80% of CUBIC's rate, for reasons not yet investigated. Against TCP, neither is consistently ahead. The one missing figure is a CUBIC transfer to msquic whose client abandoned it after 50 s, before the 25 MiB had arrived.</p>
 <h3 id="write-backpressure">Write backpressure</h3>
 <p>A stream has the same three methods as a TCP connection (see <a href="architecture.html">architecture</a>). <code>write_room()</code> is what may still be queued before 64 KiB is waiting to be sent, or less where the peer's stream or connection flow control, or <code>send_window</code>, allows less; it is 0 once the stream is closing. <code>on_write_ready</code> runs its callback once, on the driver thread, when there is room. <code>send_bytes</code> queues a buffer by reference: its bytes are copied once, into the packet, and encrypted there (where segmentation offload sends several packets at once, the finished packets are also joined into one buffer). <code>StorageExecutor::send_from</code> works on a stream as it does on a connection.</p>
 <pre><code>storage.send_from(endpoint, File::open(path)?, |endpoint, result| match result {
