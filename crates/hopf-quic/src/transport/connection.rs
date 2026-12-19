@@ -1947,7 +1947,14 @@ impl Connection {
             ctx.congestion,
         );
         fresh.reacted_to_version_negotiation = true;
+        // What was set since the connection was built.
+        fresh.mtu_discovery = self.mtu_discovery;
         fresh.key_update_interval = self.key_update_interval;
+        if let Some(sink) = self.qlog.take() {
+            // The same trace goes on: it has already started.
+            fresh.qlog_started = self.qlog_started;
+            fresh.attach_qlog(sink);
+        }
         if let Some(store) = self.token_store.take() {
             fresh.use_token_store(store);
         }
@@ -5520,6 +5527,29 @@ mod tests {
         // Its Initial keys are the version 1 ones for the new DCID, and the
         // first datagram out is a version 1 Initial.
         assert_eq!(first_initial_version(&mut conn, now), Some(1));
+    }
+
+    /// What was set on a connection after it was built survives the restart.
+    /// Regression: path MTU discovery came back on, and the qlog trace
+    /// stopped at the Version Negotiation packet.
+    #[test]
+    fn a_restart_keeps_the_connections_settings() {
+        let now = Instant::now();
+        let mut conn = versioned_client(now, &[QuicVersion::V2, QuicVersion::V1]);
+        let names = Arc::new(Mutex::new(Vec::new()));
+        conn.set_path_mtu_discovery(false);
+        conn.set_key_update_interval(Some(7));
+        conn.attach_qlog(Arc::new(RecordingQlog { names: names.clone() }));
+        let vn = version_negotiation_packet(conn.local_cid.as_slice(), conn.initial_dcid.as_slice(), &[1]);
+        names.lock().unwrap().clear();
+        conn.handle_packet(now, &vn);
+        assert_eq!(conn.version, QuicVersion::V1, "restarted");
+
+        assert!(!conn.mtu_discovery, "path MTU discovery came back on");
+        assert_eq!(conn.key_update_interval, Some(7));
+        assert!(first_initial_version(&mut conn, now).is_some());
+        let names = names.lock().unwrap();
+        assert!(names.iter().any(|n| n == PACKET_SENT), "the trace stopped: {names:?}");
     }
 
     /// The restart is single-shot: the version negotiation reply to the new
