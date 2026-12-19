@@ -15,7 +15,7 @@ use crate::qlog_transport::{
     self, build_connection_closed, build_connection_started, build_packet_lost,
     build_packet_received, build_packet_sent, build_parameters_set, build_recovery_metrics,
     space_packet_type, CONNECTION_CLOSED, CONNECTION_STARTED, PARAMETERS_SET, PACKET_LOST,
-    PACKET_RECEIVED, PACKET_SENT, RECOVERY_METRICS_UPDATED,
+    PACKET_RECEIVED, PACKET_SENT, RECOVERY_METRICS_UPDATED, build_mtu_updated, MTU_UPDATED,
 };
 
 use bytes::Bytes;
@@ -33,8 +33,9 @@ use crate::transport::packet::version_negotiation;
 use crate::transport::version::{self, QuicVersion};
 use crate::transport::packet::transport_params::VersionInformation;
 use crate::transport::packet::TransportParameters;
+use crate::transport::mtu::{self, BASE_DATAGRAM_SIZE};
 use crate::transport::path::Path;
-use crate::transport::recovery::{CongestionAlgorithm, LossDetector, RecoverableFrame};
+use crate::transport::recovery::{CongestionAlgorithm, LossDetector, RecoverableFrame, SentPacket};
 use crate::transport::stream::{RecvStream, SendStream, StreamReassembler};
 use crate::transport::tls_bridge::{self, OutboundCrypto, TlsBridge, TlsBridgeEvents};
 use crate::transport::types::{
@@ -42,10 +43,11 @@ use crate::transport::types::{
     Side, SpaceId, StreamEvent, StreamId, Transmit, VarInt,
 };
 
-/// Maximum datagram size we send until the path is shown to support more
-/// (RFC 9000 §14). The single source of truth for stream chunking,
-/// congestion gating and GSO padding.
-const MAX_DATAGRAM_SIZE: usize = 1200;
+/// The datagram size a path starts at, before path MTU discovery shows it
+/// carries more (RFC 9000 section 14).
+const MAX_DATAGRAM_SIZE: usize = BASE_DATAGRAM_SIZE;
+/// The longest packet number encoding.
+const MAX_PN_LEN: usize = 4;
 
 /// Minimum size of a datagram carrying an Initial packet (RFC 9000 §14.1).
 const MIN_INITIAL_DATAGRAM_SIZE: usize = 1200;
@@ -376,6 +378,10 @@ pub struct Connection {
     datagram_rx: VecDeque<Bytes>,
     /// Outbound DATAGRAM payloads.
     datagram_tx: VecDeque<Bytes>,
+    /// Path MTU discovery is wanted.
+    mtu_discovery: bool,
+    /// The packet being queued is a path MTU probe.
+    tx_mtu_probe: bool,
     /// Peer's max_datagram_frame_size (0 = unsupported).
     peer_max_datagram: u64,
     /// RFC 9002 loss recovery / congestion control.
@@ -613,6 +619,8 @@ impl Connection {
             client_restart: Some(restart),
             reacted_to_version_negotiation: false,
             path: Path::new(0, remote, MAX_DATAGRAM_SIZE, congestion),
+            mtu_discovery: true,
+            tx_mtu_probe: false,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -780,6 +788,8 @@ impl Connection {
             client_restart: None,
             reacted_to_version_negotiation: false,
             path: Path::new(0, remote, MAX_DATAGRAM_SIZE, congestion),
+            mtu_discovery: true,
+            tx_mtu_probe: false,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -879,6 +889,11 @@ impl Connection {
             initial_dcid.as_slice(),
         ));
         conn
+    }
+
+    /// Whether to search for a path MTU above 1200 bytes (on by default).
+    pub(crate) fn set_path_mtu_discovery(&mut self, enabled: bool) {
+        self.mtu_discovery = enabled;
     }
 
     /// Attach a qlog sink for this connection (no-op when disabled).
@@ -1032,6 +1047,9 @@ impl Connection {
         if let Some(probe) = self.probe_deadline() {
             next = next.min(probe);
         }
+        if let Some(raise) = self.path.mtu.raise_at() {
+            next = next.min(raise);
+        }
         if let Some(interval) = self.keep_alive_interval {
             if self.established && self.spaces[2].secrets.is_some() {
                 next = next.min(self.last_keep_alive + interval);
@@ -1060,6 +1078,7 @@ impl Connection {
             return;
         }
         self.handle_probe_timeout(now);
+        self.path.mtu.raise_if_due(now);
 
         if let Some(interval) = self.keep_alive_interval {
             if self.established
@@ -1097,10 +1116,18 @@ impl Connection {
                 now,
             );
             if let Some(space) = result.loss_space {
+                self.note_mtu_fates(&[], &result.newly_lost);
                 for lost in result.newly_lost {
                     self.requeue_lost_packet(space, &lost);
                 }
             } else if let Some(probe) = result.probe_space {
+                if probe == SpaceId::Data {
+                    // Large packets may be what is not getting through.
+                    let old = self.path.mtu.current();
+                    if let Some(size) = self.path.mtu.on_timeout() {
+                        self.datagram_size_changed(old, size);
+                    }
+                }
                 if self.space(probe).secrets.is_some() {
                     // RFC 9002 section 6.2.4: the probe repeats the oldest
                     // unacknowledged data in the space, so it repairs a loss
@@ -1279,6 +1306,7 @@ impl Connection {
         }
         let fallback = (self.path.remote, self.rem_cid.clone());
         self.path.remote = target;
+        self.path.reset_mtu();
         self.rem_cid = pa.cid;
         self.short_cid_len = self.rem_cid.len();
         self.probe = Some(PathProbe {
@@ -1324,6 +1352,7 @@ impl Connection {
         if shares_recovery {
             std::mem::swap(&mut path.recovery, &mut self.path.recovery);
             std::mem::swap(&mut path.pacer, &mut self.path.pacer);
+            std::mem::swap(&mut path.mtu, &mut self.path.mtu);
         }
         let previous = std::mem::replace(&mut self.path, path);
         let rem_cid = self.rem_cid.clone();
@@ -1368,6 +1397,7 @@ impl Connection {
         if previous.shares_recovery {
             std::mem::swap(&mut previous.path.recovery, &mut self.path.recovery);
             std::mem::swap(&mut previous.path.pacer, &mut self.path.pacer);
+            std::mem::swap(&mut previous.path.mtu, &mut self.path.mtu);
         } else {
             let in_flight = self.loss.bytes_in_flight_on(previous.path.recovery.id());
             previous.path.recovery.congestion_mut().restore_bytes_in_flight(in_flight);
@@ -1476,6 +1506,7 @@ impl Connection {
         }
         if let Some((remote, cid)) = self.probe.take().and_then(|p| p.fallback) {
             self.path.remote = remote;
+            self.path.reset_mtu();
             self.rem_cid = cid;
             self.short_cid_len = self.rem_cid.len();
         }
@@ -1905,6 +1936,7 @@ impl Connection {
                     now,
                     peer_validated,
                 );
+                self.note_mtu_fates(&result.newly_acked, &result.newly_lost);
                 for lost in result.newly_lost {
                     if self.qlog_enabled() {
                         let pt = space_packet_type(space, false);
@@ -2493,7 +2525,7 @@ impl Connection {
                         .crypto_retransmit
                         .push_front((offset + room as u64, rest));
                 }
-                if space == SpaceId::Data && !self.can_send_data(MAX_DATAGRAM_SIZE) {
+                if space == SpaceId::Data && !self.can_send_data(self.max_datagram_size()) {
                     self.space_mut(space)
                         .crypto_retransmit
                         .push_front((offset, chunk));
@@ -2517,7 +2549,7 @@ impl Connection {
                 let sp = self.space_mut(space);
                 sp.crypto_pending.pop_front()
             } {
-                if space == SpaceId::Data && !self.can_send_data(MAX_DATAGRAM_SIZE) {
+                if space == SpaceId::Data && !self.can_send_data(self.max_datagram_size()) {
                     self.space_mut(space).crypto_pending.push_front(chunk);
                     break;
                 }
@@ -2557,10 +2589,10 @@ impl Connection {
         let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         'streams: for id in ids {
             loop {
-                if !self.amplification_allows(MAX_DATAGRAM_SIZE) {
+                if !self.amplification_allows(self.max_datagram_size()) {
                     break;
                 }
-                if !self.can_send_data(MAX_DATAGRAM_SIZE) {
+                if !self.can_send_data(self.max_datagram_size()) {
                     window_limited |= self.streams.get(&id).is_some_and(|st| st.send.has_data());
                     break;
                 }
@@ -2696,7 +2728,12 @@ impl Connection {
                 self.datagram_tx.push_front(data);
                 break;
             }
-            if !self.can_send_data(MAX_DATAGRAM_SIZE) {
+            // The path may have shrunk since it was accepted; a DATAGRAM
+            // cannot be split, so it is dropped.
+            if !self.datagram_fits(data.len()) {
+                continue;
+            }
+            if !self.can_send_data(self.max_datagram_size()) {
                 self.datagram_tx.push_front(data);
                 break;
             }
@@ -2709,6 +2746,8 @@ impl Connection {
                 break;
             }
         }
+
+        self.queue_mtu_probe(now);
     }
 
     /// Whether `bytes` more of 1-RTT data may be sent: within the congestion
@@ -2724,7 +2763,8 @@ impl Connection {
         let (cwnd, in_flight, slow_start) = (cc.congestion_window(), cc.bytes_in_flight(), cc.in_slow_start());
         let rtt = self.path.recovery.rtt();
         let (srtt, has_sample) = (rtt.smoothed_rtt(), rtt.has_rtt_sample());
-        self.path.pacer.allow(now, MAX_DATAGRAM_SIZE, cwnd, srtt, slow_start, in_flight, has_sample)
+        let size = self.max_datagram_size();
+        self.path.pacer.allow(now, size, cwnd, srtt, slow_start, in_flight, has_sample)
     }
 
     /// RFC 9000 section 8.1: until the client's address is validated a
@@ -3123,18 +3163,97 @@ impl Connection {
         }
     }
 
-    /// Largest datagram this endpoint will send: 1200 bytes until path MTU
-    /// discovery shows more (RFC 9000 §14), bounded by the peer's
-    /// `max_udp_payload_size` (§18.2).
+    /// Largest datagram this endpoint will send on the current path: what
+    /// path MTU discovery has shown it carries (RFC 9000 section 14), bounded
+    /// by the peer's `max_udp_payload_size` (section 18.2).
     fn max_datagram_size(&self) -> usize {
-        match &self.peer_tp {
-            Some(tp) => {
-                usize::try_from(tp.max_udp_payload_size).map_or(MAX_DATAGRAM_SIZE, |peer| {
-                    MAX_DATAGRAM_SIZE.min(peer)
-                })
-            }
-            None => MAX_DATAGRAM_SIZE,
+        let path = self.path.mtu.current();
+        self.peer_tp.as_ref().map_or(path, |tp| {
+            usize::try_from(tp.max_udp_payload_size).map_or(path, |peer| path.min(peer))
+        })
+    }
+
+    /// Whether a DATAGRAM frame of `len` payload bytes fits in one datagram.
+    fn datagram_fits(&self, len: usize) -> bool {
+        let frame = 1 + varint::encoded_length(len as u64) + len;
+        1 + self.rem_cid.len() + MAX_PN_LEN + frame + TAG_LEN <= self.max_datagram_size()
+    }
+
+    /// Note a change of the path's datagram size.
+    fn datagram_size_changed(&mut self, old: usize, new: usize) {
+        if old == new {
+            return;
         }
+        self.path.set_datagram_size(new);
+        if self.qlog_enabled() {
+            let data = build_mtu_updated(old as u64, new as u64, self.path.mtu.is_done());
+            self.qlog_emit(MTU_UPDATED, data);
+        }
+    }
+
+    /// Learn from the packets of the current path that an acknowledgement or
+    /// the loss timer settled.
+    fn note_mtu_fates(&mut self, acked: &[SentPacket], lost: &[SentPacket]) {
+        let old = self.path.mtu.current();
+        let id = self.path.recovery.id();
+        let mut largest_acked = None;
+        for packet in acked.iter().filter(|p| p.path_id == id) {
+            if packet.mtu_probe {
+                if let Some(size) = self.path.mtu.on_probe_acked(packet.packet_number) {
+                    self.datagram_size_changed(old, size);
+                }
+            } else {
+                largest_acked = largest_acked.max(Some(packet.sent_bytes));
+            }
+        }
+        let mut largest_lost = None;
+        for packet in lost.iter().filter(|p| p.path_id == id) {
+            if packet.mtu_probe {
+                self.path.mtu.on_probe_lost(packet.packet_number);
+            } else {
+                largest_lost = largest_lost.max(Some(packet.sent_bytes));
+            }
+        }
+        let old = self.path.mtu.current();
+        if let Some(size) = self.path.mtu.on_packets(largest_acked, largest_lost) {
+            self.datagram_size_changed(old, size);
+        }
+    }
+
+    /// Send a path MTU probe if one is due: a PING padded to the size being
+    /// tried (RFC 9000 section 14.4). It is not repeated if lost.
+    fn queue_mtu_probe(&mut self, now: Instant) {
+        if !self.mtu_discovery
+            || !self.established
+            || !self.loss.handshake_confirmed()
+            || !self.path.validated
+            || self.spaces[2].secrets.is_none()
+        {
+            return;
+        }
+        let Some(peer_max) = self.peer_tp.as_ref().map(|t| t.max_udp_payload_size) else {
+            return;
+        };
+        let ceiling = mtu::ceiling(self.path.remote, peer_max);
+        let Some(size) = self.path.mtu.next_probe(ceiling, now) else {
+            return;
+        };
+        if !self.path.recovery.congestion().can_send(size) {
+            return;
+        }
+        let mut payload = Vec::new();
+        writer::ping(&mut payload);
+        let padding = self.gso_pad_to.replace(size);
+        // A Probe Timeout's allowance is for the data it repeats.
+        let bypass = std::mem::take(&mut self.probe_bypass);
+        self.tx_mtu_probe = true;
+        let packet_number = self.space(SpaceId::Data).next_pn;
+        if self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now) {
+            self.path.mtu.on_probe_sent(packet_number, size);
+        }
+        self.tx_mtu_probe = false;
+        self.probe_bypass = bypass;
+        self.gso_pad_to = padding;
     }
 
     /// Largest STREAM payload that keeps the next Data-space packet within
@@ -3352,6 +3471,9 @@ self.version,
         );
         if !on_path {
             self.loss.detach_from_path(space, pn);
+        }
+        if self.tx_mtu_probe {
+            self.loss.mark_mtu_probe(space, pn);
         }
 
         if self.qlog_enabled() {
@@ -4011,11 +4133,27 @@ self.version,
         }
         let len_vi = crate::transport::varint::encoded_length(payload.len() as u64);
         let encoded = 1 + len_vi + payload.len();
-        if encoded as u64 > self.peer_max_datagram {
+        if encoded as u64 > self.peer_max_datagram || !self.datagram_fits(payload.len()) {
             return Err(SendDatagramError::TooLarge);
         }
         self.datagram_tx.push_back(payload);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_handshake_confirmed_for_tests(&self) -> bool {
+        self.loss.handshake_confirmed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_mtu_reset_for_tests(&mut self) {
+        self.path.reset_mtu();
+    }
+
+    /// The current path's congestion window.
+    #[cfg(test)]
+    pub(crate) fn congestion_window_for_tests(&self) -> u64 {
+        self.path.recovery.congestion().congestion_window()
     }
 
     /// DATAGRAM recv.
@@ -4070,9 +4208,14 @@ self.version,
         let seg = first_data.len();
         // A packet that goes by itself is handed over; only a batch is
         // joined up.
-        let alone = self.transmits.front().is_none_or(|(next_tx, next)| {
-            next_tx.destination != first_tx.destination || next.len() > seg
-        });
+        // A packet larger than the path is known to carry is a probe, which
+        // must not set the segment size of a batch or join one.
+        let size_limit = self.max_datagram_size().max(MIN_INITIAL_DATAGRAM_SIZE);
+        let max_gso = if seg > size_limit { 1 } else { max_gso };
+        let alone = max_gso == 1
+            || self.transmits.front().is_none_or(|(next_tx, next)| {
+                next_tx.destination != first_tx.destination || next.len() > seg
+            });
         if alone {
             *buf = first_data;
         } else {
@@ -7160,6 +7303,8 @@ mod tests {
     /// An established server with 1-RTT keys, as after the handshake.
     fn established_server(now: Instant) -> Connection {
         let mut conn = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        // Its probes would take window the tests reason about.
+        conn.set_path_mtu_discovery(false);
         conn.spaces[2].secrets = Some(test_secrets());
         receive_peer_tp(&mut conn, &client_tp());
         conn.maybe_establish();

@@ -256,6 +256,18 @@ impl CongestionController {
         self.congestion_window = window;
     }
 
+    /// The path now carries datagrams of `size` bytes. The window is kept in
+    /// bytes, so CUBIC's state in datagrams is rescaled to match.
+    pub(crate) fn set_max_datagram_size(&mut self, size: usize) {
+        let size = size.max(1);
+        let scale = self.max_datagram_size as f64 / size as f64;
+        self.cubic.w_max *= scale;
+        self.cubic.w_est *= scale;
+        self.max_datagram_size = size;
+        self.minimum_window = 2 * size as u64;
+        self.congestion_window = self.congestion_window.max(self.minimum_window);
+    }
+
     /// Whether `bytes` more may be sent without exceeding the congestion window.
     pub fn can_send(&self, bytes: usize) -> bool {
         self.bytes_in_flight + bytes as u64 <= self.congestion_window

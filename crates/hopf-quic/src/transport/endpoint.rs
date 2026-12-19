@@ -74,6 +74,9 @@ pub struct ServerConfig {
     pub flow: FlowControlLimits,
     /// Congestion control algorithm (CUBIC by default).
     pub congestion: CongestionAlgorithm,
+    /// Whether to search for a path MTU above 1200 bytes (RFC 8899).
+    /// Default: `true`.
+    pub path_mtu_discovery: bool,
     /// How long a stream waits on a peer that takes nothing before it is
     /// reset; `None` for no limit.
     pub write_stall_timeout: Option<Duration>,
@@ -108,6 +111,7 @@ impl ServerConfig {
             keep_alive_interval: None,
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
+            path_mtu_discovery: true,
             write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
             cid_generator: None,
             versions: QuicVersion::ALL.to_vec(),
@@ -141,6 +145,9 @@ pub struct ClientConfig {
     pub flow: FlowControlLimits,
     /// Congestion control algorithm (CUBIC by default).
     pub congestion: CongestionAlgorithm,
+    /// Whether to search for a path MTU above 1200 bytes (RFC 8899).
+    /// Default: `true`.
+    pub path_mtu_discovery: bool,
     /// How long a stream waits on a peer that takes nothing before it is
     /// reset; `None` for no limit.
     pub write_stall_timeout: Option<Duration>,
@@ -163,6 +170,7 @@ impl ClientConfig {
             keep_alive_interval: None,
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
+            path_mtu_discovery: true,
             write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
             token_store: Some(Arc::new(MemoryTokenStore::new())),
         }
@@ -276,6 +284,7 @@ impl Endpoint {
             config.flow.clone(),
             config.congestion,
         );
+        conn.set_path_mtu_discovery(config.path_mtu_discovery);
         if let Some(store) = config.token_store {
             conn.use_token_store(store);
         }
@@ -523,6 +532,7 @@ impl Endpoint {
         if self.cids.get(&incoming.dst_cid).is_none() {
             self.cids.insert(incoming.dst_cid.clone(), handle);
         }
+        conn.set_path_mtu_discovery(server.path_mtu_discovery);
         conn.handle_packet(now, &incoming.packet);
         Ok((handle, conn))
     }
@@ -1119,6 +1129,10 @@ mod tests {
         let mut connected = false;
         for _ in 0..30 {
             let mut burst = datagrams(&mut conn, now);
+            if connected {
+                // Path MTU probes: this path carries the minimum only.
+                burst.retain(|d| d.len() <= MIN_INITIAL_DATAGRAM);
+            }
             burst.iter().for_each(fits);
             if path.reorder {
                 burst.reverse();
@@ -1149,7 +1163,11 @@ mod tests {
                     server_conn.handle_event(now, reply);
                 }
             }
-            for datagram in datagrams(server_conn, now) {
+            let mut burst = datagrams(server_conn, now);
+            if server_conn.is_handshake_confirmed_for_tests() {
+                burst.retain(|d| d.len() <= MIN_INITIAL_DATAGRAM);
+            }
+            for datagram in burst {
                 fits(&datagram);
                 conn.handle_datagram_from(now, remote(), &datagram);
             }
@@ -1159,6 +1177,156 @@ mod tests {
         }
         assert!(connected, "handshake did not complete");
         (accepted.unwrap().1, tokens)
+    }
+
+    /// A connected client and server over an in-memory path that carries
+    /// datagrams of at most `mtu` bytes and silently drops larger ones.
+    struct Link {
+        client: Connection,
+        server: Connection,
+        now: Instant,
+        mtu: usize,
+        /// Sizes of the client's datagrams that got through.
+        carried: Vec<usize>,
+        /// Stream bytes the server has read.
+        read: usize,
+        stream: Option<crate::transport::types::StreamId>,
+    }
+
+    impl Link {
+        fn new(mtu: usize) -> Self {
+            let (config, client_config) = tls_pair();
+            let mut endpoint_server = listening(config);
+            let mut client_endpoint = endpoint(false);
+            let now = Instant::now();
+            let (_, mut client) = client_endpoint.connect(now, client_config, remote(), "localhost").unwrap();
+            let mut server: Option<(ConnectionHandle, Connection)> = None;
+            let mut buf = Vec::new();
+            for _ in 0..10 {
+                for datagram in datagrams(&mut client, now).into_iter().filter(|d| d.len() <= mtu) {
+                    match endpoint_server.handle(now, remote(), None, None, datagram.clone(), &mut buf) {
+                        Some(DatagramEvent::NewConnection(incoming)) => {
+                            server = Some(endpoint_server.accept(incoming, now, &mut buf, None).unwrap());
+                        }
+                        Some(DatagramEvent::ConnectionEvent(..)) => {
+                            server.as_mut().unwrap().1.handle_datagram_from(now, remote(), &datagram);
+                        }
+                        other => panic!("unexpected: {other:?}"),
+                    }
+                }
+                let (handle, conn) = server.as_mut().expect("a connection");
+                while let Some(event) = conn.poll_endpoint_events() {
+                    if let Some(reply) = endpoint_server.handle_event(*handle, event) {
+                        conn.handle_event(now, reply);
+                    }
+                }
+                for datagram in datagrams(conn, now).into_iter().filter(|d| d.len() <= mtu) {
+                    client.handle_datagram_from(now, remote(), &datagram);
+                }
+            }
+            let server = server.expect("a connection").1;
+            Link { client, server, now, mtu, carried: Vec::new(), read: 0, stream: None }
+        }
+
+        /// Exchange datagrams and let timers fire for `rounds` of 10 ms.
+        fn run(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                for datagram in datagrams(&mut self.client, self.now) {
+                    if datagram.len() <= self.mtu {
+                        self.carried.push(datagram.len());
+                        self.server.handle_datagram_from(self.now, remote(), &datagram);
+                    }
+                }
+                while let Some(id) = self.server.streams().accept(crate::transport::types::Dir::Bi) {
+                    self.stream = Some(id);
+                }
+                if let Some(id) = self.stream {
+                    while let Ok(Some(chunk)) = self.server.recv_stream(id).read(true).unwrap().next(65_536) {
+                        self.read += chunk.bytes.len();
+                    }
+                }
+                for datagram in datagrams(&mut self.server, self.now) {
+                    if datagram.len() <= self.mtu {
+                        self.client.handle_datagram_from(self.now, remote(), &datagram);
+                    }
+                }
+                self.now += Duration::from_millis(10);
+                self.client.handle_timeout(self.now);
+                self.server.handle_timeout(self.now);
+            }
+        }
+
+        /// Send `len` bytes on a new stream and return the largest datagram
+        /// that carried them.
+        fn transfer(&mut self, len: usize) -> usize {
+            self.carried.clear();
+            let before = self.read;
+            let id = self.client.open_bi().expect("stream");
+            self.client.write_stream(id, &vec![7; len]).unwrap();
+            self.run(1_500);
+            assert_eq!(self.read - before, len, "the data did not arrive");
+            self.carried.iter().copied().max().unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn the_datagram_size_grows_to_what_the_path_and_peer_allow() {
+        let mut link = Link::new(9000);
+        link.run(100);
+        // The peer's max_udp_payload_size.
+        assert_eq!(link.transfer(100_000), 1452);
+    }
+
+    #[test]
+    fn the_datagram_size_converges_on_a_smaller_path_mtu() {
+        let mut link = Link::new(1350);
+        link.run(500);
+        let largest = link.transfer(100_000);
+        assert!((1330..=1350).contains(&largest), "largest datagram {largest}");
+    }
+
+    /// RFC 9000 section 14.4: losing a probe is not a sign of congestion.
+    #[test]
+    fn losing_probes_leaves_the_congestion_window_alone() {
+        let mut link = Link::new(1200);
+        let before = link.client.congestion_window_for_tests();
+        link.run(500);
+        assert!(link.client.congestion_window_for_tests() >= before);
+        assert_eq!(link.transfer(100_000), 1200);
+    }
+
+    #[test]
+    fn a_path_that_shrinks_is_noticed_and_data_still_arrives() {
+        let mut link = Link::new(9000);
+        link.run(100);
+        assert_eq!(link.transfer(50_000), 1452);
+        link.mtu = 1200;
+        assert_eq!(link.transfer(50_000), 1200);
+    }
+
+    #[test]
+    fn a_datagram_frame_must_fit_the_current_datagram_size() {
+        use crate::transport::types::SendDatagramError;
+        let payload = Bytes::from(vec![1u8; 1300]);
+
+        let mut narrow = Link::new(1200);
+        narrow.run(100);
+        assert!(matches!(narrow.client.send_datagram(payload.clone()), Err(SendDatagramError::TooLarge)));
+
+        let mut wide = Link::new(9000);
+        wide.run(100);
+        wide.client.send_datagram(payload.clone()).unwrap();
+        wide.run(5);
+        assert_eq!(wide.server.recv_datagram(), Some(payload));
+    }
+
+    #[test]
+    fn discovery_can_be_turned_off() {
+        let mut link = Link::new(9000);
+        link.client.set_path_mtu_discovery(false);
+        link.client.path_mtu_reset_for_tests();
+        link.run(100);
+        assert_eq!(link.transfer(50_000), 1200);
     }
 
     /// A listening endpoint and a client configuration that trusts it.

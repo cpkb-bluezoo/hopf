@@ -40,6 +40,25 @@ pub fn bind_udp(addr: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
     Ok((UdpSocket::from_std(std_sock), local_addr))
 }
 
+/// Whether a send failed because the datagram is larger than the local
+/// interface or route carries. The datagram is then as good as lost.
+pub(crate) fn is_datagram_too_large(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(windows)]
+    {
+        const WSAEMSGSIZE: i32 = 10040;
+        error.raw_os_error() == Some(WSAEMSGSIZE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Unspecified ephemeral bind address matching `peer`'s family.
 ///
 /// QUIC clients must bind IPv6 (`[::]:0`) when dialing an IPv6 peer;
@@ -108,6 +127,9 @@ impl PendingUdpSends {
                     self.queue.pop_front();
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if is_datagram_too_large(&e) => {
+                    self.queue.pop_front();
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -408,12 +430,12 @@ fn set_ipv4_dont_fragment(socket: &Socket) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         const IP_MTU_DISCOVER: c_int = 10;
-        const IP_PMTUDISC_DO: c_int = 2;
+        const IP_PMTUDISC_PROBE: c_int = 3;
         setsockopt_i32(
             socket.as_raw_fd(),
             libc::IPPROTO_IP,
             IP_MTU_DISCOVER,
-            IP_PMTUDISC_DO,
+            IP_PMTUDISC_PROBE,
         )
     }
     #[cfg(any(
@@ -480,12 +502,12 @@ fn set_ipv6_dont_fragment(socket: &Socket) -> io::Result<()> {
     {
         use std::os::raw::c_int;
         const IPV6_MTU_DISCOVER: c_int = 23;
-        const IPV6_PMTUDISC_DO: c_int = 2;
+        const IPV6_PMTUDISC_PROBE: c_int = 3;
         setsockopt_i32(
             socket.as_raw_fd(),
             libc::IPPROTO_IPV6,
             IPV6_MTU_DISCOVER,
-            IPV6_PMTUDISC_DO,
+            IPV6_PMTUDISC_PROBE,
         )
     }
     #[cfg(any(
@@ -726,7 +748,7 @@ mod tests {
                 )
             };
             assert_eq!(rc, 0, "getsockopt failed: {}", io::Error::last_os_error());
-            assert_eq!(val, 2, "IP_PMTUDISC_DO");
+            assert_eq!(val, 3, "IP_PMTUDISC_PROBE");
         }
 
         #[cfg(any(

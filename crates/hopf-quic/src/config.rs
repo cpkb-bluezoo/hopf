@@ -827,6 +827,7 @@ pub struct QuicTransportOptions {
     send_window: Option<u64>,
     congestion_control: Option<CongestionAlgorithm>,
     write_stall_timeout: Option<Option<Duration>>,
+    path_mtu_discovery: Option<bool>,
     max_concurrent_bidi_streams: Option<u32>,
     max_concurrent_uni_streams: Option<u32>,
     datagram_receive_buffer_size: Option<Option<usize>>,
@@ -904,6 +905,14 @@ impl QuicTransportOptions {
     /// NewReno (RFC 9002). Both run HyStart++ (RFC 9406) in slow start.
     pub fn congestion_control(mut self, value: CongestionAlgorithm) -> Self {
         self.congestion_control = Some(value);
+        self
+    }
+
+    /// Whether to search for datagrams larger than 1200 bytes that the path
+    /// carries (RFC 8899, RFC 9000 section 14.3). Default `true`. With it
+    /// off, datagrams stay at 1200 bytes, which also caps DATAGRAM payloads.
+    pub fn path_mtu_discovery(mut self, value: bool) -> Self {
+        self.path_mtu_discovery = Some(value);
         self
     }
 
@@ -987,6 +996,9 @@ pub fn apply_server_transport_options(
     if let Some(a) = options.congestion_control {
         cfg.inner.congestion = a;
     }
+    if let Some(on) = options.path_mtu_discovery {
+        cfg.inner.path_mtu_discovery = on;
+    }
     if let Some(t) = options.write_stall_timeout {
         cfg.inner.write_stall_timeout = t;
     }
@@ -1016,6 +1028,9 @@ pub fn apply_client_transport_options(
     }
     if let Some(a) = options.congestion_control {
         cfg.inner.congestion = a;
+    }
+    if let Some(on) = options.path_mtu_discovery {
+        cfg.inner.path_mtu_discovery = on;
     }
     if let Some(t) = options.write_stall_timeout {
         cfg.inner.write_stall_timeout = t;

@@ -307,6 +307,9 @@ impl LossDetector {
             if packet.in_flight && packet.path_id == path.id {
                 path.congestion
                     .remove_from_bytes_in_flight(packet.sent_bytes);
+                if packet.mtu_probe {
+                    continue;
+                }
                 sent_time_of_last_loss = Some(match sent_time_of_last_loss {
                     Some(t) => t.max(packet.time_sent),
                     None => packet.time_sent,
@@ -345,7 +348,7 @@ impl LossDetector {
 
         let mut run_first_ack_eliciting: Option<&SentPacket> = None;
         let mut previous: Option<&SentPacket> = None;
-        for packet in lost.iter().filter(|p| p.path_id == path.id) {
+        for packet in lost.iter().filter(|p| p.path_id == path.id && !p.mtu_probe) {
             if packet.time_sent <= first_rtt {
                 run_first_ack_eliciting = None;
                 previous = None;
@@ -569,6 +572,13 @@ impl LossDetector {
     pub fn detach_from_path(&mut self, space: SpaceId, packet_number: u64) {
         if let Some(packet) = self.space_mut(space).sent.get_mut(&packet_number) {
             packet.path_id = u64::MAX;
+        }
+    }
+
+    /// Mark the packet just sent as a path MTU probe.
+    pub(crate) fn mark_mtu_probe(&mut self, space: SpaceId, packet_number: u64) {
+        if let Some(packet) = self.space_mut(space).sent.get_mut(&packet_number) {
+            packet.mtu_probe = true;
         }
     }
 

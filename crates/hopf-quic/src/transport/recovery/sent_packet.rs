@@ -124,6 +124,9 @@ pub struct SentPacket {
     /// Which path it was sent on: only that path's RTT and congestion state
     /// learn anything from its fate (RFC 9000 section 9.4).
     pub path_id: u64,
+    /// A path MTU probe, whose loss is not a sign of congestion (RFC 9000
+    /// section 14.4).
+    pub mtu_probe: bool,
 }
 
 impl SentPacket {
@@ -144,6 +147,7 @@ impl SentPacket {
             sent_bytes,
             frames,
             path_id: 0,
+            mtu_probe: false,
         }
     }
 }

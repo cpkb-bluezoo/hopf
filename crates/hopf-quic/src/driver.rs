@@ -2499,6 +2499,9 @@ impl Driver {
                 self.pending_sends.enqueue_transmit(&transmit, buf);
                 Ok(())
             }
+            // Larger than the local link or route carries: as good as lost,
+            // which is what path MTU discovery learns from.
+            Err(e) if crate::udp::is_datagram_too_large(&e) => Ok(()),
             Err(e) => Err(e),
         }
     }

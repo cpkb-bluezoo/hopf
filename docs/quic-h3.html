@@ -262,6 +262,7 @@
 <tr><td><code>receive_window</code> / <code>receive_window_ceiling</code></td><td>10 MiB / 24 MiB</td><td>Connection receive window and its ceiling</td></tr>
 <tr><td><code>send_window</code></td><td>unbounded</td><td>Cap on stream bytes queued but not yet sent; writes past it are cut short and retried as data leaves</td></tr>
 <tr><td><code>congestion_control</code></td><td><code>CongestionAlgorithm::Cubic</code></td><td>CUBIC (RFC 9438) or <code>NewReno</code> (RFC 9002); both use HyStart++. Stream data is paced over the round trip</td></tr>
+<tr><td><code>path_mtu_discovery</code></td><td><code>true</code></td><td>Probe for datagrams larger than 1200 bytes (RFC 8899), up to 1472 over IPv4 and 1452 over IPv6 and within the peer's <code>max_udp_payload_size</code>. A DATAGRAM must fit the current size; with discovery off that stays 1200 bytes</td></tr>
 <tr><td><code>max_concurrent_bidi_streams</code> / <code>max_concurrent_uni_streams</code></td><td>100 / 100</td><td>Streams the peer may open</td></tr>
 <tr><td><code>datagram_receive_buffer_size</code> / <code>datagram_send_buffer_size</code></td><td></td><td>DATAGRAM frame support (RFC 9221)</td></tr>
 </tbody>

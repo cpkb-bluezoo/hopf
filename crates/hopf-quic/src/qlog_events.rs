@@ -65,3 +65,5 @@ pub const PACKET_TYPE_0RTT: &str = "0RTT";
 pub const TRIGGER_TIME_THRESHOLD: &str = "time_threshold";
 pub const TRIGGER_CLEAN: &str = "clean";
 pub const TRIGGER_ERROR: &str = "error";
+/// RFC 9000 section 14.3: the datagram size of the path changed.
+pub const MTU_UPDATED: &str = "recovery:mtu_updated";

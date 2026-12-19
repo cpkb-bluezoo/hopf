@@ -8,6 +8,7 @@ pub mod cid;
 pub mod connection;
 pub mod endpoint;
 pub mod frame;
+pub(crate) mod mtu;
 pub mod packet;
 pub(crate) mod path;
 pub mod quic_lb;

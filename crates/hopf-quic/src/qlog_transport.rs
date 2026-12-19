@@ -138,6 +138,14 @@ pub(crate) fn build_packet_lost(packet_type: &str, packet_number: u64, trigger: 
     o.build()
 }
 
+pub(crate) fn build_mtu_updated(old: u64, new: u64, done: bool) -> String {
+    QlogJson::object()
+        .put_u64("old", old)
+        .put_u64("new", new)
+        .put("done", if done { "true" } else { "false" })
+        .build()
+}
+
 pub(crate) fn build_recovery_metrics(
     min_rtt_micros: i64,
     smoothed_micros: i64,
@@ -188,7 +196,7 @@ pub(crate) fn qlog_version(wire: u32) -> String {
 
 pub use crate::qlog_events::{
     CONNECTION_CLOSED, CONNECTION_STARTED, PACKET_LOST, PACKET_RECEIVED, PACKET_SENT,
-    PARAMETERS_SET, RECOVERY_METRICS_UPDATED,
+    PARAMETERS_SET, RECOVERY_METRICS_UPDATED, MTU_UPDATED,
 };
 
 #[cfg(test)]

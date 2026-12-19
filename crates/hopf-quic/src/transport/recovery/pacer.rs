@@ -43,6 +43,11 @@ impl Pacer {
         }
     }
 
+    /// The path now carries datagrams of `size` bytes.
+    pub(crate) fn set_max_datagram_size(&mut self, size: usize) {
+        self.max_datagram_size = size.max(1) as u64;
+    }
+
     /// Pacing rate in bytes per second.
     fn rate(congestion_window: u64, smoothed_rtt: Duration, slow_start: bool) -> f64 {
         let factor = if slow_start { 2.0 } else { 1.25 };
