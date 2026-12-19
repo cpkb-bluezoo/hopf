@@ -355,8 +355,6 @@ pub struct Connection {
     /// Destination ID of the packet being processed, for the rule that a
     /// peer may not retire the ID it is using (RFC 9000 section 19.16).
     rx_dcid: Option<ConnectionId>,
-    /// The packet being built carries paced stream data: charge the pacer.
-    pacing_charge: bool,
     /// Token for Initial: from the store, or from a Retry, which replaces it.
     token: Vec<u8>,
     /// Client: where the server's NEW_TOKEN tokens go.
@@ -709,7 +707,6 @@ impl Connection {
             pending_new_tokens: Vec::new(),
             endpoint_events: VecDeque::new(),
             rx_dcid: None,
-            pacing_charge: false,
             flow,
             token: Vec::new(),
             token_store: None,
@@ -888,7 +885,6 @@ impl Connection {
             pending_new_tokens: Vec::new(),
             endpoint_events: VecDeque::new(),
             rx_dcid: None,
-            pacing_charge: false,
             flow,
             token: Vec::new(),
             token_store: None,
@@ -1001,10 +997,7 @@ impl Connection {
             return;
         }
         self.qlog_last_metrics = Some(sig);
-        let pacing = rtt.has_rtt_sample().then(|| {
-            let rtt_secs = rtt.smoothed_rtt().max(Duration::from_millis(1)).as_secs_f64();
-            ((cwnd as f64 * 1.25 / rtt_secs) as u64).max(1)
-        });
+        let pacing = rtt.has_rtt_sample().then(|| cc.pacing_rate(rtt.smoothed_rtt()) as u64);
         let data = build_recovery_metrics(
             min,
             smoothed,
@@ -2889,9 +2882,7 @@ impl Connection {
                         fin: fin && i == last,
                     });
                 }
-                self.pacing_charge = true;
                 let queued = self.queue_packet_behind(SpaceId::Data, payload, headroom, frames, true, true, now);
-                self.pacing_charge = false;
                 if !queued {
                     // Congestion blocked after size estimate — put data back
                     // on the retransmit queue: its offsets are allocated,
@@ -2944,7 +2935,7 @@ impl Connection {
             if !self.datagram_fits(data.len()) {
                 continue;
             }
-            if !self.can_send_data(self.max_datagram_size()) {
+            if !self.can_send_data(self.max_datagram_size()) || (!self.probe_bypass && !self.pacer_allows(now)) {
                 self.datagram_tx.push_front(data);
                 break;
             }
@@ -2958,6 +2949,12 @@ impl Connection {
             }
         }
 
+        // Out of data with room to send it: rate samples of what follows
+        // say nothing about the path.
+        if !window_limited && self.datagram_tx.is_empty() && self.path.recovery.congestion().can_send(self.max_datagram_size()) {
+            self.path.recovery.on_app_limited();
+        }
+
         self.queue_mtu_probe(now);
     }
 
@@ -2968,14 +2965,18 @@ impl Connection {
         self.probe_bypass || self.path.recovery.congestion().can_send(bytes)
     }
 
-    /// Whether the pacer lets one more datagram of stream data leave now.
+    /// Whether the pacer lets one more datagram of bulk data leave now.
     fn pacer_allows(&mut self, now: Instant) -> bool {
-        let cc = self.path.recovery.congestion();
-        let (cwnd, in_flight, slow_start) = (cc.congestion_window(), cc.bytes_in_flight(), cc.in_slow_start());
         let rtt = self.path.recovery.rtt();
-        let (srtt, has_sample) = (rtt.smoothed_rtt(), rtt.has_rtt_sample());
+        if !rtt.has_rtt_sample() {
+            return self.path.pacer.unpaced();
+        }
+        let srtt = rtt.smoothed_rtt();
         let size = self.max_datagram_size();
-        self.path.pacer.allow(now, size, cwnd, srtt, slow_start, in_flight, has_sample)
+        let cc = self.path.recovery.congestion();
+        let rate = cc.pacing_rate(srtt);
+        let (quantum, in_flight) = (cc.send_quantum(rate, size), cc.bytes_in_flight());
+        self.path.pacer.allow_at(now, size, rate, quantum, in_flight)
     }
 
     /// RFC 9000 section 8.1: until the client's address is validated a
@@ -3734,7 +3735,7 @@ self.version,
         if on_path {
             self.path.on_datagram_sent(tx.size);
         }
-        if self.pacing_charge {
+        if on_path && in_flight {
             self.path.pacer.on_sent(tx.size);
         }
         self.transmits.push_back((tx, packet));
@@ -7386,6 +7387,26 @@ mod tests {
         }
         assert!(total <= 12_000 + 20 * 6000, "{total} bytes within 20 ms of a 100 ms round trip");
         assert!(conn.poll_timeout().is_some_and(|t| t <= t0 + Duration::from_millis(25)), "no pacing deadline armed");
+    }
+
+    /// RFC 9221 section 5.4: DATAGRAM frames are subject to congestion
+    /// control, pacing included, like any other data.
+    #[test]
+    fn datagrams_are_paced_after_an_initial_burst() {
+        let now = Instant::now();
+        let (mut conn, t0) = paced_sender(now);
+        conn.streams.clear();
+        for _ in 0..200 {
+            conn.datagram_tx.push_back(Bytes::from(vec![0xcd; 1000]));
+        }
+        let burst: usize = drain_lens(&mut conn, t0).iter().sum();
+        assert!(burst > 0 && burst <= 12_000, "first burst from idle was {burst} bytes, not within the initial window");
+        for step in 1..=5u64 {
+            let lens = drain_lens(&mut conn, t0 + Duration::from_millis(step));
+            assert!(lens.len() <= 7, "{} datagrams released at once at step {step}", lens.len());
+        }
+        assert!(!conn.datagram_tx.is_empty(), "all sent within 5 ms of a 100 ms round trip");
+        assert!(conn.poll_timeout().is_some_and(|t| t <= t0 + Duration::from_millis(10)), "no pacing deadline armed");
     }
 
     /// Acknowledgements and probe packets are not held by the pacer.

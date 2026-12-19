@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::transport::types::{SpaceId, StreamId};
 
+use super::delivery_rate::AckedBatch;
 use super::path_recovery::PathRecovery;
 use super::sent_packet::{RecoverableFrame, SentPacket};
 
@@ -138,6 +139,10 @@ impl LossDetector {
             frames,
         );
         packet.path_id = path.id;
+        if in_flight {
+            let in_flight = path.congestion.bytes_in_flight();
+            packet.tx = path.rate.on_packet_sent(now, sent_bytes as u64, in_flight);
+        }
         if ack_eliciting && in_flight {
             self.timer_base = Some(now);
         }
@@ -226,10 +231,11 @@ impl LossDetector {
         if congestion_experienced(&newly_acked) {
             let sent = newly_acked.iter().filter(|p| p.path_id == path.id).map(|p| p.time_sent).max();
             if let Some(sent) = sent {
-                path.congestion.on_congestion_event(sent, now);
+                path.congestion.on_ecn_ce(sent, now);
             }
         }
 
+        let mut batch = AckedBatch::default();
         for acked in &newly_acked {
             if acked.in_flight && acked.path_id == path.id {
                 path.congestion.on_packet_acked(
@@ -239,7 +245,12 @@ impl LossDetector {
                     now,
                     path.rtt.smoothed_rtt(),
                 );
+                path.rate.on_packet_acked(&mut batch, acked.tx, acked.time_sent, acked.sent_bytes as u64, now);
             }
+        }
+        let in_flight = path.congestion.bytes_in_flight();
+        if let Some(sample) = path.rate.sample(batch, path.rtt.min_rtt(), in_flight) {
+            path.congestion.on_ack(&sample, now);
         }
 
         if peer_address_validated {
@@ -333,11 +344,13 @@ impl LossDetector {
         let mut sent_time_of_last_loss: Option<Instant> = None;
         for packet in lost {
             if packet.in_flight && packet.path_id == path.id {
-                path.congestion
-                    .remove_from_bytes_in_flight(packet.sent_bytes);
+                // A lost MTU probe says nothing about congestion.
                 if packet.mtu_probe {
+                    path.congestion.remove_from_bytes_in_flight(packet.sent_bytes);
                     continue;
                 }
+                path.rate.on_packet_lost(packet.sent_bytes as u64);
+                path.congestion.on_packet_lost(packet.sent_bytes, &packet.tx);
                 sent_time_of_last_loss = Some(match sent_time_of_last_loss {
                     Some(t) => t.max(packet.time_sent),
                     None => packet.time_sent,
@@ -925,5 +938,33 @@ mod tests {
         // InCongestionRecovery quirk), then pn1's ACK grew by another 50:
         // 12000+50+50=12100, halved on loss -> 6050.
         assert_eq!(p.congestion().congestion_window(), 6050);
+    }
+
+    /// Each packet carries the path's delivery record as it was when it
+    /// left: what had been delivered and lost, and what was in flight.
+    #[test]
+    fn packets_record_the_delivery_state_they_left_in() {
+        let mut path = PathRecovery::new(0, 1200, CongestionAlgorithm::Cubic);
+        let mut loss = LossDetector::new();
+        let t = Instant::now();
+        let send = |loss: &mut LossDetector, path: &mut PathRecovery, pn: u64, at: Instant| {
+            loss.on_packet_sent(path, SpaceId::Data, pn, at, true, true, 1000, Vec::new());
+        };
+        let ack = |loss: &mut LossDetector, path: &mut PathRecovery, pn: u64, at: Instant| {
+            loss.on_ack_received(path, SpaceId::Data, pn, Duration::ZERO, &[(pn, pn)], Duration::ZERO, at, true)
+        };
+        for pn in 0..5 {
+            send(&mut loss, &mut path, pn, t + Duration::from_millis(pn));
+        }
+        // Packet 4 alone: 0 and 1 are three behind it, and lost.
+        let first = ack(&mut loss, &mut path, 4, t + Duration::from_millis(100));
+        assert_eq!(first.newly_acked[0].tx.in_flight, 5000);
+        assert_eq!(first.newly_lost.len(), 2);
+        path.on_app_limited();
+        send(&mut loss, &mut path, 5, t + Duration::from_millis(101));
+        let second = ack(&mut loss, &mut path, 5, t + Duration::from_millis(200));
+        let tx = second.newly_acked[0].tx;
+        assert_eq!((tx.delivered, tx.lost, tx.in_flight), (1000, 2000, 3000));
+        assert!(tx.app_limited);
     }
 }

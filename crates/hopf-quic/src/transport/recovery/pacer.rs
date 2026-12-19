@@ -4,23 +4,20 @@
 //! data over the round trip instead of releasing a whole congestion
 //! window in one burst.
 //!
-//! Credit accrues at the pacing rate, 1.25 times the congestion window per
-//! smoothed round trip (twice during slow start). From idle a burst of up
-//! to the initial window may leave at once; while data is in flight credit
-//! is capped at one datagram plus one timer tick's worth, so at the rates
+//! Credit accrues at the rate the congestion controller asks for. From idle
+//! a burst of up to the initial window may leave at once; while data is in
+//! flight credit is capped at the controller's send quantum, so at the rates
 //! where pacing matters each wake-up releases a datagram or two rather than
-//! a batch, while a fast path is not held to the wake-up frequency. Nothing
-//! is paced before the first RTT sample.
+//! a batch, while a fast path is not held to the wake-up frequency. Every
+//! in-flight packet is charged; the bulk data (streams and DATAGRAMs) is
+//! what waits. Nothing is paced before the first RTT sample.
 
 use std::time::{Duration, Instant};
 
-/// The finest interval the driver's timer can be relied on for: one tick
-/// of credit may accrue beyond a single datagram while data is in flight.
-const TIMER_TICK: Duration = Duration::from_millis(1);
-
-/// Token-bucket pacer for stream data.
+/// Token-bucket pacer for bulk data.
 #[derive(Debug)]
 pub struct Pacer {
+    #[cfg_attr(not(test), allow(dead_code))] // only the test form of `allow` sizes its own quantum
     max_datagram_size: u64,
     initial_window: u64,
     /// Bytes that may leave now.
@@ -48,20 +45,42 @@ impl Pacer {
         self.max_datagram_size = size.max(1) as u64;
     }
 
-    /// Pacing rate in bytes per second.
-    fn rate(congestion_window: u64, smoothed_rtt: Duration, slow_start: bool) -> f64 {
-        let factor = if slow_start { 2.0 } else { 1.25 };
-        let rtt = smoothed_rtt.max(Duration::from_millis(1)).as_secs_f64();
-        (congestion_window as f64 * factor / rtt).max(1.0)
+    /// Whether `bytes` may leave at `now`, pacing at `rate` bytes per
+    /// second in bursts of `quantum`. Credit for the time since the last
+    /// call accrues first; with nothing in flight the full initial-window
+    /// burst is granted. When the answer is no, the moment enough credit
+    /// will exist is recorded as [`Self::deadline`].
+    pub fn allow_at(&mut self, now: Instant, bytes: usize, rate: f64, quantum: u64, bytes_in_flight: u64) -> bool {
+        if bytes_in_flight == 0 {
+            // From idle: a burst of up to the initial window.
+            self.credit = self.credit.max(self.initial_window);
+        } else if let Some(last) = self.last_refill {
+            // In flight: accrue, but never above one quantum, so releases
+            // stay small at the rates where pacing matters.
+            let accrued = (rate * now.saturating_duration_since(last).as_secs_f64()) as u64;
+            self.credit = (self.credit + accrued).min(quantum.max(self.credit));
+        }
+        self.last_refill = Some(now);
+        if self.credit >= bytes as u64 {
+            self.deadline = None;
+            return true;
+        }
+        let missing = (bytes as u64 - self.credit) as f64;
+        self.deadline = Some(now + Duration::from_secs_f64(missing / rate));
+        false
     }
 
-    /// Whether `bytes` may leave at `now`. Credit for the time since the
-    /// last call accrues first, at the current rate; from idle the full
-    /// initial-window burst is granted. When the answer is no, the moment
-    /// enough credit will exist is recorded as [`Self::deadline`].
+    /// Before the path's first RTT sample there is no rate to pace at.
+    pub fn unpaced(&mut self) -> bool {
+        self.deadline = None;
+        true
+    }
+
+    /// [`Self::allow_at`] for a window-based controller's rate and quantum.
+    #[cfg(test)]
     // Each argument is one independent input to the rate or the cap.
     #[allow(clippy::too_many_arguments)]
-    pub fn allow(
+    fn allow(
         &mut self,
         now: Instant,
         bytes: usize,
@@ -72,29 +91,11 @@ impl Pacer {
         has_rtt_sample: bool,
     ) -> bool {
         if !has_rtt_sample {
-            self.deadline = None;
-            return true;
+            return self.unpaced();
         }
-        let rate = Self::rate(congestion_window, smoothed_rtt, slow_start);
-        if bytes_in_flight == 0 {
-            // From idle: a burst of up to the initial window.
-            self.credit = self.credit.max(self.initial_window);
-        } else if let Some(last) = self.last_refill {
-            // In flight: accrue, but never above one datagram plus one
-            // timer tick of credit, so releases stay small at the rates
-            // where pacing matters.
-            let accrued = (rate * now.saturating_duration_since(last).as_secs_f64()) as u64;
-            let cap = self.max_datagram_size + (rate * TIMER_TICK.as_secs_f64()) as u64;
-            self.credit = (self.credit + accrued).min(cap.max(self.credit));
-        }
-        self.last_refill = Some(now);
-        if self.credit >= bytes as u64 {
-            self.deadline = None;
-            return true;
-        }
-        let missing = (bytes as u64 - self.credit) as f64;
-        self.deadline = Some(now + Duration::from_secs_f64(missing / rate));
-        false
+        let rate = super::congestion::window_pacing_rate(congestion_window, smoothed_rtt, slow_start);
+        let quantum = self.max_datagram_size + (rate / 1000.0) as u64;
+        self.allow_at(now, bytes, rate, quantum, bytes_in_flight)
     }
 
     /// Charge a datagram that left.

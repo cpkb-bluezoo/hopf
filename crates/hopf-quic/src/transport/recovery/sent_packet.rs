@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use super::delivery_rate::TxState;
+
 use crate::transport::types::StreamId;
 
 /// Frame payload that can be retransmitted after loss detection.
@@ -129,6 +131,8 @@ pub struct SentPacket {
     pub mtu_probe: bool,
     /// Sent marked ECT(0).
     pub ecn_marked: bool,
+    /// The path's delivery record when it left.
+    pub tx: TxState,
 }
 
 impl SentPacket {
@@ -151,6 +155,7 @@ impl SentPacket {
             path_id: 0,
             mtu_probe: false,
             ecn_marked: false,
+            tx: TxState::default(),
         }
     }
 }

@@ -3,6 +3,7 @@
 //! RFC 9002 loss recovery (Gumdrop-shaped).
 
 mod congestion;
+mod delivery_rate;
 mod loss_detector;
 mod path_recovery;
 mod rtt;

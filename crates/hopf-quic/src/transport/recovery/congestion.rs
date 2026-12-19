@@ -5,6 +5,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::delivery_rate::{RateSample, TxState};
+
 /// RFC 9002 section 7.3.2: window halved on entering recovery.
 pub const K_LOSS_REDUCTION_FACTOR: f64 = 0.5;
 
@@ -90,6 +92,98 @@ impl std::str::FromStr for CongestionAlgorithm {
     }
 }
 
+/// The finest interval the driver's timer can be relied on for.
+const TIMER_TICK: Duration = Duration::from_millis(1);
+
+/// The pacing rate, in bytes per second, a window-based controller asks for
+/// (RFC 9002 section 7.7): 1.25 windows per round trip, two in slow start.
+pub fn window_pacing_rate(congestion_window: u64, smoothed_rtt: Duration, slow_start: bool) -> f64 {
+    let factor = if slow_start { 2.0 } else { 1.25 };
+    let rtt = smoothed_rtt.max(Duration::from_millis(1)).as_secs_f64();
+    (congestion_window as f64 * factor / rtt).max(1.0)
+}
+
+/// What a path's recovery machinery needs of a congestion controller: it is
+/// told what happens to in-flight packets, and says how much may be in
+/// flight, how fast it may leave and in what bursts.
+pub trait Controller: std::fmt::Debug + Send {
+    /// The algorithm in use.
+    fn algorithm(&self) -> CongestionAlgorithm;
+
+    /// An in-flight packet of `bytes` left.
+    fn on_packet_sent(&mut self, bytes: usize);
+    /// An in-flight packet was acknowledged.
+    fn on_packet_acked(
+        &mut self,
+        sent_time: Instant,
+        bytes: usize,
+        app_or_flow_control_limited: bool,
+        now: Instant,
+        smoothed_rtt: Duration,
+    );
+    /// All of one ACK frame's packets have been acknowledged, and this is
+    /// the delivery rate it shows. Window-based controllers have no use
+    /// for it.
+    fn on_ack(&mut self, _sample: &RateSample, _now: Instant) {}
+    /// An in-flight packet, recorded as `tx` when it left, was declared
+    /// lost: it is no longer in flight. The window is reduced separately,
+    /// by [`Self::on_congestion_event`].
+    fn on_packet_lost(&mut self, bytes: usize, _tx: &TxState) {
+        self.remove_from_bytes_in_flight(bytes);
+    }
+    /// Loss of a packet sent at `sent_time`.
+    fn on_congestion_event(&mut self, sent_time: Instant, now: Instant);
+    /// The peer newly reports packets, the latest sent at `sent_time`,
+    /// marked Congestion Experienced.
+    fn on_ecn_ce(&mut self, sent_time: Instant, now: Instant) {
+        self.on_congestion_event(sent_time, now);
+    }
+    /// Persistent congestion (RFC 9002 section 7.6).
+    fn on_persistent_congestion(&mut self);
+    /// A round-trip time sample.
+    fn on_rtt_sample(&mut self, latest_rtt: Duration);
+    /// A packet left flight without being acknowledged or lost.
+    fn remove_from_bytes_in_flight(&mut self, bytes: usize);
+    /// Set the bytes in flight, for a path returned to after packets sent
+    /// on it were settled while another was in use.
+    fn restore_bytes_in_flight(&mut self, bytes: u64);
+    /// The path now carries datagrams of `size` bytes.
+    fn set_max_datagram_size(&mut self, size: usize);
+    /// Start the path's congestion state again (RFC 9000 section 9.4),
+    /// keeping what is in flight.
+    fn reset(&mut self);
+
+    /// Bytes that may be in flight.
+    fn congestion_window(&self) -> u64;
+    /// Bytes in flight.
+    fn bytes_in_flight(&self) -> u64;
+    /// Slow start threshold, `u64::MAX` if there is none.
+    fn ssthresh(&self) -> u64;
+    /// Bytes per second at which to release data.
+    fn pacing_rate(&self, smoothed_rtt: Duration) -> f64 {
+        window_pacing_rate(self.congestion_window(), smoothed_rtt, self.in_slow_start())
+    }
+    /// The most to release at once when pacing at `rate` with datagrams of
+    /// `max_datagram_size`: one datagram and a timer tick's worth, the
+    /// timer being too coarse to space single datagrams at high rates.
+    fn send_quantum(&self, rate: f64, max_datagram_size: usize) -> u64 {
+        max_datagram_size as u64 + (rate * TIMER_TICK.as_secs_f64()) as u64
+    }
+
+    /// Whether the controller is still probing for the path's capacity.
+    fn in_slow_start(&self) -> bool {
+        self.congestion_window() < self.ssthresh()
+    }
+    /// Whether `bytes` more fit in the window.
+    fn can_send(&self, bytes: usize) -> bool {
+        self.bytes_in_flight() + bytes as u64 <= self.congestion_window()
+    }
+
+    /// Open the window wide so a test can study another limit.
+    #[cfg(test)]
+    fn set_congestion_window_for_tests(&mut self, window: u64);
+}
+
 /// Congestion controller (no ECN): NewReno or CUBIC, sharing one slow
 /// start with HyStart++.
 #[derive(Debug)]
@@ -115,11 +209,6 @@ impl CongestionController {
         cc
     }
 
-    /// The algorithm in use.
-    pub fn algorithm(&self) -> CongestionAlgorithm {
-        self.algorithm
-    }
-
     /// CUBIC's W_max: the window at the last congestion event (after fast
     /// convergence), `None` for NewReno or before any event.
     pub fn cubic_w_max(&self) -> Option<u64> {
@@ -129,14 +218,6 @@ impl CongestionController {
             }
             _ => None,
         }
-    }
-
-    /// Feed a round-trip time sample (RFC 9406: HyStart++ watches the
-    /// per-round minimum).
-    pub fn on_rtt_sample(&mut self, latest_rtt: Duration) {
-        let hs = &mut self.hystart;
-        hs.samples_in_round += 1;
-        hs.current_round_min_rtt = hs.current_round_min_rtt.min(latest_rtt);
     }
 
     fn mss(&self) -> f64 {
@@ -226,11 +307,6 @@ impl CongestionController {
         (10 * max_datagram_size).min((2 * max_datagram_size).max(INITIAL_WINDOW_FLOOR))
     }
 
-    /// Whether the controller is in slow start (window below ssthresh).
-    pub fn in_slow_start(&self) -> bool {
-        self.congestion_window < self.ssthresh
-    }
-
     /// Create with the RFC 9002 section 7.2 initial window.
     pub fn new(max_datagram_size: usize) -> Self {
         let max_datagram_size = max_datagram_size.max(1);
@@ -249,16 +325,38 @@ impl CongestionController {
         }
     }
 
+    fn in_congestion_recovery(&self, sent_time: Instant) -> bool {
+        match self.congestion_recovery_start {
+            Some(start) => sent_time <= start,
+            None => false,
+        }
+    }
+}
+
+impl Controller for CongestionController {
+    /// The algorithm in use.
+    fn algorithm(&self) -> CongestionAlgorithm {
+        self.algorithm
+    }
+
+    /// Feed a round-trip time sample (RFC 9406: HyStart++ watches the
+    /// per-round minimum).
+    fn on_rtt_sample(&mut self, latest_rtt: Duration) {
+        let hs = &mut self.hystart;
+        hs.samples_in_round += 1;
+        hs.current_round_min_rtt = hs.current_round_min_rtt.min(latest_rtt);
+    }
+
     /// Open the window wide so a test can study another limit (flow
     /// control, pacing) without the congestion window in the way.
     #[cfg(test)]
-    pub(crate) fn set_congestion_window_for_tests(&mut self, window: u64) {
+    fn set_congestion_window_for_tests(&mut self, window: u64) {
         self.congestion_window = window;
     }
 
     /// The path now carries datagrams of `size` bytes. The window is kept in
     /// bytes, so CUBIC's state in datagrams is rescaled to match.
-    pub(crate) fn set_max_datagram_size(&mut self, size: usize) {
+    fn set_max_datagram_size(&mut self, size: usize) {
         let size = size.max(1);
         let scale = self.max_datagram_size as f64 / size as f64;
         self.cubic.w_max *= scale;
@@ -268,29 +366,24 @@ impl CongestionController {
         self.congestion_window = self.congestion_window.max(self.minimum_window);
     }
 
-    /// Whether `bytes` more may be sent without exceeding the congestion window.
-    pub fn can_send(&self, bytes: usize) -> bool {
-        self.bytes_in_flight + bytes as u64 <= self.congestion_window
-    }
-
     /// Set the bytes in flight, for a path returned to after packets sent
     /// on it were settled while another was in use.
-    pub(crate) fn restore_bytes_in_flight(&mut self, bytes: u64) {
+    fn restore_bytes_in_flight(&mut self, bytes: u64) {
         self.bytes_in_flight = bytes;
     }
 
     /// Record that an in-flight packet was sent (Appendix B.4).
-    pub fn on_packet_sent(&mut self, sent_bytes: usize) {
+    fn on_packet_sent(&mut self, sent_bytes: usize) {
         self.bytes_in_flight += sent_bytes as u64;
     }
 
     /// Remove bytes from flight without ACK/loss (Appendix B.9).
-    pub fn remove_from_bytes_in_flight(&mut self, sent_bytes: usize) {
+    fn remove_from_bytes_in_flight(&mut self, sent_bytes: usize) {
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(sent_bytes as u64);
     }
 
     /// Record that an in-flight packet was acknowledged (Appendix B.5).
-    pub fn on_packet_acked(
+    fn on_packet_acked(
         &mut self,
         sent_time: Instant,
         sent_bytes: usize,
@@ -319,7 +412,7 @@ impl CongestionController {
     }
 
     /// Enter recovery on a congestion event (Appendix B.6).
-    pub fn on_congestion_event(&mut self, sent_time: Instant, now: Instant) {
+    fn on_congestion_event(&mut self, sent_time: Instant, now: Instant) {
         if self.in_congestion_recovery(sent_time) {
             return;
         }
@@ -350,38 +443,31 @@ impl CongestionController {
         self.hystart.css = false;
     }
 
-    fn in_congestion_recovery(&self, sent_time: Instant) -> bool {
-        match self.congestion_recovery_start {
-            Some(start) => sent_time <= start,
-            None => false,
-        }
-    }
-
     /// Persistent congestion: drop to the minimum window (section 7.6).
-    pub fn on_persistent_congestion(&mut self) {
+    fn on_persistent_congestion(&mut self) {
         self.congestion_window = self.minimum_window;
         self.congestion_recovery_start = None;
     }
 
     /// Reset path congestion state (RFC 9000 §9.4); leave bytes in flight.
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.congestion_window = Self::initial_window(self.max_datagram_size);
         self.ssthresh = u64::MAX;
         self.congestion_recovery_start = None;
     }
 
     /// Current congestion window in bytes.
-    pub fn congestion_window(&self) -> u64 {
+    fn congestion_window(&self) -> u64 {
         self.congestion_window
     }
 
     /// Current bytes in flight.
-    pub fn bytes_in_flight(&self) -> u64 {
+    fn bytes_in_flight(&self) -> u64 {
         self.bytes_in_flight
     }
 
     /// Slow-start threshold (`u64::MAX` if still infinite).
-    pub fn ssthresh(&self) -> u64 {
+    fn ssthresh(&self) -> u64 {
         self.ssthresh
     }
 }
