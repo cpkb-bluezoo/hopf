@@ -7,7 +7,6 @@ set -e
 /setup.sh
 
 echo "hopf interop endpoint: ROLE=$ROLE TESTCASE=$TESTCASE"
-/hopf/quic-interop --version 2>/dev/null || true
 
 if [ "$ROLE" = "client" ]; then
     export INTEROP_WAIT_FOR=sim:57832
