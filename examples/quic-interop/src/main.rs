@@ -21,7 +21,8 @@ use hopf_http::{
     HttpResponseHandler, ServerHandler, ServerHandlerFactory, ServerWriter,
 };
 use hopf_quic::{
-    apply_server_transport_options, client_config_from_pem_with, connect_quic, hopf_server_config,
+    CongestionAlgorithm,
+    apply_client_transport_options, apply_server_transport_options, client_config_from_pem_with, connect_quic, hopf_server_config,
     listen_quic, server_config_from_pem_with, HopfTlsBuildParams, QuicConnectConfig,
     QuicDriverHandle, QuicListenConfig, QuicListenHardening, QuicPreferredAddress, QuicTlsOptions, QuicTransportOptions, QuicVersion,
 };
@@ -90,6 +91,18 @@ fn bind_wildcard(port: u16) -> io::Result<SocketAddr> {
     UdpSocket::bind(format!("0.0.0.0:{port}"))?.local_addr()
 }
 
+/// Transport options for the congestion controller named by
+/// `HOPF_CONGESTION` (`cubic`, `newreno` or `bbr3`), for measurements; the
+/// library's default when it is unset or empty.
+fn congestion_options() -> io::Result<Option<QuicTransportOptions>> {
+    let Some(name) = std::env::var("HOPF_CONGESTION").ok().filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    let algorithm: CongestionAlgorithm =
+        name.parse().map_err(|why: String| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+    Ok(Some(QuicTransportOptions::new().congestion_control(algorithm)))
+}
+
 fn build_server(
     interop: &InteropEnv,
     case: TestCase,
@@ -118,6 +131,9 @@ fn build_server(
         _ => vec![QuicVersion::V1, QuicVersion::V2],
     };
     Arc::make_mut(&mut server).versions(&versions);
+    if let Some(options) = congestion_options()? {
+        apply_server_transport_options(&mut server, &options)?;
+    }
     if case == TestCase::Transfer {
         apply_server_transport_options(
             &mut server,
@@ -174,6 +190,9 @@ fn build_client(
         _ => vec![QuicVersion::V1, QuicVersion::V2],
     };
     Arc::make_mut(&mut client).versions(&versions);
+    if let Some(options) = congestion_options()? {
+        apply_client_transport_options(&mut client, &options)?;
+    }
     Ok(client)
 }
 

@@ -140,7 +140,7 @@
 </tr>
 <tr>
 <td>RFC 9002 / 9438 / 9406</td>
-<td>Loss recovery; CUBIC congestion control (default, NewReno selectable) with HyStart++ in slow start; send pacing (RFC 9002 §7.7)</td>
+<td>Loss recovery; CUBIC congestion control (default; NewReno and BBRv3 selectable), HyStart++ in slow start; send pacing (RFC 9002 §7.7)</td>
 </tr>
 <tr>
 <td>RFC 9000 §8-9</td>
@@ -266,13 +266,35 @@
 <tr><td><code>stream_receive_window</code> / <code>stream_receive_window_ceiling</code></td><td>1 MiB / 16 MiB</td><td>Per-stream receive window; raised as the application reads and doubled for a stream that fills it quickly, up to the ceiling</td></tr>
 <tr><td><code>receive_window</code> / <code>receive_window_ceiling</code></td><td>10 MiB / 24 MiB</td><td>Connection receive window and its ceiling</td></tr>
 <tr><td><code>send_window</code></td><td>unbounded</td><td>Cap on stream bytes queued but not yet sent; writes past it are cut short and retried as data leaves</td></tr>
-<tr><td><code>congestion_control</code></td><td><code>CongestionAlgorithm::Cubic</code></td><td>CUBIC (RFC 9438) or <code>NewReno</code> (RFC 9002); both use HyStart++. Stream data is paced over the round trip</td></tr>
+<tr><td><code>congestion_control</code></td><td><code>CongestionAlgorithm::Cubic</code></td><td>CUBIC (RFC 9438), <code>NewReno</code> (RFC 9002), both with HyStart++, or <code>Bbr3</code>, see <a href="#congestion-control">Congestion control</a>. Stream and DATAGRAM data is paced</td></tr>
 <tr><td><code>path_mtu_discovery</code></td><td><code>true</code></td><td>Probe for datagrams larger than 1200 bytes (RFC 8899), up to 1472 over IPv4 and 1452 over IPv6 and within the peer's <code>max_udp_payload_size</code>. A DATAGRAM must fit the current size; with discovery off that stays 1200 bytes</td></tr>
 <tr><td><code>max_concurrent_bidi_streams</code> / <code>max_concurrent_uni_streams</code></td><td>100 / 100</td><td>Streams the peer may open</td></tr>
 <tr><td><code>datagram_receive_buffer_size</code> / <code>datagram_send_buffer_size</code></td><td></td><td>DATAGRAM frame support (RFC 9221)</td></tr>
 </tbody>
 </table>
 <p>Each QUIC stream's inbound bytes are presented to its <code>ProtocolHandler</code> from a fixed 64 KiB ring (<code>hopf_core::LoopBuf</code>), as on TCP: the driver reads from the transport only as far as the ring has room, so QUIC flow control pushes back on a slow handler, and a stream whose ring fills with a token the handler cannot use is failed.</p>
+<h3 id="congestion-control">Congestion control</h3>
+<p>CUBIC is the default. <code>CongestionAlgorithm::Bbr3</code> (parsed from <code>bbr</code> or <code>bbr3</code>) selects BBRv3 as described by <code>draft-ietf-ccwg-bbr-07</code>, which is Experimental. It paces at its estimate of the bottleneck rate and keeps about a bandwidth-delay product in flight, so it does not fill a deep buffer, and random loss under 2% a round trip does not collapse it. Two points differ from, or are not covered by, the draft: a round trip that sees new ECN-CE marks lowers its short-term bounds as a lossy round does, which is hopf's choice, the draft having no ECN response; and loss recovery never finds a loss spurious, so the draft's undo of one is absent.</p>
+<p>The figures below come from the simulator in <code>transport/recovery/sim.rs</code>: the connection's own loss detector, controller and pacer in front of a drop-tail bottleneck on a virtual clock, with bulk data, an acknowledgement per packet and 1 ms timers. They are not measurements of a real network. To reproduce them: <code>cargo test -p hopf-quic --lib compare_with_cubic -- --ignored --nocapture</code>.</p>
+<table>
+<thead><tr><th>One flow for 60 s</th><th>CUBIC: Mbit/s / mean queueing ms</th><th>BBRv3: Mbit/s / mean queueing ms</th></tr></thead>
+<tbody>
+<tr><td>10 Mbit/s, 40 ms, buffer 1 BDP</td><td>9.99 / 29.6</td><td>9.81 / 4.3</td></tr>
+<tr><td>10 Mbit/s, 40 ms, buffer 0.2 BDP</td><td>9.46 / 2.3</td><td>9.79 / 0.5</td></tr>
+<tr><td>10 Mbit/s, 40 ms, buffer 8 BDP</td><td>9.99 / 272.5</td><td>9.81 / 4.4</td></tr>
+<tr><td>10 Mbit/s, 40 ms, buffer 1 BDP, 1% random loss</td><td>2.69 / 0.3</td><td>8.06 / 1.2</td></tr>
+<tr><td>100 Mbit/s, 100 ms, buffer 1 BDP</td><td>98.95 / 72.8</td><td>97.01 / 15.9</td></tr>
+</tbody>
+</table>
+<table>
+<thead><tr><th>Two flows, 20 Mbit/s, 40 ms, Mbit/s each over 30 to 120 s</th><th>CUBIC / CUBIC</th><th>BBRv3 / BBRv3</th><th>BBRv3 / CUBIC</th></tr></thead>
+<tbody>
+<tr><td>0.5 BDP</td><td>9.83 / 10.16</td><td>11.24 / 8.52</td><td>10.66 / 9.29</td></tr>
+<tr><td>1 BDP</td><td>10.51 / 9.49</td><td>12.41 / 7.36</td><td>15.27 / 4.64</td></tr>
+<tr><td>4 BDP</td><td>11.02 / 8.98</td><td>10.20 / 9.59</td><td>14.28 / 5.71</td></tr>
+</tbody>
+</table>
+<p>BBRv3 takes the larger share from a CUBIC flow where the buffer is 1 BDP or more, and two BBRv3 flows have not always reached equal shares after two minutes.</p>
 <h3 id="write-backpressure">Write backpressure</h3>
 <p>A stream has the same three methods as a TCP connection (see <a href="architecture.html">architecture</a>). <code>write_room()</code> is what may still be queued before 64 KiB is waiting to be sent, or less where the peer's stream or connection flow control, or <code>send_window</code>, allows less; it is 0 once the stream is closing. <code>on_write_ready</code> runs its callback once, on the driver thread, when there is room. <code>send_bytes</code> queues a buffer by reference: its bytes are copied once, into the packet, and encrypted there (where segmentation offload sends several packets at once, the finished packets are also joined into one buffer). <code>StorageExecutor::send_from</code> works on a stream as it does on a connection.</p>
 <pre><code>storage.send_from(endpoint, File::open(path)?, |endpoint, result| match result {
@@ -499,7 +521,7 @@ listen_h3(addr, server_cfg, factory, limits)?;   // HTTP/3 takes the same Arc&lt
 <li><code>NEW_TOKEN</code> (§8.1.3) tokens are kept by a client in memory unless it is given its own <code>TokenStore</code> with <code>QuicClientConfig::token_store</code>, so by default they do not outlast the process. A server accepts each token once per process (see <a href="conformance.html#quic">Conformance → QUIC</a>).</li>
 </ul>
 <h2 id="implementation-status">Implementation status</h2>
-<p><strong>Shipped:</strong> QUIC transport (RFC 9002 loss recovery, CUBIC with HyStart++ or NewReno, pacing; RFC 9001 packet protection; path validation, server-side migration and spare connection IDs; QUIC v1 and v2; qlog) and the TLS 1.3 handshake are both in-tree, with no external QUIC or TLS library dependency; the handshake is driven by the same engine TCP TLS 1.3 uses. HTTP/3 codecs and QPACK in <code>hopf-http</code> (feature <code>h3</code>) are Hopf-owned. Hopf adds the mio UDP driver, stream-as-<code>Endpoint</code> model, and hooks-mode connection API for H3. <code>examples/quic-interop</code> is an endpoint for the quic-interop-runner.</p>
+<p><strong>Shipped:</strong> QUIC transport (RFC 9002 loss recovery, CUBIC with HyStart++, NewReno or BBRv3, pacing; RFC 9001 packet protection; path validation, server-side migration and spare connection IDs; QUIC v1 and v2; qlog) and the TLS 1.3 handshake are both in-tree, with no external QUIC or TLS library dependency; the handshake is driven by the same engine TCP TLS 1.3 uses. HTTP/3 codecs and QPACK in <code>hopf-http</code> (feature <code>h3</code>) are Hopf-owned. Hopf adds the mio UDP driver, stream-as-<code>Endpoint</code> model, and hooks-mode connection API for H3. <code>examples/quic-interop</code> is an endpoint for the quic-interop-runner.</p>
 <p><strong>Known gaps:</strong> compatible version negotiation isn't implemented. Hybrid PQC key exchange is opt-in rather than default. See <a href="conformance.html#quic">Conformance → QUIC</a> for the full, row-by-row detail.</p>
 <p><strong>MASQUE:</strong> RFC 9298 CONNECT-UDP (full server relay + client) and RFC 9484 CONNECT-IP (accept/capsule plumbing; the application supplies IP forwarding) live in <code>hopf-masque</code>, over HTTP/1.1, HTTP/2, and HTTP/3 alike - not H3-only. See <a href="masque.html">masque.html</a> and <a href="conformance.html#masque">Conformance → MASQUE</a>.</p>
 <h2 id="see-also">See also</h2>

@@ -142,6 +142,7 @@ impl LossDetector {
         if in_flight {
             let in_flight = path.congestion.bytes_in_flight();
             packet.tx = path.rate.on_packet_sent(now, sent_bytes as u64, in_flight);
+            path.congestion.on_transmit(now, path.rate.is_app_limited());
         }
         if ack_eliciting && in_flight {
             self.timer_base = Some(now);
@@ -251,6 +252,9 @@ impl LossDetector {
         let in_flight = path.congestion.bytes_in_flight();
         if let Some(sample) = path.rate.sample(batch, path.rtt.min_rtt(), in_flight) {
             path.congestion.on_ack(&sample, now);
+            if path.congestion.wants_app_limited() {
+                path.on_app_limited();
+            }
         }
 
         if peer_address_validated {
@@ -350,7 +354,7 @@ impl LossDetector {
                     continue;
                 }
                 path.rate.on_packet_lost(packet.sent_bytes as u64);
-                path.congestion.on_packet_lost(packet.sent_bytes, &packet.tx);
+                path.congestion.on_packet_lost(packet.sent_bytes, &packet.tx, now);
                 sent_time_of_last_loss = Some(match sent_time_of_last_loss {
                     Some(t) => t.max(packet.time_sent),
                     None => packet.time_sent,

@@ -2,12 +2,15 @@
 
 //! RFC 9002 loss recovery (Gumdrop-shaped).
 
+mod bbr;
 mod congestion;
 mod delivery_rate;
 mod loss_detector;
 mod path_recovery;
 mod rtt;
 mod sent_packet;
+#[cfg(test)]
+mod sim;
 
 pub use congestion::{CongestionAlgorithm, CongestionController};
 pub use loss_detector::LossDetector;

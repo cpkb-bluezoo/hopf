@@ -6,6 +6,9 @@
 
 use std::time::Instant;
 
+use crate::transport::types::ConnectionId;
+
+use super::bbr::Bbr3;
 use super::congestion::{CongestionAlgorithm, CongestionController, Controller};
 use super::delivery_rate::DeliveryRate;
 use super::rtt::RttEstimator;
@@ -31,7 +34,14 @@ impl PathRecovery {
         Self {
             id,
             rtt: RttEstimator::new(),
-            congestion: Box::new(CongestionController::with_algorithm(max_datagram_size, algorithm)),
+            congestion: match algorithm {
+                CongestionAlgorithm::Bbr3 => {
+                    let mut seed = [0u8; 8];
+                    seed.copy_from_slice(ConnectionId::random(8).as_slice());
+                    Box::new(Bbr3::new(max_datagram_size, u64::from_le_bytes(seed)))
+                }
+                _ => Box::new(CongestionController::with_algorithm(max_datagram_size, algorithm)),
+            },
             rate: DeliveryRate::default(),
             first_rtt_sample: None,
         }

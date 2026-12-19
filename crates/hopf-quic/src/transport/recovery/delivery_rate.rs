@@ -45,6 +45,8 @@ pub struct RateSample {
     pub newly_acked: u64,
     /// Bytes in flight now.
     pub bytes_in_flight: u64,
+    /// The round trip of the newest acknowledged packet, delays included.
+    pub rtt: Duration,
 }
 
 /// The newest of the packets an acknowledgement covers.
@@ -59,6 +61,8 @@ struct Newest {
 pub struct AckedBatch {
     newest: Option<Newest>,
     bytes: u64,
+    /// When the frame arrived.
+    at: Option<Instant>,
 }
 
 /// The delivery record of one path.
@@ -96,6 +100,11 @@ impl DeliveryRate {
         self.app_limited_until = (self.delivered + bytes_in_flight).max(1);
     }
 
+    /// Whether what is sent now counts as application-limited.
+    pub fn is_app_limited(&self) -> bool {
+        self.app_limited_until > 0
+    }
+
     /// `bytes` were declared lost.
     pub fn on_packet_lost(&mut self, bytes: u64) {
         self.lost += bytes;
@@ -106,6 +115,7 @@ impl DeliveryRate {
         self.delivered += bytes;
         self.delivered_time = Some(now);
         batch.bytes += bytes;
+        batch.at = Some(now);
         let newer = batch
             .newest
             .is_none_or(|n| (tx.delivered, time_sent) >= (n.tx.delivered, n.time_sent));
@@ -139,6 +149,7 @@ impl DeliveryRate {
             lost: self.lost - tx.lost,
             newly_acked: batch.bytes,
             bytes_in_flight,
+            rtt: batch.at?.saturating_duration_since(time_sent),
         })
     }
 }

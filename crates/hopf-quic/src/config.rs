@@ -1144,6 +1144,8 @@ mod tests {
         assert_eq!(server.inner.congestion, CongestionAlgorithm::NewReno);
         assert_eq!("cubic".parse::<CongestionAlgorithm>(), Ok(CongestionAlgorithm::Cubic));
         assert_eq!("NewReno".parse::<CongestionAlgorithm>(), Ok(CongestionAlgorithm::NewReno));
+        assert_eq!("bbr".parse::<CongestionAlgorithm>(), Ok(CongestionAlgorithm::Bbr3));
+        assert_eq!("BBR3".parse::<CongestionAlgorithm>(), Ok(CongestionAlgorithm::Bbr3));
         assert!("vegas".parse::<CongestionAlgorithm>().is_err());
     }
 

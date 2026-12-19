@@ -3236,6 +3236,52 @@ mod tests {
         server.shutdown();
     }
 
+    /// A bulk echo with both ends running BBRv3, over real sockets.
+    #[test]
+    fn a_bulk_transfer_completes_with_bbr() {
+        struct Bulk(Arc<StdMutex<Vec<u8>>>);
+
+        impl ProtocolHandler for Bulk {
+            fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+                let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+                endpoint.send(&data);
+            }
+            fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+                hopf_core::with_slice(buf, |data| {
+                    self.0.lock().unwrap().extend_from_slice(data);
+                    *data = &[];
+                });
+            }
+            fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+            fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
+        }
+
+        let options = crate::QuicTransportOptions::new().congestion_control(crate::CongestionAlgorithm::Bbr3);
+        let (mut server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        crate::apply_server_transport_options(&mut server_cfg, &options).unwrap();
+        let mut client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
+        crate::apply_client_transport_options(&mut client_cfg, &options).unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let got2 = Arc::clone(&got);
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            Arc::new(move || Box::new(Bulk(Arc::clone(&got2))) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        assert!(wait_for(|| got.lock().unwrap().len() == 1_000_000), "{} bytes back", got.lock().unwrap().len());
+        assert!(got.lock().unwrap().iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+        client.shutdown();
+        server.shutdown();
+    }
+
     /// Clients cannot be told to send to a wildcard address.
     #[test]
     fn a_wildcard_preferred_address_is_refused() {

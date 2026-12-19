@@ -71,22 +71,27 @@ impl HyStart {
 
 /// Which congestion control algorithm a connection runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum CongestionAlgorithm {
     /// RFC 9002 section 7 NewReno.
     NewReno,
     /// RFC 9438 CUBIC with RFC 9406 HyStart++ (the default).
     #[default]
     Cubic,
+    /// BBRv3, draft-ietf-ccwg-bbr-07 (Experimental).
+    Bbr3,
 }
 
 impl std::str::FromStr for CongestionAlgorithm {
     type Err = String;
 
-    /// Parse `"newreno"` or `"cubic"` (any case); anything else is rejected.
+    /// Parse `"newreno"`, `"cubic"` or `"bbr3"` / `"bbr"` (any case);
+    /// anything else is rejected.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "newreno" | "reno" => Ok(Self::NewReno),
             "cubic" => Ok(Self::Cubic),
+            "bbr" | "bbr3" => Ok(Self::Bbr3),
             other => Err(format!("unknown congestion control algorithm: {other}")),
         }
     }
@@ -110,6 +115,9 @@ pub trait Controller: std::fmt::Debug + Send {
     /// The algorithm in use.
     fn algorithm(&self) -> CongestionAlgorithm;
 
+    /// An in-flight packet is about to leave, `app_limited` if the sender
+    /// had run out of data.
+    fn on_transmit(&mut self, _now: Instant, _app_limited: bool) {}
     /// An in-flight packet of `bytes` left.
     fn on_packet_sent(&mut self, bytes: usize);
     /// An in-flight packet was acknowledged.
@@ -128,7 +136,7 @@ pub trait Controller: std::fmt::Debug + Send {
     /// An in-flight packet, recorded as `tx` when it left, was declared
     /// lost: it is no longer in flight. The window is reduced separately,
     /// by [`Self::on_congestion_event`].
-    fn on_packet_lost(&mut self, bytes: usize, _tx: &TxState) {
+    fn on_packet_lost(&mut self, bytes: usize, _tx: &TxState, _now: Instant) {
         self.remove_from_bytes_in_flight(bytes);
     }
     /// Loss of a packet sent at `sent_time`.
@@ -149,6 +157,11 @@ pub trait Controller: std::fmt::Debug + Send {
     fn restore_bytes_in_flight(&mut self, bytes: u64);
     /// The path now carries datagrams of `size` bytes.
     fn set_max_datagram_size(&mut self, size: usize);
+    /// Whether rate samples of what is in flight should be marked
+    /// application-limited, the controller holding the rate down itself.
+    fn wants_app_limited(&self) -> bool {
+        false
+    }
     /// Start the path's congestion state again (RFC 9000 section 9.4),
     /// keeping what is in flight.
     fn reset(&mut self);
@@ -177,6 +190,13 @@ pub trait Controller: std::fmt::Debug + Send {
     /// Whether `bytes` more fit in the window.
     fn can_send(&self, bytes: usize) -> bool {
         self.bytes_in_flight() + bytes as u64 <= self.congestion_window()
+    }
+
+    /// The state, bandwidth estimate and minimum RTT of a model-based
+    /// controller.
+    #[cfg(test)]
+    fn model_for_tests(&self) -> Option<(super::bbr::State, f64, Duration)> {
+        None
     }
 
     /// Open the window wide so a test can study another limit.
@@ -407,7 +427,8 @@ impl Controller for CongestionController {
                 self.congestion_window +=
                     (self.max_datagram_size as u64 * sent_bytes as u64) / self.congestion_window.max(1);
             }
-            CongestionAlgorithm::Cubic => self.cubic_on_ack(sent_bytes, now, smoothed_rtt),
+            // Only NewReno and CUBIC run on this controller.
+            _ => self.cubic_on_ack(sent_bytes, now, smoothed_rtt),
         }
     }
 
@@ -422,7 +443,7 @@ impl Controller for CongestionController {
                 self.ssthresh = (self.congestion_window as f64 * K_LOSS_REDUCTION_FACTOR) as u64;
                 self.congestion_window = self.ssthresh.max(self.minimum_window);
             }
-            CongestionAlgorithm::Cubic => {
+            _ => {
                 // RFC 9438 sections 4.6 and 4.7: keep beta of the window;
                 // a loss before regaining the previous W_max lowers W_max
                 // further (fast convergence).

@@ -18,6 +18,10 @@ COPY --from=build /src/target/release/quic-interop /hopf/quic-interop
 ARG INTEROP_DEBUG=
 ENV INTEROP_DEBUG=${INTEROP_DEBUG}
 
+# Congestion controller to measure (cubic, newreno or bbr3); empty is hopf's default.
+ARG HOPF_CONGESTION=
+ENV HOPF_CONGESTION=${HOPF_CONGESTION}
+
 WORKDIR /hopf
 COPY test/quic-interop-runner/run_endpoint.sh ./
 RUN chmod +x run_endpoint.sh

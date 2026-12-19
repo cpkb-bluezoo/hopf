@@ -11,6 +11,10 @@ on:
         description: 'Test cases (comma-separated; empty runs the whole suite)'
         default: ''
         type: string
+      congestion:
+        description: 'hopf congestion controller: cubic, newreno or bbr3 (empty = the default)'
+        default: ''
+        type: string
       ref:
         description: 'hopf commit, branch or tag to build from (empty = this commit)'
         default: ''
@@ -35,7 +39,9 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: Build image
-        run: docker build -f test/quic-interop-runner/Dockerfile -t hopf-interop:ci .
+        env:
+          CONGESTION: ${{ inputs.congestion }}
+        run: docker build -f test/quic-interop-runner/Dockerfile --build-arg HOPF_CONGESTION="$CONGESTION" -t hopf-interop:ci .
 
       - name: Save image
         run: docker save hopf-interop:ci | zstd -T0 -o hopf-interop.tar.zst
