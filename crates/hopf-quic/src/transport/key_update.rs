@@ -134,8 +134,8 @@ impl OneRttKeys {
     }
 
     /// Remove header protection, whose key no update changes.
-    pub(crate) fn unprotect_header(&self, pn_offset: usize, packet: &mut [u8]) {
-        self.remote.protect_header(pn_offset, packet, false);
+    pub(crate) fn unprotect_header(&self, pn_offset: usize, packet: &mut [u8]) -> bool {
+        self.remote.protect_header(pn_offset, packet, false)
     }
 
     /// Open the payload of packet `pn`, following the peer's key update if

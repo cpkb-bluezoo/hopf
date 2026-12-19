@@ -112,11 +112,13 @@ impl PacketKeys {
     }
 
     /// Apply / remove header protection given sample starting at `pn_offset + 4`.
-    pub fn protect_header(&self, pn_offset: usize, packet: &mut [u8], mask: bool) {
+    /// `false`, leaving `packet` alone, if it is too short to be sampled
+    /// (RFC 9001 section 5.4.2): a sender pads and a receiver discards.
+    pub fn protect_header(&self, pn_offset: usize, packet: &mut [u8], mask: bool) -> bool {
         let sample_start = pn_offset + 4;
         let sample_len = self.hp.algorithm().sample_len();
         if packet.len() < sample_start + sample_len {
-            return;
+            return false;
         }
         let sample = packet[sample_start..sample_start + sample_len].to_vec();
         let mask_bytes = self.hp.new_mask(&sample).expect("hp mask");
@@ -136,6 +138,7 @@ impl PacketKeys {
                 packet[pn_offset + i] ^= m;
             }
         }
+        true
     }
 
     /// Tag length (both supported AEADs use a 16-byte tag).

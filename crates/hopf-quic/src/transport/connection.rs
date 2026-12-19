@@ -1834,7 +1834,9 @@ impl Connection {
                 None => return packet_len,
             }
         };
-        remote_keys.protect_header(prefix.pn_offset, &mut packet, false);
+        if !remote_keys.protect_header(prefix.pn_offset, &mut packet, false) {
+            return packet_len;
+        }
         let pn_len = (packet[0] & 0x03) as usize + 1;
         if prefix.pn_offset + pn_len > packet.len() {
             return packet_len;
@@ -2069,7 +2071,9 @@ impl Connection {
             return data.len();
         };
         let mut packet = data.to_vec();
-        keys.unprotect_header(prefix.pn_offset, &mut packet);
+        if !keys.unprotect_header(prefix.pn_offset, &mut packet) {
+            return data.len();
+        }
         let pn_len = (packet[0] & 0x03) as usize + 1;
         if prefix.pn_offset + pn_len > packet.len() {
             return data.len();
@@ -3702,6 +3706,14 @@ self.version,
         if let Some(target) = pad_to {
             // The padding is measured from the start of the frames.
             self.pad_payload_for_gso(space, pn_len, tag_len, target.saturating_add(headroom), &mut payload);
+        }
+
+        // RFC 9001 section 5.4.2: the header protection sample starts 4
+        // octets after the packet number does, so number and frames are
+        // padded to at least that (the tag is as long as the sample).
+        let shortest = headroom + 4usize.saturating_sub(pn_len);
+        if payload.len() < shortest {
+            payload.resize(shortest, 0);
         }
 
         let protected_len = payload.len() - headroom + tag_len;
@@ -8814,5 +8826,39 @@ mod tests {
         conn.one_rtt_keys().unwrap().set_sent(1 << 23);
         from_client(&mut conn, now, 0, 1, &ping_frame());
         assert_eq!(closed_with(&mut conn), Some(AEAD_LIMIT_REACHED));
+    }
+
+    /// RFC 9001 section 5.4.2: a packet number and frames shorter than 4
+    /// octets leave no header protection sample, so the packet is padded.
+    /// Regression: a HANDSHAKE_DONE packet went out unprotected, which no
+    /// other implementation could read, and was retransmitted for ever.
+    #[test]
+    fn a_short_packet_is_padded_so_its_header_can_be_protected() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        conn.handshake_done_pending = true;
+        conn.flush_pending_packets(now);
+        let mut buf = Vec::new();
+        assert!(conn.poll_transmit(now, &mut buf).is_some(), "HANDSHAKE_DONE");
+        let sample_end = 1 + conn.rem_cid.len() + 4 + 16;
+        assert!(buf.len() >= sample_end, "{} octets cannot be sampled at {sample_end}", buf.len());
+        let frames = open_from_server(&conn, 0, &buf);
+        assert!(frames.iter().any(|f| matches!(f, Frame::HandshakeDone)), "{frames:?}");
+    }
+
+    /// The same section: a packet too short to be sampled is discarded.
+    #[test]
+    fn a_packet_too_short_to_unprotect_is_discarded() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        // A PING behind a 1-octet packet number, never header protected.
+        let header = short_header::build(&conn.local_cid, false, false, 0, 1);
+        let mut body = ping_frame();
+        client_keys(conn.version, 0).encrypt(0, &header, &mut body);
+        let mut packet = header;
+        packet.append(&mut body);
+        let from = conn.remote_address();
+        conn.handle_datagram_from(now, from, &packet);
+        assert!(conn.spaces[2].largest_received.is_none(), "it was accepted");
     }
 }
