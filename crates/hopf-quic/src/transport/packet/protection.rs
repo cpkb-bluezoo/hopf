@@ -34,6 +34,17 @@ impl PacketKeys {
     /// what the handshake negotiates), and whatever the handshake selected
     /// for Handshake/0-RTT/1-RTT.
     pub fn from_secret(version: QuicVersion, aead: Tls13Aead, secret: &[u8]) -> Self {
+        Self::derive(version, aead, secret, secret)
+    }
+
+    /// Keys after a key update (RFC 9001 section 6.1): AEAD key and IV from
+    /// `secret`, while header protection stays with the key of the first
+    /// secret, `header_secret`.
+    pub(crate) fn updated(version: QuicVersion, aead: Tls13Aead, secret: &TrafficSecret, header_secret: &TrafficSecret) -> Self {
+        Self::derive(version, aead, secret.as_bytes(), header_secret.as_bytes())
+    }
+
+    fn derive(version: QuicVersion, aead: Tls13Aead, secret: &[u8], header_secret: &[u8]) -> Self {
         let key_len = aead.key_len();
         let hash = aead.hash();
         // "quic key"/"quic iv"/"quic hp" for version 1, "quicv2 ..." for
@@ -41,7 +52,7 @@ impl PacketKeys {
         let prefix = version.label_prefix();
         let key_bytes = quic_expand_label_with_prefix(hash, prefix, secret, "key", &[], key_len);
         let iv_bytes = quic_expand_label_with_prefix(hash, prefix, secret, "iv", &[], IV_LEN);
-        let hp_bytes = quic_expand_label_with_prefix(hash, prefix, secret, "hp", &[], key_len);
+        let hp_bytes = quic_expand_label_with_prefix(hash, prefix, header_secret, "hp", &[], key_len);
         let mut iv = [0u8; IV_LEN];
         iv.copy_from_slice(iv_bytes.as_ref());
         let (aead_alg, hp_alg): (&'static aws_lc_rs::aead::Algorithm, &'static aws_lc_rs::aead::quic::Algorithm) =
@@ -131,6 +142,14 @@ impl PacketKeys {
     pub fn tag_len(&self) -> usize {
         TAG_LEN
     }
+}
+
+/// The traffic secret of the next key generation (RFC 9001 section 6.1;
+/// RFC 9369 section 3.3.2 labels it "quicv2 ku").
+pub(crate) fn next_secret(version: QuicVersion, aead: Tls13Aead, secret: &TrafficSecret) -> TrafficSecret {
+    let hash = aead.hash();
+    let next = quic_expand_label_with_prefix(hash, version.label_prefix(), secret.as_bytes(), "ku", &[], hash.len());
+    TrafficSecret::from_bytes(next.as_ref())
 }
 
 /// Local + remote keys for one encryption level.
@@ -312,6 +331,16 @@ mod tests {
         packet.extend_from_slice(&payload);
         keys.protect_header(1, &mut packet, true);
         assert_eq!(packet, hex("5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"));
+        let next = next_secret(QuicVersion::V2, Tls13Aead::ChaCha20Poly1305Sha256, &TrafficSecret::from_bytes(&secret));
+        assert_eq!(next.as_bytes(), hex("c69374c49e3d2a9466fa689e49d476db5d0dfbc87d32ceeaa6343fd0ae4c7d88"));
+    }
+
+    /// RFC 9001 Appendix A.5: the secret after a key update.
+    #[test]
+    fn rfc9001_key_update_secret() {
+        let secret = TrafficSecret::from_bytes(hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"));
+        let next = next_secret(QuicVersion::V1, Tls13Aead::ChaCha20Poly1305Sha256, &secret);
+        assert_eq!(next.as_bytes(), hex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9"));
     }
 
     /// `ChaCha20Poly1305Sha256` (RFC 9001 §5.4.4's paired ChaCha20 header

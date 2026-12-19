@@ -78,6 +78,9 @@ pub struct ServerConfig {
     /// Whether to search for a path MTU above 1200 bytes (RFC 8899).
     /// Default: `true`.
     pub path_mtu_discovery: bool,
+    /// Packets sent under one set of 1-RTT keys before they are updated
+    /// (`None` = only as the AEAD's limit requires).
+    pub key_update_interval: Option<u64>,
     /// How long a stream waits on a peer that takes nothing before it is
     /// reset; `None` for no limit.
     pub write_stall_timeout: Option<Duration>,
@@ -116,6 +119,7 @@ impl ServerConfig {
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
             path_mtu_discovery: true,
+            key_update_interval: None,
             write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
             cid_generator: None,
             versions: QuicVersion::ALL.to_vec(),
@@ -153,6 +157,9 @@ pub struct ClientConfig {
     /// Whether to search for a path MTU above 1200 bytes (RFC 8899).
     /// Default: `true`.
     pub path_mtu_discovery: bool,
+    /// Packets sent under one set of 1-RTT keys before they are updated
+    /// (`None` = only as the AEAD's limit requires).
+    pub key_update_interval: Option<u64>,
     /// How long a stream waits on a peer that takes nothing before it is
     /// reset; `None` for no limit.
     pub write_stall_timeout: Option<Duration>,
@@ -176,6 +183,7 @@ impl ClientConfig {
             flow: FlowControlLimits::default(),
             congestion: CongestionAlgorithm::default(),
             path_mtu_discovery: true,
+            key_update_interval: None,
             write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
             token_store: Some(Arc::new(MemoryTokenStore::new())),
         }
@@ -290,6 +298,7 @@ impl Endpoint {
             config.congestion,
         );
         conn.set_path_mtu_discovery(config.path_mtu_discovery);
+        conn.set_key_update_interval(config.key_update_interval);
         if let Some(store) = config.token_store {
             conn.use_token_store(store);
         }
@@ -560,6 +569,7 @@ impl Endpoint {
             self.cids.insert(incoming.dst_cid.clone(), handle);
         }
         conn.set_path_mtu_discovery(server.path_mtu_discovery);
+        conn.set_key_update_interval(server.key_update_interval);
         conn.set_receiving_local(incoming.local);
         conn.use_local(incoming.local);
         conn.handle_packet_ecn(now, incoming.ecn, &incoming.packet);
@@ -1299,6 +1309,24 @@ mod tests {
             self.run(1_500);
             assert_eq!(self.read - before, len, "the data did not arrive");
             self.carried.iter().copied().max().unwrap_or(0)
+        }
+    }
+
+    /// RFC 9001 section 6 between two real connections: one end updates its
+    /// keys over and over while data flows, and the other follows.
+    #[test]
+    fn data_keeps_flowing_across_key_updates() {
+        for from_client in [true, false] {
+            let mut link = Link::new(1452);
+            link.run(100);
+            let end = if from_client { &mut link.client } else { &mut link.server };
+            end.set_key_update_interval(Some(5));
+            link.transfer(400_000);
+            link.transfer(400_000);
+            let generation = link.client.key_generation_for_tests();
+            assert!(generation >= 2, "from_client={from_client}: {generation} updates");
+            assert_eq!(link.server.key_generation_for_tests(), generation, "from_client={from_client}");
+            assert!(!link.client.is_closed() && !link.server.is_closed());
         }
     }
 

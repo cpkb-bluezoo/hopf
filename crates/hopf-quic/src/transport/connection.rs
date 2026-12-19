@@ -27,6 +27,7 @@ use crate::transport::varint;
 use crate::transport::frame::{parse_all, writer, EcnCounts, Frame};
 use crate::transport::packet::long_header::{self, TYPE_0RTT, TYPE_HANDSHAKE, TYPE_INITIAL};
 use crate::transport::packet::pn;
+use crate::transport::key_update::{OneRttKeys, OpenError};
 use crate::transport::packet::protection::{KeyPair, PacketKeys, TAG_LEN};
 use crate::transport::packet::retry;
 use crate::transport::packet::short_header;
@@ -73,6 +74,10 @@ const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09;
 const PROTOCOL_VIOLATION: u64 = 0x0a;
 /// VERSION_NEGOTIATION_ERROR (RFC 9368 section 10.2).
 const VERSION_NEGOTIATION_ERROR: u64 = 0x11;
+/// RFC 9001 section 6: a peer's key update broke the rules.
+const KEY_UPDATE_ERROR: u64 = 0x0e;
+/// RFC 9001 section 6.6: the packet keys may protect or reject no more.
+const AEAD_LIMIT_REACHED: u64 = 0x0f;
 
 /// Per-PN-space state.
 struct Space {
@@ -408,6 +413,14 @@ pub struct Connection {
     /// When set, pad each built packet (PADDING frames before AEAD) so the
     /// final UDP payload length equals this size — required for Linux UDP GSO.
     gso_pad_to: Option<usize>,
+    /// 1-RTT packet keys and their updates, built from the Data space's
+    /// secrets when first needed.
+    one_rtt: Option<Box<OneRttKeys>>,
+    /// Packets sent under one set of 1-RTT keys before we update them
+    /// (`None`: only as the AEAD's limit requires).
+    key_update_interval: Option<u64>,
+    /// The packet being processed used the previous 1-RTT keys.
+    rx_previous_keys: bool,
     /// Client early traffic secret for 0-RTT (client write / server read).
     early_secret: Option<TrafficSecret>,
     /// AEAD paired with `early_secret` — see `Space::aead`'s doc comment;
@@ -556,6 +569,10 @@ impl Connection {
             return;
         }
         sp.secrets = None;
+        if space == SpaceId::Data {
+            self.one_rtt = None;
+        }
+        let sp = self.space_mut(space);
         sp.crypto_pending.clear();
         sp.crypto_retransmit.clear();
         sp.pending_ack.clear();
@@ -724,6 +741,9 @@ impl Connection {
             pto_ping_pending: [false; 3],
             probe_bypass: false,
             gso_pad_to: None,
+            one_rtt: None,
+            key_update_interval: None,
+            rx_previous_keys: false,
             early_secret: None,
             early_aead: Tls13Aead::Aes128GcmSha256,
             early_data_accepted: None,
@@ -902,6 +922,9 @@ impl Connection {
             pto_ping_pending: [false; 3],
             probe_bypass: false,
             gso_pad_to: None,
+            one_rtt: None,
+            key_update_interval: None,
+            rx_previous_keys: false,
             early_secret: None,
             early_aead: Tls13Aead::Aes128GcmSha256,
             early_data_accepted: None,
@@ -929,6 +952,22 @@ impl Connection {
     /// Whether to search for a path MTU above 1200 bytes (on by default).
     pub(crate) fn set_path_mtu_discovery(&mut self, enabled: bool) {
         self.mtu_discovery = enabled;
+    }
+
+    /// Update the 1-RTT keys every `packets` sent, not only as the AEAD's
+    /// limit requires.
+    pub(crate) fn set_key_update_interval(&mut self, packets: Option<u64>) {
+        self.key_update_interval = packets;
+    }
+
+    /// The 1-RTT keys, once the handshake has installed their secrets.
+    fn one_rtt_keys(&mut self) -> Option<&mut OneRttKeys> {
+        if self.one_rtt.is_none() {
+            let space = &self.spaces[2];
+            let (client, server) = space.secrets?;
+            self.one_rtt = Some(Box::new(OneRttKeys::new(self.version, self.side, space.aead, client, server)));
+        }
+        self.one_rtt.as_deref_mut()
     }
 
     /// Attach a qlog sink for this connection (no-op when disabled).
@@ -1908,6 +1947,14 @@ impl Connection {
             ctx.congestion,
         );
         fresh.reacted_to_version_negotiation = true;
+        // What was set since the connection was built.
+        fresh.mtu_discovery = self.mtu_discovery;
+        fresh.key_update_interval = self.key_update_interval;
+        if let Some(sink) = self.qlog.take() {
+            // The same trace goes on: it has already started.
+            fresh.qlog_started = self.qlog_started;
+            fresh.attach_qlog(sink);
+        }
         if let Some(store) = self.token_store.take() {
             fresh.use_token_store(store);
         }
@@ -2015,26 +2062,36 @@ impl Connection {
             return data.len();
         };
         self.rx_dcid = Some(prefix.dst_cid.clone());
-        let keys = match self.space(SpaceId::Data).keys(self.side, self.version) {
-            Some(k) => k,
-            None => return data.len(),
+        let next_pn = self.space(SpaceId::Data).next_pn;
+        let largest_received = self.space(SpaceId::Data).largest_received;
+        let pto = self.probe_timeout();
+        let Some(keys) = self.one_rtt_keys() else {
+            return data.len();
         };
         let mut packet = data.to_vec();
-        keys.remote.protect_header(prefix.pn_offset, &mut packet, false);
+        keys.unprotect_header(prefix.pn_offset, &mut packet);
         let pn_len = (packet[0] & 0x03) as usize + 1;
         if prefix.pn_offset + pn_len > packet.len() {
             return data.len();
         }
+        // Readable only now that header protection is off.
+        let key_phase = packet[0] & 0x04 != 0;
         let truncated = pn::read_truncated(&packet[prefix.pn_offset..prefix.pn_offset + pn_len]);
-        let full_pn = pn::decode(self.space(SpaceId::Data).largest_received, truncated, pn_len);
+        let full_pn = pn::decode(largest_received, truncated, pn_len);
         let header_len = prefix.pn_offset + pn_len;
-        let mut payload = packet[header_len..].to_vec();
-        let header = &packet[..header_len];
-        let Ok(plain_len) = keys.remote.decrypt(full_pn, header, &mut payload) else {
-            return data.len();
-        };
-        payload.truncate(plain_len);
-        self.on_decrypted(SpaceId::Data, false, full_pn, &payload, now);
+        let (header, ciphertext) = packet.split_at(header_len);
+        match keys.open(key_phase, full_pn, header, ciphertext, next_pn, now, pto) {
+            Ok(opened) => {
+                self.rx_previous_keys = opened.previous_keys;
+                self.on_decrypted(SpaceId::Data, false, full_pn, &opened.payload, now);
+                self.rx_previous_keys = false;
+            }
+            Err(OpenError::Unauthentic) => {}
+            Err(OpenError::KeyUpdate(reason)) => self.fail_transport(KEY_UPDATE_ERROR, reason),
+            Err(OpenError::IntegrityLimit) => {
+                self.fail_transport(AEAD_LIMIT_REACHED, "too many packets failed to authenticate");
+            }
+        }
         data.len()
     }
 
@@ -2106,6 +2163,15 @@ impl Connection {
                 ranges,
                 ecn: counts,
             } => {
+                if space == SpaceId::Data {
+                    let previous_keys = self.rx_previous_keys;
+                    if let Some(keys) = self.one_rtt.as_deref_mut() {
+                        if let Err(reason) = keys.on_ack_received(largest, previous_keys, now) {
+                            self.fail_transport(KEY_UPDATE_ERROR, reason);
+                            return;
+                        }
+                    }
+                }
                 {
                     let sp = self.space_mut(space);
                     sp.largest_acked =
@@ -2650,9 +2716,24 @@ impl Connection {
         }
         // ACK-only: not ack-eliciting, not in flight. The marker lets an
         // acknowledgement of this packet prune the ranges it reported.
-        if !self.queue_packet(space, payload, vec![RecoverableFrame::Ack { largest }], false, false, now) {
+        let mut frames = vec![RecoverableFrame::Ack { largest }];
+        // A key update waits for the peer to acknowledge something. With a
+        // PING the packet counts against the congestion window, which must
+        // never hold back an acknowledgement.
+        let ping = space == SpaceId::Data
+            && self.one_rtt.as_ref().is_some_and(|k| k.needs_ack(self.key_update_interval))
+            && self.can_send_data(self.max_datagram_size());
+        if ping {
+            writer::ping(&mut payload);
+            frames.push(RecoverableFrame::Ping);
+        }
+        if !self.queue_packet(space, payload, frames, ping, ping, now) {
             // Withheld (amplification limit): acknowledge on the next flush.
             self.space_mut(space).pending_ack = pending;
+        } else if space == SpaceId::Data {
+            if let Some(keys) = self.one_rtt.as_deref_mut() {
+                keys.on_ack_sent();
+            }
         }
     }
 
@@ -3573,11 +3654,32 @@ self.version,
             && self.spaces[2].secrets.is_none()
             && self.early_secret.is_some()
             && self.side == Side::Client;
+        let mut key_phase = false;
         let local_keys = if use_0rtt {
-            PacketKeys::from_secret(self.version, self.early_aead, self.early_secret.as_ref().unwrap().as_bytes())
+            Arc::new(PacketKeys::from_secret(self.version, self.early_aead, self.early_secret.as_ref().unwrap().as_bytes()))
+        } else if space == SpaceId::Data {
+            let next_pn = self.space(space).next_pn;
+            let pto = self.probe_timeout();
+            let confirmed = self.loss.handshake_confirmed();
+            let interval = self.key_update_interval;
+            let closed = self.closed;
+            let Some(keys) = self.one_rtt_keys() else {
+                return false;
+            };
+            if confirmed && !closed {
+                keys.maybe_update(interval, next_pn, now, pto);
+                // No update was possible: stop here. The CONNECTION_CLOSE
+                // saying so is the one packet more.
+                if keys.exhausted() {
+                    self.fail_transport(AEAD_LIMIT_REACHED, "packet keys exhausted");
+                    return false;
+                }
+            }
+            key_phase = keys.key_phase();
+            keys.local()
         } else {
             match self.space(space).keys(self.side, self.version) {
-                Some(k) => k.local,
+                Some(k) => Arc::new(k.local),
                 None => return false,
             }
         };
@@ -3638,6 +3740,11 @@ self.version,
         }
 
         self.space_mut(space).next_pn += 1;
+        if space == SpaceId::Data && !use_0rtt {
+            if let Some(keys) = self.one_rtt.as_deref_mut() {
+                keys.on_sent();
+            }
+        }
 
         let header = match space {
             SpaceId::Initial => long_header::build_initial(
@@ -3665,7 +3772,7 @@ self.version,
                 pn_len,
                 protected_len,
             ),
-            SpaceId::Data => short_header::build(&self.rem_cid, false, false, pn, pn_len),
+            SpaceId::Data => short_header::build(&self.rem_cid, false, key_phase, pn, pn_len),
         };
         let pn_offset = header.len() - pn_len;
         let mut packet = if header.len() == headroom {
@@ -4375,6 +4482,11 @@ self.version,
     #[cfg(test)]
     pub(crate) fn is_handshake_confirmed_for_tests(&self) -> bool {
         self.loss.handshake_confirmed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key_generation_for_tests(&self) -> u64 {
+        self.one_rtt.as_ref().map_or(0, |k| k.generation())
     }
 
     #[cfg(test)]
@@ -5415,6 +5527,29 @@ mod tests {
         // Its Initial keys are the version 1 ones for the new DCID, and the
         // first datagram out is a version 1 Initial.
         assert_eq!(first_initial_version(&mut conn, now), Some(1));
+    }
+
+    /// What was set on a connection after it was built survives the restart.
+    /// Regression: path MTU discovery came back on, and the qlog trace
+    /// stopped at the Version Negotiation packet.
+    #[test]
+    fn a_restart_keeps_the_connections_settings() {
+        let now = Instant::now();
+        let mut conn = versioned_client(now, &[QuicVersion::V2, QuicVersion::V1]);
+        let names = Arc::new(Mutex::new(Vec::new()));
+        conn.set_path_mtu_discovery(false);
+        conn.set_key_update_interval(Some(7));
+        conn.attach_qlog(Arc::new(RecordingQlog { names: names.clone() }));
+        let vn = version_negotiation_packet(conn.local_cid.as_slice(), conn.initial_dcid.as_slice(), &[1]);
+        names.lock().unwrap().clear();
+        conn.handle_packet(now, &vn);
+        assert_eq!(conn.version, QuicVersion::V1, "restarted");
+
+        assert!(!conn.mtu_discovery, "path MTU discovery came back on");
+        assert_eq!(conn.key_update_interval, Some(7));
+        assert!(first_initial_version(&mut conn, now).is_some());
+        let names = names.lock().unwrap();
+        assert!(names.iter().any(|n| n == PACKET_SENT), "the trace stopped: {names:?}");
     }
 
     /// The restart is single-shot: the version negotiation reply to the new
@@ -8421,5 +8556,263 @@ mod tests {
         assert_eq!(conn.poll_timeout(), None);
         conn.handle_datagram_from(end, remote, &[0x40; 64]);
         assert!(conn.poll_transmit(end, &mut buf).is_none(), "answered after the closing period");
+    }
+
+    /// The traffic secret of the next key generation, as the peer derives it
+    /// (RFC 9001 section 6.1, RFC 9369 section 3.3.2).
+    fn next_generation(version: QuicVersion, secret: &[u8]) -> Vec<u8> {
+        hopf_core::crypto::quic_expand_label_with_prefix(
+            hopf_core::crypto::Tls13Hash::Sha256,
+            version.label_prefix(),
+            secret,
+            "ku",
+            &[],
+            32,
+        )
+        .as_ref()
+        .to_vec()
+    }
+
+    /// The client's packet keys `generation` key updates in. Only the AEAD
+    /// key and IV change: header protection keeps the first key.
+    fn client_keys(version: QuicVersion, generation: usize) -> PacketKeys {
+        let mut secret = test_secrets().0.as_bytes().to_vec();
+        for _ in 0..generation {
+            secret = next_generation(version, &secret);
+        }
+        PacketKeys::from_secret(version, Tls13Aead::Aes128GcmSha256, &secret)
+    }
+
+    /// The server's, likewise.
+    fn server_keys(version: QuicVersion, generation: usize) -> PacketKeys {
+        let mut secret = test_secrets().1.as_bytes().to_vec();
+        for _ in 0..generation {
+            secret = next_generation(version, &secret);
+        }
+        PacketKeys::from_secret(version, Tls13Aead::Aes128GcmSha256, &secret)
+    }
+
+    /// A 1-RTT packet from the client of `conn` under its keys of `generation`.
+    fn client_packet(conn: &Connection, generation: usize, pn: u64, payload: &[u8]) -> Vec<u8> {
+        let keys = client_keys(conn.version, generation);
+        let header = short_header::build(&conn.local_cid, false, generation % 2 == 1, pn, 2);
+        let pn_offset = header.len() - 2;
+        let mut body = payload.to_vec();
+        writer::pad_to(&mut body, 40);
+        keys.encrypt(pn, &header, &mut body);
+        let mut packet = header;
+        packet.append(&mut body);
+        client_keys(conn.version, 0).protect_header(pn_offset, &mut packet, true);
+        packet
+    }
+
+    /// Open a 1-RTT packet `conn` sent, which must be under its keys of
+    /// `generation`.
+    fn open_from_server(conn: &Connection, generation: usize, data: &[u8]) -> Vec<Frame> {
+        let pn_offset = 1 + conn.rem_cid.len();
+        let mut packet = data.to_vec();
+        server_keys(conn.version, 0).protect_header(pn_offset, &mut packet, false);
+        assert_eq!(packet[0] & 0x04 != 0, generation % 2 == 1, "Key Phase bit");
+        let pn_len = (packet[0] & 0x03) as usize + 1;
+        let truncated = pn::read_truncated(&packet[pn_offset..pn_offset + pn_len]);
+        let header_len = pn_offset + pn_len;
+        let mut payload = packet[header_len..].to_vec();
+        let n = server_keys(conn.version, generation)
+            .decrypt(pn::decode(None, truncated, pn_len), &packet[..header_len], &mut payload)
+            .expect("sent under the expected keys");
+        payload.truncate(n);
+        parse_all(&payload).expect("frames")
+    }
+
+    /// Deliver a PING from the client and return the packet numbers the
+    /// server's answering ACK covers, `None` if it did not answer.
+    fn ping_server(conn: &mut Connection, now: Instant, generation: usize, pn: u64, reply_generation: usize) -> Option<Vec<(u64, u64)>> {
+        let packet = client_packet(conn, generation, pn, &ping_frame());
+        let from = conn.remote_address();
+        conn.handle_datagram_from(now, from, &packet);
+        let mut acked = None;
+        let mut buf = Vec::new();
+        while conn.poll_transmit(now, &mut buf).is_some() {
+            for frame in open_from_server(conn, reply_generation, &buf) {
+                if let Frame::Ack { ranges, .. } = frame {
+                    acked = Some(ranges);
+                }
+            }
+        }
+        acked
+    }
+
+    fn server_of(version: QuicVersion, now: Instant) -> Connection {
+        let mut conn = test_server(version, &[version]);
+        conn.set_path_mtu_discovery(false);
+        conn.spaces[2].secrets = Some(test_secrets());
+        receive_peer_tp(&mut conn, &client_tp_with(version.wire(), &[version.wire()]));
+        conn.maybe_establish();
+        assert!(conn.established);
+        conn.loss.set_handshake_confirmed(true);
+        conn.handshake_done = true;
+        let mut buf = Vec::new();
+        while conn.poll_transmit(now, &mut buf).is_some() {}
+        conn
+    }
+
+    /// RFC 9001 section 6.2: a peer's key update is followed. Its packet is
+    /// opened with the next generation of keys and acknowledged under ours,
+    /// and a reordered packet of the old keys is still read (section 6.5).
+    /// Regression: the Key Phase bit was ignored, so every packet after a
+    /// peer's update failed to decrypt and the connection stalled.
+    #[test]
+    fn a_key_update_by_the_peer_is_followed() {
+        for version in [QuicVersion::V1, QuicVersion::V2] {
+            let now = Instant::now();
+            let mut conn = server_of(version, now);
+            assert!(ping_server(&mut conn, now, 0, 0, 0).is_some(), "{version:?}: before the update");
+            let acked = ping_server(&mut conn, now, 1, 2, 1).expect("the updated packet is acknowledged");
+            assert_eq!(acked, vec![(2, 2), (0, 0)], "{version:?}");
+            let acked = ping_server(&mut conn, now, 0, 1, 1).expect("the reordered packet is acknowledged");
+            assert_eq!(acked, vec![(0, 2)], "{version:?}");
+            assert!(ping_server(&mut conn, now, 1, 3, 1).is_some(), "{version:?}: after it");
+            assert_eq!(closed_with(&mut conn), None, "{version:?}");
+        }
+    }
+
+    /// Deliver `payload` from the client under its keys of `generation`.
+    fn from_client(conn: &mut Connection, now: Instant, generation: usize, pn: u64, payload: &[u8]) {
+        let packet = client_packet(conn, generation, pn, payload);
+        let from = conn.remote_address();
+        conn.handle_datagram_from(now, from, &packet);
+    }
+
+    /// The error code of the CONNECTION_CLOSE that ended `conn`, if any.
+    fn key_error(conn: &mut Connection) -> Option<u64> {
+        closed_with(conn)
+    }
+
+    /// RFC 9001 section 6.2: a second update before we have acknowledged
+    /// anything since the first is KEY_UPDATE_ERROR.
+    #[test]
+    fn consecutive_key_updates_are_refused() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        // PADDING alone asks for no acknowledgement.
+        from_client(&mut conn, now, 1, 0, &[0]);
+        assert!(!conn.is_closed());
+        from_client(&mut conn, now, 2, 1, &ping_frame());
+        assert_eq!(key_error(&mut conn), Some(KEY_UPDATE_ERROR));
+    }
+
+    /// Once acknowledged, the peer may update again, and again.
+    #[test]
+    fn acknowledged_key_updates_may_follow_each_other() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        for (pn, generation) in [0, 1, 2, 3, 4].into_iter().enumerate() {
+            assert!(ping_server(&mut conn, now, generation, pn as u64, generation).is_some(), "generation {generation}");
+        }
+        assert_eq!(closed_with(&mut conn), None);
+    }
+
+    /// RFC 9001 section 6.4: the old keys on a packet numbered above one
+    /// protected with the new keys are KEY_UPDATE_ERROR.
+    #[test]
+    fn old_keys_after_new_ones_are_refused() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        ping_server(&mut conn, now, 1, 5, 1).expect("updated");
+        from_client(&mut conn, now, 0, 7, &ping_frame());
+        assert_eq!(key_error(&mut conn), Some(KEY_UPDATE_ERROR));
+    }
+
+    /// The same, the old packet arriving first.
+    #[test]
+    fn new_keys_below_old_ones_are_refused() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        ping_server(&mut conn, now, 0, 7, 0).expect("before the update");
+        from_client(&mut conn, now, 1, 5, &ping_frame());
+        assert_eq!(key_error(&mut conn), Some(KEY_UPDATE_ERROR));
+    }
+
+    /// RFC 9001 section 6.5: old read keys go after three probe timeouts.
+    #[test]
+    fn previous_keys_are_discarded() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        ping_server(&mut conn, now, 1, 2, 1).expect("updated");
+        let later = now + Duration::from_secs(60);
+        assert_eq!(ping_server(&mut conn, later, 0, 1, 1), None);
+        assert_eq!(closed_with(&mut conn), None);
+    }
+
+    /// A packet that does not authenticate changes no keys.
+    #[test]
+    fn a_forged_key_phase_bit_changes_nothing() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        let mut forged = client_packet(&conn, 1, 0, &ping_frame());
+        *forged.last_mut().unwrap() ^= 1;
+        let from = conn.remote_address();
+        conn.handle_datagram_from(now, from, &forged);
+        assert_eq!(conn.key_generation_for_tests(), 0);
+        assert!(ping_server(&mut conn, now, 0, 1, 0).is_some());
+    }
+
+    /// RFC 9001 sections 6.1 and 6.5: we update, then wait for the peer to
+    /// acknowledge and three probe timeouts before updating again.
+    #[test]
+    fn our_own_key_updates_wait_for_an_acknowledgement() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        conn.set_key_update_interval(Some(1));
+        ping_server(&mut conn, now, 0, 0, 0).expect("nothing sent yet");
+        ping_server(&mut conn, now, 0, 1, 1).expect("updated");
+        // The peer has not followed: its old keys still open.
+        ping_server(&mut conn, now, 0, 2, 1).expect("still on its old keys");
+        assert_eq!(conn.key_generation_for_tests(), 1, "nothing acknowledged yet");
+
+        let mut ack = Vec::new();
+        writer::ack(&mut ack, 0, &[(0, conn.spaces[2].next_pn - 1)]);
+        writer::ping(&mut ack);
+        from_client(&mut conn, now, 1, 3, &ack);
+        let mut buf = Vec::new();
+        while conn.poll_transmit(now, &mut buf).is_some() {
+            open_from_server(&conn, 1, &buf);
+        }
+        ping_server(&mut conn, now, 1, 4, 1).expect("three probe timeouts have not passed");
+
+        let later = now + Duration::from_secs(60);
+        ping_server(&mut conn, later, 1, 5, 2).expect("updated again");
+        assert_eq!(closed_with(&mut conn), None);
+    }
+
+    /// RFC 9001 section 6.2: acknowledging a packet of our new keys under the
+    /// old ones is KEY_UPDATE_ERROR.
+    #[test]
+    fn new_keys_acknowledged_under_old_ones_are_refused() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        conn.set_key_update_interval(Some(1));
+        ping_server(&mut conn, now, 0, 0, 0).expect("nothing sent yet");
+        ping_server(&mut conn, now, 0, 1, 1).expect("updated");
+        let mut ack = Vec::new();
+        writer::ack(&mut ack, 0, &[(0, conn.spaces[2].next_pn - 1)]);
+        from_client(&mut conn, now, 0, 2, &ack);
+        assert_eq!(key_error(&mut conn), Some(KEY_UPDATE_ERROR));
+    }
+
+    /// RFC 9001 section 6.6: keys that have protected all the packets their
+    /// AEAD allows, and cannot be updated, end the connection.
+    #[test]
+    fn exhausted_keys_close_the_connection() {
+        let now = Instant::now();
+        let mut conn = server_of(QuicVersion::V1, now);
+        // Far past the limit, the first update is simply made...
+        conn.one_rtt_keys().unwrap().set_sent(1 << 23);
+        ping_server(&mut conn, now, 0, 0, 1).expect("updated instead");
+        assert_eq!(conn.key_generation_for_tests(), 1);
+        // ...but not a second one that nothing has acknowledged.
+        conn.one_rtt_keys().unwrap().set_sent(1 << 23);
+        from_client(&mut conn, now, 0, 1, &ping_frame());
+        assert_eq!(closed_with(&mut conn), Some(AEAD_LIMIT_REACHED));
     }
 }

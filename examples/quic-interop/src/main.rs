@@ -193,6 +193,11 @@ fn build_client(
     if let Some(options) = congestion_options()? {
         apply_client_transport_options(&mut client, &options)?;
     }
+    // The case is the client's to drive: it updates its keys early in the
+    // download, and the server has to follow.
+    if case == TestCase::KeyUpdate {
+        apply_client_transport_options(&mut client, &QuicTransportOptions::new().key_update_interval(20))?;
+    }
     Ok(client)
 }
 
