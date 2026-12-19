@@ -9,6 +9,7 @@ pub mod connection;
 pub(crate) mod ecn;
 pub mod endpoint;
 pub mod frame;
+pub(crate) mod key_update;
 pub(crate) mod mtu;
 pub mod packet;
 pub(crate) mod path;

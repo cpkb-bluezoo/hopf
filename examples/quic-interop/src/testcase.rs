@@ -46,6 +46,6 @@ impl TestCase {
     }
 
     pub fn server_supported(self) -> bool {
-        !matches!(self, Self::KeyUpdate | Self::VersionNegotiation)
+        !matches!(self, Self::VersionNegotiation)
     }
 }

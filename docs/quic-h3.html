@@ -268,6 +268,7 @@
 <tr><td><code>send_window</code></td><td>unbounded</td><td>Cap on stream bytes queued but not yet sent; writes past it are cut short and retried as data leaves</td></tr>
 <tr><td><code>congestion_control</code></td><td><code>CongestionAlgorithm::Cubic</code></td><td>CUBIC (RFC 9438), <code>NewReno</code> (RFC 9002), both with HyStart++, or <code>Bbr3</code>, see <a href="#congestion-control">Congestion control</a>. Stream and DATAGRAM data is paced</td></tr>
 <tr><td><code>path_mtu_discovery</code></td><td><code>true</code></td><td>Probe for datagrams larger than 1200 bytes (RFC 8899), up to 1472 over IPv4 and 1452 over IPv6 and within the peer's <code>max_udp_payload_size</code>. A DATAGRAM must fit the current size; with discovery off that stays 1200 bytes</td></tr>
+<tr><td><code>key_update_interval</code></td><td>unset</td><td>Update the 1-RTT keys (RFC 9001 §6) after this many packets sent under them. Unset, they are updated only as the AEAD's confidentiality limit requires; a peer's updates are always followed</td></tr>
 <tr><td><code>max_concurrent_bidi_streams</code> / <code>max_concurrent_uni_streams</code></td><td>100 / 100</td><td>Streams the peer may open</td></tr>
 <tr><td><code>datagram_receive_buffer_size</code> / <code>datagram_send_buffer_size</code></td><td></td><td>DATAGRAM frame support (RFC 9221)</td></tr>
 </tbody>

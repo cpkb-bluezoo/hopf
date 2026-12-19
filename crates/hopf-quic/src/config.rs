@@ -871,6 +871,7 @@ pub struct QuicTransportOptions {
     congestion_control: Option<CongestionAlgorithm>,
     write_stall_timeout: Option<Option<Duration>>,
     path_mtu_discovery: Option<bool>,
+    key_update_interval: Option<u64>,
     max_concurrent_bidi_streams: Option<u32>,
     max_concurrent_uni_streams: Option<u32>,
     datagram_receive_buffer_size: Option<Option<usize>>,
@@ -959,6 +960,15 @@ impl QuicTransportOptions {
         self
     }
 
+    /// Update the 1-RTT packet keys (RFC 9001 section 6) after this many
+    /// packets sent under them. By default they are updated only as the
+    /// AEAD's confidentiality limit requires; a peer's updates are always
+    /// followed.
+    pub fn key_update_interval(mut self, packets: u64) -> Self {
+        self.key_update_interval = Some(packets);
+        self
+    }
+
     /// Max concurrent bi streams.
     pub fn max_concurrent_bidi_streams(mut self, value: u32) -> Self {
         self.max_concurrent_bidi_streams = Some(value);
@@ -1042,6 +1052,9 @@ pub fn apply_server_transport_options(
     if let Some(on) = options.path_mtu_discovery {
         cfg.inner.path_mtu_discovery = on;
     }
+    if let Some(n) = options.key_update_interval {
+        cfg.inner.key_update_interval = Some(n);
+    }
     if let Some(t) = options.write_stall_timeout {
         cfg.inner.write_stall_timeout = t;
     }
@@ -1074,6 +1087,9 @@ pub fn apply_client_transport_options(
     }
     if let Some(on) = options.path_mtu_discovery {
         cfg.inner.path_mtu_discovery = on;
+    }
+    if let Some(n) = options.key_update_interval {
+        cfg.inner.key_update_interval = Some(n);
     }
     if let Some(t) = options.write_stall_timeout {
         cfg.inner.write_stall_timeout = t;
