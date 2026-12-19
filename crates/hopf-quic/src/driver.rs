@@ -28,7 +28,7 @@ use crate::error::{connection_lost_io_error, datagram_send_io_error, stream_stop
 use crate::hooks::{ConnectionFactory, DatagramDecode, QuicConnApi, QuicConnection, StreamKey};
 use crate::qlog::{QlogSink, QlogSinkFactory, TelemetryQlogSink};
 use crate::stream::{QuicStreamEndpoint, StreamQueues};
-use crate::transport::connection::{Connection, WriteError};
+use crate::transport::connection::{Connection, MigrationRefused, WriteError};
 use crate::transport::endpoint::Endpoint as QuicEndpoint;
 use crate::transport::types::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, Incoming,
@@ -94,6 +94,8 @@ pub(crate) enum DriverCmd {
         stream_id: StreamId,
         priority: i32,
     },
+    /// Move the client's connection to another socket.
+    Migrate(Migration),
     /// A datagram arrived on a [`crate::path::QuicDatagramPath`] with no
     /// file descriptor to register with `mio::Poll` — the push-based
     /// counterpart to the default socket's poll-driven
@@ -105,6 +107,21 @@ pub(crate) enum DriverCmd {
         ecn: Option<u8>,
     },
     Shutdown,
+}
+
+type MigrationDone = Box<dyn FnOnce(io::Result<SocketAddr>) + Send>;
+
+/// A socket the application asked to move to.
+pub(crate) struct Migration {
+    socket: UdpSocket,
+    local: SocketAddr,
+    done: MigrationDone,
+}
+
+/// Where a [`Migration`] has got to: asked for, or being validated.
+enum Migrating {
+    Asked(Migration),
+    Validating { conn: ConnectionHandle, done: MigrationDone },
 }
 
 /// Handle to a running QUIC driver thread (listen or dial).
@@ -210,6 +227,49 @@ impl QuicDriverHandle {
         // A driver that has stopped has closed the queue, so this is only
         // ever a nudge.
         let _ = self.cmd_tx.send(DriverCmd::OpenBi);
+        let _ = self.waker.wake();
+        Ok(())
+    }
+
+    /// Move a client's connection to a new local address (RFC 9000 section
+    /// 9): a socket is bound to `bind`, the connection sends from it, and the
+    /// old one is closed once the server has answered from the new path. If
+    /// it never does, the connection returns to the old socket.
+    ///
+    /// `done` is called once, on the driver thread, with the new local
+    /// address or the reason for staying. Streams carry on either way, and on
+    /// success their handlers are told by [`ProtocolHandler::migrated`].
+    /// [`Self::local_addr`] keeps the address first bound. Call it once the
+    /// handshake is confirmed, as it is by the time `connected` is called
+    /// (other than for 0-RTT). Refusals, given to `done`:
+    ///
+    /// - [`io::ErrorKind::Unsupported`]: a server, a datagram path in place
+    ///   of a socket, or a server that sent `disable_active_migration` (which
+    ///   does not cover its preferred address)
+    /// - [`io::ErrorKind::InvalidInput`]: `bind` is not of the server
+    ///   address's family
+    /// - [`io::ErrorKind::NotConnected`]: no connection, or its handshake is
+    ///   not confirmed
+    /// - [`io::ErrorKind::ResourceBusy`]: a path is already being validated
+    /// - [`io::ErrorKind::Other`]: the server has given no spare connection ID
+    ///
+    /// and [`io::ErrorKind::TimedOut`] if the new path does not answer.
+    ///
+    /// Fails itself, without calling `done`, if `bind` cannot be bound or the
+    /// driver has stopped.
+    pub fn migrate(
+        &self,
+        bind: SocketAddr,
+        done: impl FnOnce(io::Result<SocketAddr>) + Send + 'static,
+    ) -> io::Result<()> {
+        let stopped = || io::Error::new(io::ErrorKind::NotConnected, "QUIC driver shut down");
+        if !self.active.load(Ordering::Acquire) {
+            return Err(stopped());
+        }
+        let (socket, local) = crate::udp::bind_udp(bind)?;
+        self.cmd_tx
+            .send(DriverCmd::Migrate(Migration { socket, local, done: Box::new(done) }))
+            .map_err(|_| stopped())?;
         let _ = self.waker.wake();
         Ok(())
     }
@@ -727,6 +787,7 @@ fn spawn_driver(
                 local_addr,
                 preferred,
                 connections: HashMap::new(),
+                migrating: None,
                 cmd_rx,
                 cmd_tx: cmd_tx2,
                 waker: waker2,
@@ -1028,9 +1089,11 @@ struct Driver {
     endpoint: QuicEndpoint,
     transport: DatagramTransport,
     local_addr: SocketAddr,
-    /// Sockets serving the preferred addresses: `Transmit::local` 1 onwards.
+    /// `Transmit::local` 1 onwards: the sockets serving a server's preferred
+    /// addresses, or the one a client is migrating to.
     preferred: Vec<(UdpSocket, SocketAddr)>,
     connections: HashMap<ConnectionHandle, ConnSlot>,
+    migrating: Option<Migrating>,
     cmd_rx: Receiver<DriverCmd>,
     cmd_tx: Sender<DriverCmd>,
     waker: Arc<Waker>,
@@ -1051,6 +1114,18 @@ struct Driver {
     /// Set when a `Shutdown` command has been processed.  The run loop
     /// performs a final flush + CONNECTION_CLOSE pass before exiting.
     shutting_down: bool,
+}
+
+fn refusal(why: MigrationRefused) -> io::Error {
+    let (kind, what) = match why {
+        MigrationRefused::Server => (io::ErrorKind::Unsupported, "only a client may migrate"),
+        MigrationRefused::DisabledByPeer => (io::ErrorKind::Unsupported, "the server disabled active migration"),
+        MigrationRefused::Closed => (io::ErrorKind::NotConnected, "no open connection"),
+        MigrationRefused::NotConfirmed => (io::ErrorKind::NotConnected, "the handshake is not confirmed"),
+        MigrationRefused::Busy => (io::ErrorKind::ResourceBusy, "a path is already being validated"),
+        MigrationRefused::NoSpareConnectionId => (io::ErrorKind::Other, "no spare connection ID from the server"),
+    };
+    io::Error::new(kind, what)
 }
 
 /// The address of socket number `socket` (see `Transmit::local`).
@@ -1197,6 +1272,7 @@ impl Driver {
             // work waiting for the next wake or timer, which for a path
             // transport with nothing else in flight was a probe timeout.
             self.drain_cmds();
+            self.service_migration(poll, now)?;
             self.fire_timers();
 
             self.handle_timeouts(now);
@@ -1206,6 +1282,14 @@ impl Driver {
             self.flush_all_transmits()?;
             self.discard_drained();
             self.sync_udp_interest(poll)?;
+        }
+
+        if let Some(migrating) = self.migrating.take() {
+            let done = match migrating {
+                Migrating::Asked(migration) => migration.done,
+                Migrating::Validating { done, .. } => done,
+            };
+            done(Err(refusal(MigrationRefused::Closed)));
         }
 
         // The loop ends only once the driver is shut down or its handle
@@ -1397,6 +1481,10 @@ impl Driver {
                         let _ = slot.conn.send_stream(stream_id).set_priority(priority);
                     }
                 }
+                DriverCmd::Migrate(migration) => match self.migrating {
+                    None => self.migrating = Some(Migrating::Asked(migration)),
+                    Some(_) => (migration.done)(Err(refusal(MigrationRefused::Busy))),
+                },
                 DriverCmd::PathDatagram { data, source, ecn } => {
                     let now = Instant::now();
                     let data = bytes::BytesMut::from(&data[..]);
@@ -1942,6 +2030,10 @@ impl Driver {
     /// there's no dedicated migration event to react to instead.
     fn detect_migrations(&mut self) {
         for slot in self.connections.values_mut() {
+            // A move of our own is told once it has succeeded.
+            if slot.conn.migration_pending() {
+                continue;
+            }
             let current = slot.conn.remote_address();
             let socket = slot.conn.local_socket();
             if current == slot.remote && socket == slot.local_socket {
@@ -1956,6 +2048,96 @@ impl Driver {
                 stream.handler.migrated(&mut stream.endpoint);
             }
         }
+    }
+
+    /// Start a migration the application asked for, and finish one whose
+    /// path has answered or been given up on.
+    fn service_migration(&mut self, poll: &Poll, now: Instant) -> io::Result<()> {
+        match self.migrating.take() {
+            None => {}
+            Some(Migrating::Asked(migration)) => self.start_migration(poll, migration, now)?,
+            Some(Migrating::Validating { conn, done }) => {
+                let outcome = match self.connections.get_mut(&conn) {
+                    Some(slot) if !slot.ended => slot.conn.take_migration_outcome(),
+                    _ => {
+                        self.drop_extra_socket(poll)?;
+                        done(Err(refusal(MigrationRefused::Closed)));
+                        return Ok(());
+                    }
+                };
+                match outcome {
+                    None => self.migrating = Some(Migrating::Validating { conn, done }),
+                    Some(false) => {
+                        self.drop_extra_socket(poll)?;
+                        done(Err(io::Error::new(io::ErrorKind::TimedOut, "the new path did not answer")));
+                    }
+                    Some(true) => done(Ok(self.adopt_extra_socket(poll, conn)?)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_migration(&mut self, poll: &Poll, migration: Migration, now: Instant) -> io::Result<()> {
+        let Migration { mut socket, local, done } = migration;
+        let unsupported = |why: &str| io::Error::new(io::ErrorKind::Unsupported, why.to_string());
+        if matches!(self.mode, DriverMode::Server { .. } | DriverMode::ServerHooks { .. }) {
+            done(Err(refusal(MigrationRefused::Server)));
+            return Ok(());
+        }
+        if matches!(self.transport, DatagramTransport::Path(_)) {
+            done(Err(unsupported("a datagram path has no socket to change")));
+            return Ok(());
+        }
+        let Some((&ch, slot)) = self.connections.iter_mut().find(|(_, s)| !s.ended) else {
+            done(Err(refusal(MigrationRefused::Closed)));
+            return Ok(());
+        };
+        if local.is_ipv4() != slot.conn.remote_address().is_ipv4() {
+            done(Err(io::Error::new(io::ErrorKind::InvalidInput, "not the server address's family")));
+            return Ok(());
+        }
+        if let Err(why) = slot.conn.migrate_to_local(self.preferred.len() + 1, now) {
+            done(Err(refusal(why)));
+            return Ok(());
+        }
+        let token = Token(PREFERRED_TOKEN_BASE + self.preferred.len());
+        poll.registry().register(&mut socket, token, self.udp_interest)?;
+        self.preferred.push((socket, local));
+        self.migrating = Some(Migrating::Validating { conn: ch, done });
+        Ok(())
+    }
+
+    fn drop_extra_socket(&mut self, poll: &Poll) -> io::Result<()> {
+        if let Some((mut socket, _)) = self.preferred.pop() {
+            poll.registry().deregister(&mut socket)?;
+        }
+        Ok(())
+    }
+
+    /// The new path answered: its socket takes the place of the old one, and
+    /// the application is told where its streams are now.
+    fn adopt_extra_socket(&mut self, poll: &Poll, ch: ConnectionHandle) -> io::Result<SocketAddr> {
+        if let Some((mut socket, local)) = self.preferred.pop() {
+            poll.registry().reregister(&mut socket, UDP_TOKEN, self.udp_interest)?;
+            if let DatagramTransport::Socket(mut old) =
+                std::mem::replace(&mut self.transport, DatagramTransport::Socket(socket))
+            {
+                poll.registry().deregister(&mut old)?;
+            }
+            self.local_addr = local;
+        }
+        if let Some(slot) = self.connections.get_mut(&ch) {
+            slot.conn.use_local(0);
+            slot.local_socket = 0;
+            slot.remote = slot.conn.remote_address();
+            for stream in slot.streams.values_mut() {
+                stream.endpoint.set_local(self.local_addr);
+                stream.endpoint.set_remote(slot.remote);
+                stream.handler.migrated(&mut stream.endpoint);
+            }
+        }
+        Ok(self.local_addr)
     }
 
     /// Drain inbound QUIC DATAGRAMs (RFC 9221), ask the connection app how
@@ -2900,6 +3082,158 @@ mod tests {
             client.shutdown();
             server.shutdown();
         }
+    }
+
+    /// Sends `ping` when connected and keeps what comes back; `send` lets the
+    /// test write more, and `moved` records the local address after a move.
+    struct Talker {
+        got: Arc<StdMutex<Vec<u8>>>,
+        handle: Arc<StdMutex<Option<hopf_core::ConnHandle>>>,
+        moved: Arc<StdMutex<Option<SocketAddr>>>,
+    }
+
+    impl ProtocolHandler for Talker {
+        fn connected(&mut self, endpoint: &mut dyn Endpoint) {
+            *self.handle.lock().unwrap() = Some(endpoint.handle());
+            endpoint.send(b"ping");
+        }
+        fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+            hopf_core::with_slice(buf, |data| {
+                self.got.lock().unwrap().extend_from_slice(data);
+                *data = &[];
+            });
+        }
+        fn migrated(&mut self, endpoint: &mut dyn Endpoint) {
+            if let Ok(hopf_core::PeerAddr::Inet(address)) = endpoint.local_addr() {
+                *self.moved.lock().unwrap() = Some(address);
+            }
+        }
+        fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+        fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
+    }
+
+    /// Forwards between one client and `server`. Datagrams from any other
+    /// client address are dropped, as by a NAT that lets no new flow out.
+    fn one_flow_relay(server: SocketAddr) -> SocketAddr {
+        let front = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let back = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        back.connect(server).unwrap();
+        let address = front.local_addr().unwrap();
+        let client = Arc::new(StdMutex::new(None));
+        let (front2, back2, client2) = (front.try_clone().unwrap(), back.try_clone().unwrap(), Arc::clone(&client));
+        thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            while let Ok((n, from)) = front2.recv_from(&mut buf) {
+                if *client2.lock().unwrap().get_or_insert(from) == from {
+                    let _ = back2.send(&buf[..n]);
+                }
+            }
+        });
+        thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = back.recv(&mut buf) {
+                if let Some(client) = *client.lock().unwrap() {
+                    let _ = front.send_to(&buf[..n], client);
+                }
+            }
+        });
+        address
+    }
+
+    fn wait_for(what: impl Fn() -> bool) -> bool {
+        for _ in 0..600 {
+            if what() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// An echo server, a client that has said `ping` and heard it back, and
+    /// the client's record. `relayed` puts a one-flow relay between them.
+    fn talking(
+        relayed: bool,
+    ) -> (QuicDriverHandle, QuicDriverHandle, Arc<StdMutex<Vec<u8>>>, Arc<StdMutex<Option<hopf_core::ConnHandle>>>, Arc<StdMutex<Option<SocketAddr>>>) {
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        )
+        .with_hardening(crate::QuicListenHardening::permissive().migration(true)))
+        .unwrap();
+        let address = if relayed { one_flow_relay(server.local_addr) } else { server.local_addr };
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let handle = Arc::new(StdMutex::new(None));
+        let moved = Arc::new(StdMutex::new(None));
+        let (got2, handle2, moved2) = (Arc::clone(&got), Arc::clone(&handle), Arc::clone(&moved));
+        let client = connect_quic(QuicConnectConfig::new(
+            address,
+            client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap(),
+            "localhost",
+            Arc::new(move || {
+                Box::new(Talker { got: Arc::clone(&got2), handle: Arc::clone(&handle2), moved: Arc::clone(&moved2) })
+                    as Box<dyn ProtocolHandler>
+            }),
+        ))
+        .unwrap();
+        assert!(wait_for(|| got.lock().unwrap().as_slice() == b"ping"));
+        (server, client, got, handle, moved)
+    }
+
+    fn migrate(client: &QuicDriverHandle, bind: &str) -> io::Result<SocketAddr> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        client
+            .migrate(bind.parse().unwrap(), move |result| {
+                let _ = tx.send(result);
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(15)).expect("no outcome")
+    }
+
+    fn say(handle: &Arc<StdMutex<Option<hopf_core::ConnHandle>>>, what: &'static [u8]) {
+        let handle = handle.lock().unwrap().clone().unwrap();
+        handle.with_endpoint(move |endpoint| endpoint.send(what));
+    }
+
+    #[test]
+    fn a_client_migrates_to_a_new_socket() {
+        let (server, client, got, handle, moved) = talking(false);
+        // Twice, so that the second move starts from a migrated socket.
+        for (word, all) in [(&b"pong"[..], &b"pingpong"[..]), (b"peng", b"pingpongpeng")] {
+            let to = migrate(&client, "127.0.0.1:0").unwrap();
+            assert_ne!(to.port(), 0);
+            assert!(wait_for(|| *moved.lock().unwrap() == Some(to)), "no migrated callback");
+            say(&handle, if word == b"pong" { b"pong" } else { b"peng" });
+            assert!(wait_for(|| got.lock().unwrap().as_slice() == all));
+        }
+        client.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_migration_nothing_answers_falls_back() {
+        let (server, client, got, handle, moved) = talking(true);
+        let err = migrate(&client, "127.0.0.1:0").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        say(&handle, b"pong");
+        assert!(wait_for(|| got.lock().unwrap().as_slice() == b"pingpong"));
+        assert_eq!(*moved.lock().unwrap(), None);
+        client.shutdown();
+        server.shutdown();
+    }
+
+    /// Refusals reach the callback and leave the connection alone.
+    #[test]
+    fn a_migration_is_refused_for_the_wrong_family_or_a_server() {
+        let (server, client, got, handle, _) = talking(false);
+        assert_eq!(migrate(&client, "[::1]:0").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(migrate(&server, "127.0.0.1:0").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        say(&handle, b"pong");
+        assert!(wait_for(|| got.lock().unwrap().as_slice() == b"pingpong"));
+        client.shutdown();
+        server.shutdown();
     }
 
     /// Clients cannot be told to send to a wildcard address.

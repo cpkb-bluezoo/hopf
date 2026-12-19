@@ -391,6 +391,8 @@ pub struct Connection {
     mtu_discovery: bool,
     /// The packet being queued is a path MTU probe.
     tx_mtu_probe: bool,
+    /// Client: how a migration of ours ended, until the driver asks.
+    migration_outcome: Option<bool>,
     /// The socket the datagram being processed arrived on.
     rx_local: usize,
     /// ECN bits of the datagram being processed.
@@ -488,6 +490,17 @@ struct PreviousPath {
     shares_recovery: bool,
     /// A PATH_CHALLENGE to it is due (section 9.3.3).
     challenge_due: bool,
+}
+
+/// Why a connection will not migrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MigrationRefused {
+    Server,
+    Closed,
+    NotConfirmed,
+    DisabledByPeer,
+    NoSpareConnectionId,
+    Busy,
 }
 
 /// Whether `frame` only tests a path, without migrating to it (RFC 9000
@@ -636,6 +649,7 @@ impl Connection {
             tx_mtu_probe: false,
             rx_ecn: None,
             rx_local: 0,
+            migration_outcome: None,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -814,6 +828,7 @@ impl Connection {
             tx_mtu_probe: false,
             rx_ecn: None,
             rx_local: 0,
+            migration_outcome: None,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -1285,6 +1300,70 @@ impl Connection {
         self.path.local
     }
 
+    /// Client: move to our socket number `local` (RFC 9000 section 9.2),
+    /// from which the next packets go. The path left behind is kept until the
+    /// new one is validated, and returned to if it is not; see
+    /// [`Self::take_migration_outcome`].
+    pub(crate) fn migrate_to_local(&mut self, local: usize, now: Instant) -> Result<(), MigrationRefused> {
+        if self.side != Side::Client {
+            return Err(MigrationRefused::Server);
+        }
+        if self.closed || self.closing.is_some() {
+            return Err(MigrationRefused::Closed);
+        }
+        if !self.handshake_done {
+            return Err(MigrationRefused::NotConfirmed);
+        }
+        // Section 18.2: the prohibition covers the handshake address only,
+        // not a preferred address moved to since.
+        let disabled = self.peer_tp.as_ref().is_some_and(|tp| {
+            tp.disable_active_migration
+                && !tp.preferred_address.as_ref().is_some_and(|pa| {
+                    pa.v4.map(SocketAddr::V4) == Some(self.path.remote)
+                        || pa.v6.map(SocketAddr::V6) == Some(self.path.remote)
+                })
+        });
+        if disabled {
+            return Err(MigrationRefused::DisabledByPeer);
+        }
+        if self.probe.is_some() || self.previous_path.is_some() {
+            return Err(MigrationRefused::Busy);
+        }
+        // Section 9.5: the new address must not show an ID the old one did.
+        let rem_cid = self.rem_cid.clone();
+        if !self.use_spare_peer_cid() {
+            return Err(MigrationRefused::NoSpareConnectionId);
+        }
+        let algorithm = self.path.recovery.congestion().algorithm();
+        // Section 9.4: nothing learnt about the old path holds for this one.
+        let mut path = Path::new(self.next_path_id, self.path.remote, MAX_DATAGRAM_SIZE, algorithm);
+        self.next_path_id += 1;
+        path.local = local;
+        let previous = std::mem::replace(&mut self.path, path);
+        self.previous_path = Some(PreviousPath { path: previous, rem_cid, shares_recovery: false, challenge_due: false });
+        self.migration_outcome = None;
+        self.probe = Some(PathProbe {
+            remote: self.path.remote,
+            challenge: fresh_challenge(),
+            sent_at: None,
+            due_at: now,
+            attempts: 0,
+            ping_first: true,
+            fallback: None,
+        });
+        Ok(())
+    }
+
+    /// Whether a migration of ours is waiting for its path to be validated.
+    pub(crate) fn migration_pending(&self) -> bool {
+        self.side == Side::Client && self.previous_path.is_some()
+    }
+
+    /// Whether the last migration of ours succeeded, told once.
+    pub(crate) fn take_migration_outcome(&mut self) -> Option<bool> {
+        self.migration_outcome.take()
+    }
+
     /// Poll connection→endpoint events.
     pub fn poll_endpoint_events(&mut self) -> Option<EndpointEvent> {
         self.endpoint_events.pop_front()
@@ -1527,6 +1606,9 @@ impl Connection {
             }
         } else if let Some((_, old_cid)) = probe.fallback {
             self.retire_peer_cid(&old_cid);
+        } else if let Some(previous) = self.previous_path.take() {
+            self.retire_peer_cid(&previous.rem_cid);
+            self.migration_outcome = Some(true);
         }
     }
 
@@ -1590,7 +1672,10 @@ impl Connection {
             probe.due_at = now;
             return;
         }
-        if self.side == Side::Server {
+        if self.side == Side::Server || self.previous_path.is_some() {
+            if self.side == Side::Client {
+                self.migration_outcome = Some(false);
+            }
             self.probe = None;
             self.abandon_migration();
             return;
@@ -7667,6 +7752,132 @@ mod tests {
             drain_by_socket(&mut conn, now);
             assert_eq!(conn.local_socket(), socket);
         }
+    }
+
+    /// A client with a confirmed handshake, the server's transport
+    /// parameters, and `spares` connection IDs of the server's to use.
+    fn migratable_client(now: Instant, tp: TransportParameters, spares: u64) -> Connection {
+        let mut conn = test_client(now);
+        // Room for the handshake's ID and three more.
+        conn.local_tp.active_connection_id_limit = 4;
+        receive_peer_tp(&mut conn, &tp);
+        assert_eq!(closed_with(&mut conn), None);
+        conn.loss.set_handshake_confirmed(true);
+        conn.handshake_done = true;
+        for seq in 1..=spares {
+            conn.on_new_connection_id(seq, 0, ConnectionId::from_slice(&[seq as u8 + 0x40; 8]), [seq as u8; 16]);
+        }
+        drain_to(&mut conn, now);
+        conn
+    }
+
+    /// RFC 9000 section 9.2 and 9.5: a client moves with a PING and a
+    /// PATH_CHALLENGE from the new address, on a connection ID not used
+    /// before, and retires the old one once the path answers.
+    #[test]
+    fn a_client_migrates_to_a_new_local_address() {
+        let now = Instant::now();
+        let mut conn = migratable_client(now, tp_with(V1, &[V1]), 2);
+        let server = conn.remote_address();
+        let old_cid = conn.rem_cid.clone();
+        assert_eq!(conn.migrate_to_local(1, now), Ok(()));
+        assert!(conn.migration_pending());
+        assert_ne!(conn.rem_cid, old_cid);
+        let out = drain_by_socket(&mut conn, now);
+        let new: Vec<&Frame> = out.iter().filter(|(socket, _)| *socket == 1).flat_map(|(_, f)| f).collect();
+        assert!(new.iter().any(|f| matches!(f, Frame::Ping)), "{out:?}");
+        let challenge = new
+            .iter()
+            .find_map(|f| match f {
+                Frame::PathChallenge { data } => Some(*data),
+                _ => None,
+            })
+            .expect("PATH_CHALLENGE from the new address");
+        assert_eq!(conn.take_migration_outcome(), None);
+        let mut response = Vec::new();
+        writer::path_response(&mut response, &challenge);
+        let packet = peer_1rtt_packet(&conn, 5, &response, 1200);
+        conn.set_receiving_local(1);
+        conn.handle_datagram_from(now, server, &packet);
+        conn.set_receiving_local(0);
+        assert_eq!(conn.take_migration_outcome(), Some(true));
+        assert_eq!(conn.take_migration_outcome(), None);
+        assert!(!conn.migration_pending());
+        assert_eq!(conn.local_socket(), 1);
+        let out = drain_by_socket(&mut conn, now);
+        assert!(out.iter().flat_map(|(_, f)| f).any(|f| matches!(f, Frame::RetireConnectionId { seq: 0 })), "{out:?}");
+    }
+
+    /// An unanswered migration returns to the old address and connection ID.
+    #[test]
+    fn a_failed_client_migration_returns_to_the_old_address() {
+        let now = Instant::now();
+        let mut conn = migratable_client(now, tp_with(V1, &[V1]), 2);
+        let old_cid = conn.rem_cid.clone();
+        assert_eq!(conn.migrate_to_local(1, now), Ok(()));
+        drain_by_socket(&mut conn, now);
+        let mut t = now;
+        for _ in 0..3 {
+            t += Duration::from_secs(5);
+            conn.handle_timeout(t);
+            drain_by_socket(&mut conn, t);
+        }
+        assert_eq!(conn.take_migration_outcome(), Some(false));
+        assert!(!conn.migration_pending());
+        assert_eq!(conn.local_socket(), 0);
+        assert_eq!(conn.rem_cid, old_cid);
+        assert!(!conn.closed);
+    }
+
+    #[test]
+    fn a_client_refuses_to_migrate_when_it_must_not() {
+        let now = Instant::now();
+        let refused = |conn: &mut Connection| conn.migrate_to_local(1, now).err();
+        let plain = || tp_with(V1, &[V1]);
+        let disabled = || TransportParameters { disable_active_migration: true, ..tp_with(V1, &[V1]) };
+
+        let mut conn = migratable_client(now, plain(), 2);
+        conn.handshake_done = false;
+        assert_eq!(refused(&mut conn), Some(MigrationRefused::NotConfirmed));
+        assert_eq!(refused(&mut migratable_client(now, disabled(), 2)), Some(MigrationRefused::DisabledByPeer));
+        assert_eq!(refused(&mut migratable_client(now, plain(), 0)), Some(MigrationRefused::NoSpareConnectionId));
+        let mut conn = migratable_client(now, plain(), 2);
+        assert_eq!(conn.migrate_to_local(1, now), Ok(()));
+        assert_eq!(refused(&mut conn), Some(MigrationRefused::Busy));
+        let mut conn = migratable_client(now, plain(), 2);
+        conn.close(now, VarInt::from_u32(0), Bytes::new());
+        assert_eq!(refused(&mut conn), Some(MigrationRefused::Closed));
+        assert_eq!(refused(&mut established_server(now)), Some(MigrationRefused::Server));
+    }
+
+    /// RFC 9000 section 18.2: disable_active_migration covers the address
+    /// used in the handshake, not the preferred one.
+    #[test]
+    fn a_client_may_migrate_from_the_preferred_address() {
+        let now = Instant::now();
+        let preferred = PreferredAddress {
+            v4: Some("127.0.0.1:50011".parse().unwrap()),
+            v6: None,
+            cid: ConnectionId::from_slice(&[0x55; 8]),
+            reset_token: [5; 16],
+        };
+        let tp = TransportParameters {
+            disable_active_migration: true,
+            preferred_address: Some(preferred),
+            ..tp_with(V1, &[V1])
+        };
+        let mut conn = migratable_client(now, tp, 0);
+        for seq in 2..=3u64 {
+            conn.on_new_connection_id(seq, 0, ConnectionId::from_slice(&[seq as u8 + 0x40; 8]), [seq as u8; 16]);
+        }
+        conn.start_preferred_address_migration();
+        let out = drain_to(&mut conn, now);
+        let at = conn.remote_address();
+        let mut response = Vec::new();
+        writer::path_response(&mut response, &challenge_sent_to(&out, at).unwrap());
+        let packet = peer_1rtt_packet(&conn, 5, &response, 1200);
+        conn.handle_datagram_from(now, at, &packet);
+        assert_eq!(conn.migrate_to_local(1, now), Ok(()));
     }
 
     /// RFC 9000 section 9.3: a 1-RTT packet from a new address starts path

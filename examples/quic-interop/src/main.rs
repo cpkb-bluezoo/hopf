@@ -7,9 +7,9 @@ mod testcase;
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use hopf_http::{
 use hopf_quic::{
     apply_server_transport_options, client_config_from_pem_with, connect_quic, hopf_server_config,
     listen_quic, server_config_from_pem_with, HopfTlsBuildParams, QuicConnectConfig,
-    QuicListenConfig, QuicListenHardening, QuicPreferredAddress, QuicTlsOptions, QuicTransportOptions, QuicVersion,
+    QuicDriverHandle, QuicListenConfig, QuicListenHardening, QuicPreferredAddress, QuicTlsOptions, QuicTransportOptions, QuicVersion,
 };
 
 use crate::env::InteropEnv;
@@ -297,7 +297,7 @@ fn run_hq_client(interop: &InteropEnv, case: TestCase) -> io::Result<bool> {
         for url in urls {
             // A configuration each, so that every handshake is a full one.
             let client = build_client(interop, case)?;
-            if !download_hq_batch(interop, client, &[url])? {
+            if !download_hq_batch(interop, client, &[url], false)? {
                 ok = false;
             }
         }
@@ -308,19 +308,20 @@ fn run_hq_client(interop: &InteropEnv, case: TestCase) -> io::Result<bool> {
     let client = build_client(interop, case)?;
     if case == TestCase::Resumption || case == TestCase::Zerortt {
         let (first, rest) = urls.split_first().unwrap();
-        if !download_hq_batch(interop, Arc::clone(&client), std::slice::from_ref(first))? {
+        if !download_hq_batch(interop, Arc::clone(&client), std::slice::from_ref(first), false)? {
             return Ok(false);
         }
         thread::sleep(Duration::from_millis(200));
-        return download_hq_batch(interop, client, rest);
+        return download_hq_batch(interop, client, rest, false);
     }
-    download_hq_batch(interop, client, &urls)
+    download_hq_batch(interop, client, &urls, case == TestCase::ConnectionMigration)
 }
 
 fn download_hq_batch(
     interop: &InteropEnv,
     client: Arc<hopf_quic::QuicClientConfig>,
     urls: &[RequestUrl],
+    migrate: bool,
 ) -> io::Result<bool> {
     let tracker = Arc::new(Mutex::new(DownloadTracker::new(urls.len())));
     let first = &urls[0];
@@ -356,7 +357,21 @@ fn download_hq_batch(
         }))?;
     }
     let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+    let mut migration = migrate.then(|| migrate_to_new_port(&handle, addr)).transpose()?;
     while std::time::Instant::now() < deadline {
+        // Too early, or while the move to a preferred address is being
+        // validated, it is refused: ask again.
+        if let Some(result) = migration.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            migration = match result {
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotConnected | io::ErrorKind::ResourceBusy) => {
+                    Some(migrate_to_new_port(&handle, addr)?)
+                }
+                result => {
+                    eprintln!("hopf interop client migration: {result:?}");
+                    None
+                }
+            };
+        }
         if tracker.lock().unwrap().done() {
             handle.shutdown();
             return Ok(tracker.lock().unwrap().success());
@@ -365,6 +380,20 @@ fn download_hq_batch(
     }
     handle.shutdown();
     Ok(false)
+}
+
+/// Ask for the client's connection to `server` to move to another port; the
+/// outcome arrives on the channel.
+fn migrate_to_new_port(
+    handle: &QuicDriverHandle,
+    server: SocketAddr,
+) -> io::Result<mpsc::Receiver<io::Result<SocketAddr>>> {
+    let ip: IpAddr = if server.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let (tx, rx) = mpsc::channel();
+    handle.migrate(SocketAddr::new(ip, 0), move |result| {
+        let _ = tx.send(result);
+    })?;
+    Ok(rx)
 }
 
 fn run_h3_client(interop: &InteropEnv) -> io::Result<bool> {

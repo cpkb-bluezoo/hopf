@@ -42,10 +42,7 @@ impl TestCase {
     }
 
     pub fn client_supported(self) -> bool {
-        !matches!(
-            self,
-            Self::ConnectionMigration | Self::VersionNegotiation
-        )
+        !matches!(self, Self::VersionNegotiation)
     }
 
     pub fn server_supported(self) -> bool {
