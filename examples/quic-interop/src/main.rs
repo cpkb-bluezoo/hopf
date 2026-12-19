@@ -606,14 +606,47 @@ fn parse_url(raw: &str) -> io::Result<RequestUrl> {
 
 fn load_server_creds(interop: &InteropEnv) -> io::Result<hopf_core::tls::ServerCredentials> {
     let certs = hopf_core::pem::parse_certs(&fs::read(interop.cert_file())?);
-    let mut keys = hopf_core::pem::parse_pkcs8_keys(&fs::read(interop.key_file())?);
-    let Some(key) = keys.pop() else {
+    let pem = fs::read(interop.key_file())?;
+    let key = hopf_core::pem::parse_pkcs8_keys(&pem).pop().or_else(|| {
+        let blocks = hopf_core::pem::parse_pem_blocks(&pem);
+        pkcs8_from_sec1(&blocks.iter().find(|b| b.label == "EC PRIVATE KEY")?.der)
+    });
+    let Some(key) = key else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no private key"));
     };
     Ok(hopf_core::tls::ServerCredentials {
         cert_chain: certs.into_iter().map(Bytes::from).collect(),
         signing_key_pkcs8: Bytes::from(key),
     })
+}
+
+/// Rewrap a SEC1 P-256 `ECPrivateKey` (RFC 5915), the form the runner's
+/// certificate script writes, as PKCS#8 (RFC 5208), the form the TLS stack
+/// loads. The curve moves to the outer algorithm identifier.
+fn pkcs8_from_sec1(sec1: &[u8]) -> Option<Vec<u8>> {
+    /// `[0] { OID prime256v1 }`
+    const CURVE: &[u8] = &[0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    /// `version 0`, then `SEQUENCE { OID ecPublicKey, OID prime256v1 }`
+    const ALGORITHM: &[u8] = &[
+        0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+        0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ];
+    // A P-256 key is under 128 octets, so both its lengths are one octet.
+    let [0x30, length, body @ ..] = sec1 else {
+        return None;
+    };
+    if usize::from(*length) != body.len() || *length >= 0x80 {
+        return None;
+    }
+    let at = body.windows(CURVE.len()).position(|w| w == CURVE)?;
+    let inner = [&body[..at], &body[at + CURVE.len()..]].concat();
+    let key = [&[0x30, inner.len() as u8][..], &inner].concat();
+    let octets = [&[0x04, u8::try_from(key.len()).ok()?][..], &key].concat();
+    let info = [ALGORITHM, &octets].concat();
+    // Over 127 octets the length takes two.
+    let length = u8::try_from(info.len()).ok()?;
+    let header: &[u8] = if length < 0x80 { &[0x30, length] } else { &[0x30, 0x81, length] };
+    Some([header, &info].concat())
 }
 
 fn resolve_www(www: &Path, target: &str) -> Option<PathBuf> {
@@ -872,5 +905,39 @@ mod tests {
         assert_eq!(clients.lock().unwrap().len(), 1, "one connection for all of them");
         listener.shutdown();
         fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// The runner's `certs.sh` makes the server key with
+    /// `openssl ecparam -genkey`, which writes SEC1 ("EC PRIVATE KEY"), not
+    /// PKCS#8.
+    #[test]
+    fn loads_the_server_key_the_runner_generates() {
+        let dir = std::env::temp_dir().join(format!("hopf-interop-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let openssl = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"])
+            .args(["-subj", "/CN=server", "-days", "1", "-keyout", "pkcs8.key", "-out", "cert.pem"])
+            .current_dir(&dir)
+            .output()
+            .expect("openssl");
+        assert!(openssl.status.success(), "{openssl:?}");
+        let openssl = std::process::Command::new("openssl")
+            .args(["ecparam", "-name", "prime256v1", "-genkey", "-out", "priv.key"])
+            .current_dir(&dir)
+            .output()
+            .expect("openssl");
+        assert!(openssl.status.success(), "{openssl:?}");
+        let mut interop = InteropEnv::from_env();
+        interop.certs = dir.clone();
+        let creds = load_server_creds(&interop);
+        fs::remove_dir_all(&dir).unwrap();
+        let creds = creds.expect("credentials");
+        hopf_core::crypto::signature::EcdsaP256PrivateKey::from_pkcs8(&creds.signing_key_pkcs8)
+            .expect("a key that can sign");
     }
 }
