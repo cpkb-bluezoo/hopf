@@ -42,6 +42,15 @@ pub struct ParsedCertificate {
     /// malformed extension yields `Some` with an empty list, which permits
     /// nothing.
     pub ext_key_usage: Option<Vec<Bytes>>,
+    /// Whether `basicConstraints` says this is a certificate authority.
+    /// False when the extension is absent or malformed.
+    pub is_ca: bool,
+    /// `pathLenConstraint`: how many intermediate authorities may follow
+    /// this one, when limited.
+    pub path_len: Option<u64>,
+    /// Whether `keyUsage` lets the key sign certificates; true when the
+    /// extension is absent.
+    pub key_cert_sign: bool,
 }
 
 impl ParsedCertificate {
@@ -66,6 +75,8 @@ pub const OID_KP_CLIENT_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x0
 /// `anyExtendedKeyUsage` (2.5.29.37.0) OID content bytes.
 const OID_ANY_EXT_KEY_USAGE: [u8; 4] = [0x55, 0x1d, 0x25, 0x00];
 const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x25];
+const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13];
+const OID_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f];
 
 /// Parse a DER X.509 certificate.
 pub fn parse_certificate(der: &[u8]) -> Option<ParsedCertificate> {
@@ -88,6 +99,9 @@ pub fn parse_certificate(der: &[u8]) -> Option<ParsedCertificate> {
     let (not_before, not_after) = parse_validity(validity)?;
     let mut dns_names = Vec::new();
     let mut ext_key_usage = None;
+    let mut is_ca = false;
+    let mut path_len = None;
+    let mut key_cert_sign = true;
 
     if tbs.peek_tag() == Some(0xa3) {
         let ext_wrapper = tbs.next()?;
@@ -109,6 +123,14 @@ pub fn parse_certificate(der: &[u8]) -> Option<ParsedCertificate> {
                                     .map(parse_ext_key_usage)
                                     .unwrap_or_default(),
                             );
+                        } else if oid == OID_BASIC_CONSTRAINTS {
+                            (is_ca, path_len) = read_tlv_content(extn_value, 0x04)
+                                .and_then(parse_basic_constraints)
+                                .unwrap_or((false, None));
+                        } else if oid == OID_KEY_USAGE {
+                            key_cert_sign = read_tlv_content(extn_value, 0x04)
+                                .and_then(parse_key_cert_sign)
+                                .unwrap_or(false);
                         }
                     }
                 }
@@ -132,7 +154,39 @@ pub fn parse_certificate(der: &[u8]) -> Option<ParsedCertificate> {
         dns_names,
         common_name,
         ext_key_usage,
+        is_ca,
+        path_len,
+        key_cert_sign,
     })
+}
+
+/// `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
+/// pathLenConstraint INTEGER (0..MAX) OPTIONAL }`, as `(cA, pathLen)`.
+/// `None` when malformed.
+fn parse_basic_constraints(ext_value: &[u8]) -> Option<(bool, Option<u64>)> {
+    let mut seq = parse_sequence(ext_value)?;
+    let mut ca = false;
+    if seq.peek_tag() == Some(0x01) {
+        ca = read_tlv_content(seq.next()?, 0x01)?.iter().any(|b| *b != 0);
+    }
+    let mut path_len = None;
+    if seq.peek_tag() == Some(0x02) {
+        let digits = read_tlv_content(seq.next()?, 0x02)?;
+        // Negative, or no digits at all.
+        if digits.first().is_none_or(|b| b & 0x80 != 0) {
+            return None;
+        }
+        path_len = Some(digits.iter().fold(0u64, |n, b| n.saturating_mul(256).saturating_add(u64::from(*b))));
+    }
+    Some((ca, path_len))
+}
+
+/// Whether a `KeyUsage` bit string has `keyCertSign` (bit 5). `None` when
+/// malformed.
+fn parse_key_cert_sign(ext_value: &[u8]) -> Option<bool> {
+    let bits = read_tlv_content(ext_value, 0x03)?;
+    // The first octet counts the unused bits of the last.
+    Some(bits.get(1).is_some_and(|b| b & 0x04 != 0))
 }
 
 /// The OIDs of an `ExtKeyUsageSyntax` (`SEQUENCE OF KeyPurposeId`). A

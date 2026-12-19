@@ -73,6 +73,10 @@ pub enum VerifyError {
     /// being used in (for example a `serverAuth`-only certificate presented
     /// as a client certificate).
     ExtendedKeyUsageMismatch,
+    /// A certificate in the chain issued another without being allowed to:
+    /// it is not a certificate authority, its key may not sign
+    /// certificates, or its path length constraint is exceeded.
+    IssuerNotPermitted,
 }
 
 /// Which side of the connection the verified certificate authenticates.
@@ -96,6 +100,7 @@ impl std::fmt::Display for VerifyError {
             Self::NotYetValid => write!(f, "certificate not yet valid"),
             Self::Expired => write!(f, "certificate expired"),
             Self::HostnameMismatch => write!(f, "hostname mismatch"),
+            Self::IssuerNotPermitted => write!(f, "issuer may not issue certificates"),
             Self::ExtendedKeyUsageMismatch => {
                 write!(f, "certificate extended key usage does not permit this role")
             }
@@ -271,7 +276,7 @@ pub fn verify_chain(
         }))
         .collect();
 
-    build_and_verify_chain(&leaf, &intermediates, &anchors, role)?;
+    build_and_verify_chain(&leaf, &intermediates, &anchors, role, now_secs)?;
     Ok(())
 }
 
@@ -294,69 +299,118 @@ fn check_validity(cert: &ParsedCertificate, now: u64) -> Result<(), VerifyError>
     Ok(())
 }
 
+/// The longest path looked for, in intermediate certificates.
+const MAX_INTERMEDIATES: usize = 8;
+/// The most certificate signatures checked in looking for a path, however
+/// many candidates the peer sends.
+const MAX_SIGNATURE_CHECKS: usize = 64;
+
+/// Find a path from `leaf` to a trust anchor (RFC 5280 section 6, RFC 4158).
+///
+/// A trust anchor is trusted out of band, so nothing but its name and key is
+/// looked at. Every intermediate must be allowed to issue what it issued.
 fn build_and_verify_chain(
     leaf: &ParsedCertificate,
     intermediates: &[ParsedCertificate],
     anchors: &[AnchorRef<'_>],
     role: ChainRole,
+    now: u64,
 ) -> Result<(), VerifyError> {
-    let mut current = leaf;
-    let mut pool: Vec<&ParsedCertificate> = intermediates.iter().collect();
+    let mut search = PathSearch {
+        intermediates,
+        anchors,
+        role,
+        now,
+        used: vec![false; intermediates.len()],
+        checks_left: MAX_SIGNATURE_CHECKS,
+    };
+    search.from(leaf, 0, 0)
+}
 
-    loop {
+struct PathSearch<'a> {
+    intermediates: &'a [ParsedCertificate],
+    anchors: &'a [AnchorRef<'a>],
+    role: ChainRole,
+    now: u64,
+    /// Which intermediates are already in the path being tried.
+    used: Vec<bool>,
+    checks_left: usize,
+}
+
+impl PathSearch<'_> {
+    /// Complete the path above `current`, which has `depth` intermediates up
+    /// to and including itself, `counted` of them not self-issued.
+    fn from(&mut self, current: &ParsedCertificate, depth: usize, counted: u64) -> Result<(), VerifyError> {
+        let anchors = self.anchors;
         if anchors.iter().any(|a| a.full_der == Some(current.der.as_ref())) {
             return Ok(());
         }
-
-        match find_issuer(current, &pool, anchors) {
-            None => return Err(VerifyError::UnknownIssuer),
-            Some(Issuer::Anchor(anchor)) => {
-                if !verify_cert_signature(current, anchor.spki_der) {
-                    return Err(VerifyError::SignatureInvalid);
-                }
+        // What to report if no candidate serves: the first thing that was
+        // wrong with one, in preference to there being none.
+        let mut failure = VerifyError::UnknownIssuer;
+        let mut note = |e: VerifyError| {
+            if failure == VerifyError::UnknownIssuer {
+                failure = e;
+            }
+        };
+        // An anchor ends the path, so those are tried first: the peer may
+        // also offer a certificate of the same name signed by someone else.
+        for anchor in anchors.iter().filter(|a| a.subject_der == current.issuer_der) {
+            if self.signed_by(current, anchor.spki_der) {
                 return Ok(());
             }
-            Some(Issuer::Intermediate(cert)) => {
-                // RFC 5280 section 4.2.1.12: a CA that restricts its
-                // issuance with `extendedKeyUsage` cannot vouch for a
-                // certificate in a role it does not list. Trust anchors are
-                // exempt: they are trusted out of band, not by their fields (and so is an
-                // intermediate the store holds as an anchor).
-                let pinned = anchors.iter().any(|a| a.full_der == Some(cert.der.as_ref()));
-                if !pinned && !cert.permits_ext_key_usage(role.purpose()) {
-                    return Err(VerifyError::ExtendedKeyUsageMismatch);
+            note(VerifyError::SignatureInvalid);
+        }
+        if depth < MAX_INTERMEDIATES {
+            let intermediates = self.intermediates;
+            for (i, cert) in intermediates.iter().enumerate() {
+                if self.used[i] || cert.subject_der != current.issuer_der {
+                    continue;
                 }
-                if !verify_cert_signature(current, &cert.spki_der) {
-                    return Err(VerifyError::SignatureInvalid);
+                if let Err(e) = self.may_issue(cert, counted) {
+                    note(e);
+                    continue;
                 }
-                pool.retain(|c| c.der != cert.der);
-                current = cert;
+                if !self.signed_by(current, &cert.spki_der) {
+                    note(VerifyError::SignatureInvalid);
+                    continue;
+                }
+                self.used[i] = true;
+                let self_issued = cert.subject_der == cert.issuer_der;
+                let found = self.from(cert, depth + 1, counted + u64::from(!self_issued));
+                self.used[i] = false;
+                match found {
+                    Ok(()) => return Ok(()),
+                    Err(e) => note(e),
+                }
             }
         }
+        Err(failure)
     }
-}
 
-enum Issuer<'a> {
-    Intermediate(&'a ParsedCertificate),
-    Anchor(&'a AnchorRef<'a>),
-}
+    /// Whether `cert` may stand above `below` intermediates.
+    fn may_issue(&self, cert: &ParsedCertificate, below: u64) -> Result<(), VerifyError> {
+        // RFC 5280 sections 4.2.1.3 and 4.2.1.9.
+        if !cert.is_ca || !cert.key_cert_sign || cert.path_len.is_some_and(|max| below > max) {
+            return Err(VerifyError::IssuerNotPermitted);
+        }
+        check_validity(cert, self.now)?;
+        // RFC 5280 section 4.2.1.12: a CA that restricts its issuance with
+        // `extendedKeyUsage` cannot vouch for a certificate in a role it
+        // does not list.
+        if !cert.permits_ext_key_usage(self.role.purpose()) {
+            return Err(VerifyError::ExtendedKeyUsageMismatch);
+        }
+        Ok(())
+    }
 
-fn find_issuer<'a>(
-    child: &ParsedCertificate,
-    pool: &[&'a ParsedCertificate],
-    anchors: &'a [AnchorRef<'a>],
-) -> Option<Issuer<'a>> {
-    for cert in pool {
-        if cert.subject_der == child.issuer_der {
-            return Some(Issuer::Intermediate(cert));
-        }
+    fn signed_by(&mut self, cert: &ParsedCertificate, spki_der: &[u8]) -> bool {
+        let Some(left) = self.checks_left.checked_sub(1) else {
+            return false;
+        };
+        self.checks_left = left;
+        verify_cert_signature(cert, spki_der)
     }
-    for anchor in anchors {
-        if anchor.subject_der == child.issuer_der {
-            return Some(Issuer::Anchor(anchor));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -642,5 +696,135 @@ mod tests {
         let (store, chain) = chain_with_ca_usages(vec![]);
         assert_eq!(store.verify_server_chain(&chain, Some("peer.example")), Ok(()));
         assert_eq!(store.verify_client_chain(&chain), Ok(()));
+    }
+
+    // Path building.
+
+    struct Made {
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+        cert: rcgen::Certificate,
+    }
+
+    impl Made {
+        fn der(&self) -> Bytes {
+            Bytes::copy_from_slice(self.cert.der())
+        }
+    }
+
+    fn params(name: &str) -> rcgen::CertificateParams {
+        let mut params = rcgen::CertificateParams::new(vec![name.replace(' ', "-")]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.distinguished_name.push(rcgen::DnType::CommonName, name);
+        params
+    }
+
+    fn ca_params(name: &str) -> rcgen::CertificateParams {
+        let mut params = params(name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+    }
+
+    /// A certificate for `params`, self-signed without an issuer.
+    fn make(params: rcgen::CertificateParams, issuer: Option<&Made>) -> Made {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = match issuer {
+            Some(issuer) => params.clone().signed_by(&key, &issuer.cert, &issuer.key),
+            None => params.clone().self_signed(&key),
+        }
+        .unwrap();
+        Made { params, key, cert }
+    }
+
+    fn verify(root: &Made, chain: &[&Made], name: &str) -> Result<(), VerifyError> {
+        let mut store = TrustStore::new();
+        store.add_anchor(root.der());
+        let chain: Vec<Bytes> = chain.iter().map(|c| c.der()).collect();
+        store.verify_server_chain(&chain, Some(name))
+    }
+
+    /// Only a certificate authority may issue (RFC 5280 section 4.2.1.9):
+    /// the holder of a certificate for one name must not be able to make one
+    /// for another.
+    #[test]
+    fn an_end_entity_certificate_cannot_issue_another() {
+        let root = make(ca_params("root"), None);
+        let holder = make(params("holder.example"), Some(&root));
+        let forged = make(params("victim.example"), Some(&holder));
+        assert!(verify(&root, &[&forged, &holder], "victim.example").is_err());
+
+        // Nor one that says outright that it is not an authority.
+        let mut not_ca = params("holder.example");
+        not_ca.is_ca = rcgen::IsCa::ExplicitNoCa;
+        let holder = make(not_ca, Some(&root));
+        let forged = make(params("victim.example"), Some(&holder));
+        assert!(verify(&root, &[&forged, &holder], "victim.example").is_err());
+    }
+
+    #[test]
+    fn an_authority_whose_key_may_not_sign_certificates_cannot_issue() {
+        let root = make(ca_params("root"), None);
+        let mut restricted = ca_params("restricted");
+        restricted.key_usages = vec![rcgen::KeyUsagePurpose::CrlSign];
+        let restricted = make(restricted, Some(&root));
+        let leaf = make(params("leaf.example"), Some(&restricted));
+        assert!(verify(&root, &[&leaf, &restricted], "leaf.example").is_err());
+    }
+
+    #[test]
+    fn a_path_length_constraint_is_kept() {
+        let root = make(ca_params("root"), None);
+        let mut upper = ca_params("upper");
+        upper.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let upper = make(upper, Some(&root));
+        let lower = make(ca_params("lower"), Some(&upper));
+        let leaf = make(params("leaf.example"), Some(&lower));
+        assert!(verify(&root, &[&leaf, &lower, &upper], "leaf.example").is_err());
+        // What the constraint allows.
+        let direct = make(params("leaf.example"), Some(&upper));
+        assert_eq!(verify(&root, &[&direct, &upper], "leaf.example"), Ok(()));
+    }
+
+    #[test]
+    fn an_intermediate_outside_its_validity_is_rejected() {
+        let root = make(ca_params("root"), None);
+        let mut expired = ca_params("expired");
+        expired.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        expired.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        let expired = make(expired, Some(&root));
+        let leaf = make(params("leaf.example"), Some(&expired));
+        assert!(verify(&root, &[&leaf, &expired], "leaf.example").is_err());
+    }
+
+    /// A server may send a copy of a trusted root signed by an older one. The
+    /// path ends at the trusted root all the same.
+    #[test]
+    fn a_cross_signed_root_does_not_hide_the_trusted_one() {
+        let root = make(ca_params("root"), None);
+        let older = make(ca_params("older"), None);
+        let cross = root.params.clone().signed_by(&root.key, &older.cert, &older.key).unwrap();
+        let cross = Made {
+            params: root.params.clone(),
+            key: rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap(),
+            cert: cross,
+        };
+        let intermediate = make(ca_params("intermediate"), Some(&root));
+        let leaf = make(params("leaf.example"), Some(&intermediate));
+        assert_eq!(verify(&root, &[&leaf, &intermediate, &cross], "leaf.example"), Ok(()));
+        // And the older root still serves those that trust only it.
+        assert_eq!(verify(&older, &[&leaf, &intermediate, &cross], "leaf.example"), Ok(()));
+    }
+
+    /// Two certificates may share a name, as when an authority changes its
+    /// key: each is tried.
+    #[test]
+    fn every_certificate_with_the_issuer_name_is_tried() {
+        let root = make(ca_params("root"), None);
+        let other_root = make(ca_params("other root"), None);
+        let right = make(ca_params("intermediate"), Some(&root));
+        let wrong_key = make(ca_params("intermediate"), Some(&root));
+        let dead_end = make(ca_params("intermediate"), Some(&other_root));
+        let leaf = make(params("leaf.example"), Some(&right));
+        assert_eq!(verify(&root, &[&leaf, &wrong_key, &dead_end, &right], "leaf.example"), Ok(()));
     }
 }

@@ -3250,23 +3250,24 @@ mod tests {
     /// set — every other client config in this crate trusts a
     /// caller-supplied root, so this is the one path that has to work
     /// against a genuine public CA chain. Talks to a well-known, stable
-    /// public resolver; needs real internet access, which is exactly why
-    /// this lives behind this module's own `integration` feature gate
-    /// rather than running in CI.
+    /// public resolver that offers DoQ (not every public resolver does:
+    /// some do not answer on UDP 853 at all). Needs real internet access,
+    /// which is exactly why this lives behind this module's own
+    /// `integration` feature gate rather than running in CI.
     ///
     #[test]
     fn client_config_public_trust_validates_a_real_public_doq_resolver() {
         use crate::config::client_config_public_trust;
 
         let client_cfg = client_config_public_trust(&[b"doq"]).unwrap();
-        let addr: SocketAddr = "1.1.1.1:853".parse().unwrap();
+        let addr: SocketAddr = "94.140.14.14:853".parse().unwrap();
 
         let connected = Arc::new(StdMutex::new(false));
         let connected2 = Arc::clone(&connected);
         let client = connect_quic(QuicConnectConfig::new(
             addr,
             client_cfg,
-            "cloudflare-dns.com",
+            "dns.adguard-dns.com",
             Arc::new(move || {
                 Box::new(ConnectedProbe {
                     connected: Arc::clone(&connected2),
