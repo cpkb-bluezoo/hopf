@@ -413,6 +413,9 @@ pub struct Connection {
     /// When set, pad each built packet (PADDING frames before AEAD) so the
     /// final UDP payload length equals this size — required for Linux UDP GSO.
     gso_pad_to: Option<usize>,
+    /// Size that STREAM and DATAGRAM packets are padded to while a send batch
+    /// is being filled. Other packets keep their own size.
+    batch_pad_to: Option<usize>,
     /// 1-RTT packet keys and their updates, built from the Data space's
     /// secrets when first needed.
     one_rtt: Option<Box<OneRttKeys>>,
@@ -741,6 +744,7 @@ impl Connection {
             pto_ping_pending: [false; 3],
             probe_bypass: false,
             gso_pad_to: None,
+            batch_pad_to: None,
             one_rtt: None,
             key_update_interval: None,
             rx_previous_keys: false,
@@ -922,6 +926,7 @@ impl Connection {
             pto_ping_pending: [false; 3],
             probe_bypass: false,
             gso_pad_to: None,
+            batch_pad_to: None,
             one_rtt: None,
             key_update_interval: None,
             rx_previous_keys: false,
@@ -2967,7 +2972,9 @@ impl Connection {
                         fin: fin && i == last,
                     });
                 }
+                self.gso_pad_to = self.batch_pad_to;
                 let queued = self.queue_packet_behind(SpaceId::Data, payload, headroom, frames, true, true, now);
+                self.gso_pad_to = None;
                 if !queued {
                     // Congestion blocked after size estimate — put data back
                     // on the retransmit queue: its offsets are allocated,
@@ -3028,7 +3035,10 @@ impl Connection {
             writer::datagram(&mut payload, &data);
             // DATAGRAMs are not retransmitted on loss, but one withheld
             // here (amplification limit) has not been sent yet: keep it.
-            if !self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now) {
+            self.gso_pad_to = self.batch_pad_to;
+            let queued = self.queue_packet(SpaceId::Data, payload, Vec::new(), true, true, now);
+            self.gso_pad_to = None;
+            if !queued {
                 self.datagram_tx.push_front(data);
                 break;
             }
@@ -4556,9 +4566,9 @@ self.version,
 
         let max_udp = self.local_tp.max_udp_payload_size as usize;
         let pad_to = self.max_datagram_size().min(max_udp);
-        self.gso_pad_to = Some(pad_to);
+        self.batch_pad_to = Some(pad_to);
         self.flush_pending_packets(now);
-        self.gso_pad_to = None;
+        self.batch_pad_to = None;
 
         let (first_tx, first_data) = self.transmits.pop_front()?;
         let seg = first_data.len();
@@ -5678,6 +5688,29 @@ mod tests {
 
         // Single leftover should not advertise GSO.
         assert!(conn.poll_transmit_gso(now, 16, &mut buf).is_none());
+    }
+
+    /// Batching needs data packets of one size; a control packet queued in
+    /// the same flush keeps its own.
+    #[test]
+    fn poll_transmit_gso_does_not_pad_control_packets() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let id = conn.open_bi().expect("stream");
+        // The peer's stream limit leaves ten bytes to send, then a
+        // STREAM_DATA_BLOCKED to report it.
+        conn.streams.get_mut(&id).unwrap().send.max_data = 10;
+        conn.write_stream(id, &[0xab; 100]).unwrap();
+
+        let mut buf = Vec::new();
+        let tx = conn.poll_transmit_gso(now, 16, &mut buf).expect("gso transmit");
+        assert_eq!(tx.segment_size, Some(1200), "the data packet is padded");
+        assert!(buf.len() < 1300, "STREAM_DATA_BLOCKED padded: {} bytes sent", buf.len());
+
+        // A control packet with no data beside it.
+        conn.pto_ping_pending[space_index(SpaceId::Data)] = true;
+        conn.poll_transmit_gso(now, 16, &mut buf).expect("ping");
+        assert!(buf.len() < 100, "PING padded to {} bytes", buf.len());
     }
 
     #[test]
