@@ -296,19 +296,19 @@
 </tbody>
 </table>
 <p>BBRv3 takes the larger share from a CUBIC flow where the buffer is 1 BDP or more, and two BBRv3 flows have not always reached equal shares after two minutes.</p>
-<p>The <code>quic-interop-runner</code> measurements below have hopf as the server, sending to each peer's client over a simulated 10 Mbit/s link with 15 ms delay each way and a 25-packet queue. <code>goodput</code> transfers 10 MiB alone; <code>crosstraffic</code> transfers 25 MiB against one TCP CUBIC connection. Each figure is the runner's mean of five repetitions, in kbit/s, from one run of each controller at commit <code>7bd1b31</code>. The runner reports throughput only, so queueing delay and fairness rest on the simulator figures above.</p>
+<p>The <code>quic-interop-runner</code> measurements below have hopf as the server, sending to each peer's client over a simulated 10 Mbit/s link with 15 ms delay each way and a 25-packet queue. <code>goodput</code> transfers 10 MiB alone; <code>crosstraffic</code> transfers 25 MiB against one TCP CUBIC connection. Each figure is the runner's mean of five repetitions, in kbit/s, from one run of each controller at commit <code>44ce7a3</code>. The runner reports throughput only, so queueing delay and fairness rest on the simulator figures above.</p>
 <table>
 <thead><tr><th>Peer (client)</th><th>goodput: CUBIC</th><th>goodput: BBRv3</th><th>crosstraffic: CUBIC</th><th>crosstraffic: BBRv3</th></tr></thead>
 <tbody>
-<tr><td>msquic</td><td>9135</td><td>9146</td><td>no result</td><td>5167</td></tr>
-<tr><td>neqo</td><td>9534</td><td>9481</td><td>4414</td><td>5234</td></tr>
-<tr><td>ngtcp2</td><td>9429</td><td>9376</td><td>5696</td><td>4959</td></tr>
-<tr><td>picoquic</td><td>9481</td><td>9430</td><td>4148</td><td>5395</td></tr>
-<tr><td>quic-go</td><td>9531</td><td>9473</td><td>5612</td><td>6033</td></tr>
-<tr><td>quiche</td><td>9356</td><td>9290</td><td>5815</td><td>6364</td></tr>
+<tr><td>msquic</td><td>9278</td><td>9242</td><td>no result</td><td>5809</td></tr>
+<tr><td>neqo</td><td>9562</td><td>9513</td><td>5431</td><td>5061</td></tr>
+<tr><td>ngtcp2</td><td>9434</td><td>9395</td><td>6008</td><td>5280</td></tr>
+<tr><td>picoquic</td><td>9487</td><td>9448</td><td>4182</td><td>4772</td></tr>
+<tr><td>quic-go</td><td>9568</td><td>9485</td><td>6409</td><td>5909</td></tr>
+<tr><td>quiche</td><td>9357</td><td>9303</td><td>5871</td><td>6596</td></tr>
 </tbody>
 </table>
-<p>Alone on the link, the two are within 1% of each other against every peer. Against TCP, neither is consistently ahead. The one missing figure is a CUBIC transfer to msquic whose client abandoned it after 50 s, before the 25 MiB had arrived.</p>
+<p>Alone on the link, the two are within 1% of each other against every peer. Against TCP, neither is consistently ahead. The one missing figure is CUBIC to msquic: the first repetition finished, and in the second the client's 50 s limit ran out before the 25 MiB had arrived.</p>
 <h3 id="write-backpressure">Write backpressure</h3>
 <p>A stream has the same three methods as a TCP connection (see <a href="architecture.html">architecture</a>). <code>write_room()</code> is what may still be queued before 64 KiB is waiting to be sent, or less where the peer's stream or connection flow control, or <code>send_window</code>, allows less; it is 0 once the stream is closing. <code>on_write_ready</code> runs its callback once, on the driver thread, when there is room. <code>send_bytes</code> queues a buffer by reference: its bytes are copied once, into the packet, and encrypted there (where segmentation offload sends several packets at once, the finished packets are also joined into one buffer). <code>StorageExecutor::send_from</code> works on a stream as it does on a connection.</p>
 <pre><code>storage.send_from(endpoint, File::open(path)?, |endpoint, result| match result {
