@@ -44,11 +44,11 @@ impl TestCase {
     pub fn client_supported(self) -> bool {
         !matches!(
             self,
-            Self::ConnectionMigration | Self::Ecn | Self::VersionNegotiation
+            Self::ConnectionMigration | Self::VersionNegotiation
         )
     }
 
     pub fn server_supported(self) -> bool {
-        !matches!(self, Self::KeyUpdate | Self::Ecn | Self::VersionNegotiation)
+        !matches!(self, Self::KeyUpdate | Self::VersionNegotiation)
     }
 }

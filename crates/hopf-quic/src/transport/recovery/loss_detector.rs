@@ -168,6 +168,27 @@ impl LossDetector {
         now: Instant,
         peer_address_validated: bool,
     ) -> AckResult {
+        self.on_ack_received_ecn(path, space, largest_acked, ack_delay, ack_ranges, max_ack_delay, now, peer_address_validated, &mut |_| false)
+    }
+
+    /// [`Self::on_ack_received`], asking `congestion_experienced` whether the
+    /// ACK reports a new CE mark for the packets it newly acknowledges; if so
+    /// that is a congestion event (RFC 9002 section 7.1), entered before they
+    /// can open the window.
+    // RFC 9002 loss-detection inputs; each is an independent per-ACK fact, not a natural bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_ack_received_ecn(
+        &mut self,
+        path: &mut PathRecovery,
+        space: SpaceId,
+        largest_acked: u64,
+        ack_delay: Duration,
+        ack_ranges: &[(u64, u64)],
+        max_ack_delay: Duration,
+        now: Instant,
+        peer_address_validated: bool,
+        congestion_experienced: &mut dyn FnMut(&[SentPacket]) -> bool,
+    ) -> AckResult {
         {
             let sp = self.space_mut(space);
             sp.largest_acked = Some(match sp.largest_acked {
@@ -201,6 +222,13 @@ impl LossDetector {
 
         let newly_lost = self.detect_and_remove_lost(path, space, now);
         self.on_packets_lost(path, &newly_lost, max_ack_delay, now);
+
+        if congestion_experienced(&newly_acked) {
+            let sent = newly_acked.iter().filter(|p| p.path_id == path.id).map(|p| p.time_sent).max();
+            if let Some(sent) = sent {
+                path.congestion.on_congestion_event(sent, now);
+            }
+        }
 
         for acked in &newly_acked {
             if acked.in_flight && acked.path_id == path.id {
@@ -572,6 +600,14 @@ impl LossDetector {
     pub fn detach_from_path(&mut self, space: SpaceId, packet_number: u64) {
         if let Some(packet) = self.space_mut(space).sent.get_mut(&packet_number) {
             packet.path_id = u64::MAX;
+        }
+    }
+
+    /// Record that the packet just sent was marked for congestion
+    /// notification.
+    pub(crate) fn mark_ecn(&mut self, space: SpaceId, packet_number: u64) {
+        if let Some(packet) = self.space_mut(space).sent.get_mut(&packet_number) {
+            packet.ecn_marked = true;
         }
     }
 

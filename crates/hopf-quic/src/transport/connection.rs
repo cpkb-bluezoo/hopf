@@ -22,8 +22,9 @@ use bytes::Bytes;
 use hopf_core::security::SecurityInfo;
 use hopf_core::tls::{HandshakeConfig, Tls13Aead, TrafficSecret};
 
+use crate::transport::ecn::{self, EcnSpace};
 use crate::transport::varint;
-use crate::transport::frame::{parse_all, writer, Frame};
+use crate::transport::frame::{parse_all, writer, EcnCounts, Frame};
 use crate::transport::packet::long_header::{self, TYPE_0RTT, TYPE_HANDSHAKE, TYPE_INITIAL};
 use crate::transport::packet::pn;
 use crate::transport::packet::protection::{KeyPair, PacketKeys, TAG_LEN};
@@ -99,6 +100,9 @@ struct Space {
     received: Vec<(u64, u64)>,
     /// When the largest received packet arrived (for the ACK Delay field).
     largest_received_at: Option<Instant>,
+    /// Received packet numbers no longer tracked: all those up to this.
+    forgotten_up_to: Option<u64>,
+    ecn: EcnSpace,
 }
 
 impl Space {
@@ -116,15 +120,18 @@ impl Space {
             pending_ack: HashSet::new(),
             received: Vec::new(),
             largest_received_at: None,
+            forgotten_up_to: None,
+            ecn: EcnSpace::default(),
         }
     }
 
-    /// Record a received packet number in the ACK ranges.
-    fn note_received(&mut self, pn: u64) {
+    /// Record a received packet number in the ACK ranges. Whether it is one
+    /// not seen before.
+    fn note_received(&mut self, pn: u64) -> bool {
         let r = &mut self.received;
         let pos = r.partition_point(|&(_, high)| high < pn);
         if pos < r.len() && r[pos].0 <= pn {
-            return; // already tracked
+            return false; // already tracked
         }
         let joins_prev = pos > 0 && r[pos - 1].1 + 1 == pn;
         let joins_next = pos < r.len() && r[pos].0 == pn + 1;
@@ -137,11 +144,13 @@ impl Space {
             (false, true) => r[pos].0 = pn,
             (false, false) => r.insert(pos, (pn, pn)),
         }
+        self.forgotten_up_to.is_none_or(|floor| pn > floor)
     }
 
     /// Stop tracking received packets at or below `largest` (RFC 9000
     /// section 13.2.4): the peer has acknowledged an ACK that covered them.
     fn forget_received_up_to(&mut self, largest: u64) {
+        self.forgotten_up_to = self.forgotten_up_to.max(Some(largest));
         self.received.retain(|&(_, high)| high > largest);
         if let Some(first) = self.received.first_mut() {
             if first.0 <= largest {
@@ -382,6 +391,8 @@ pub struct Connection {
     mtu_discovery: bool,
     /// The packet being queued is a path MTU probe.
     tx_mtu_probe: bool,
+    /// ECN bits of the datagram being processed.
+    rx_ecn: Option<u8>,
     /// Peer's max_datagram_frame_size (0 = unsupported).
     peer_max_datagram: u64,
     /// RFC 9002 loss recovery / congestion control.
@@ -621,6 +632,7 @@ impl Connection {
             path: Path::new(0, remote, MAX_DATAGRAM_SIZE, congestion),
             mtu_discovery: true,
             tx_mtu_probe: false,
+            rx_ecn: None,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -790,6 +802,7 @@ impl Connection {
             path: Path::new(0, remote, MAX_DATAGRAM_SIZE, congestion),
             mtu_discovery: true,
             tx_mtu_probe: false,
+            rx_ecn: None,
             previous_path: None,
             next_path_id: 1,
             largest_non_probing: None,
@@ -1121,6 +1134,8 @@ impl Connection {
                     self.requeue_lost_packet(space, &lost);
                 }
             } else if let Some(probe) = result.probe_space {
+                // Marked packets may be what is not getting through.
+                self.path.ecn.on_timeout();
                 if probe == SpaceId::Data {
                     // Large packets may be what is not getting through.
                     let old = self.path.mtu.current();
@@ -1220,7 +1235,7 @@ impl Connection {
     /// connection IDs the endpoint issued at this connection's request.
     pub fn handle_event(&mut self, now: Instant, ev: ConnectionEvent) {
         match ev {
-            ConnectionEvent::Datagram { datagram, remote } => self.handle_datagram_from(now, remote, &datagram),
+            ConnectionEvent::Datagram { datagram, remote, ecn } => self.handle_datagram_ecn(now, remote, ecn, &datagram),
             ConnectionEvent::NewTokens(tokens) => {
                 self.pending_new_tokens = tokens;
                 self.flush_pending_packets(now);
@@ -1306,7 +1321,7 @@ impl Connection {
         }
         let fallback = (self.path.remote, self.rem_cid.clone());
         self.path.remote = target;
-        self.path.reset_mtu();
+        self.path.forget_capabilities();
         self.rem_cid = pa.cid;
         self.short_cid_len = self.rem_cid.len();
         self.probe = Some(PathProbe {
@@ -1353,6 +1368,7 @@ impl Connection {
             std::mem::swap(&mut path.recovery, &mut self.path.recovery);
             std::mem::swap(&mut path.pacer, &mut self.path.pacer);
             std::mem::swap(&mut path.mtu, &mut self.path.mtu);
+            std::mem::swap(&mut path.ecn, &mut self.path.ecn);
         }
         let previous = std::mem::replace(&mut self.path, path);
         let rem_cid = self.rem_cid.clone();
@@ -1398,6 +1414,7 @@ impl Connection {
             std::mem::swap(&mut previous.path.recovery, &mut self.path.recovery);
             std::mem::swap(&mut previous.path.pacer, &mut self.path.pacer);
             std::mem::swap(&mut previous.path.mtu, &mut self.path.mtu);
+            std::mem::swap(&mut previous.path.ecn, &mut self.path.ecn);
         } else {
             let in_flight = self.loss.bytes_in_flight_on(previous.path.recovery.id());
             previous.path.recovery.congestion_mut().restore_bytes_in_flight(in_flight);
@@ -1506,7 +1523,7 @@ impl Connection {
         }
         if let Some((remote, cid)) = self.probe.take().and_then(|p| p.fallback) {
             self.path.remote = remote;
-            self.path.reset_mtu();
+            self.path.forget_capabilities();
             self.rem_cid = cid;
             self.short_cid_len = self.rem_cid.len();
         }
@@ -1517,6 +1534,22 @@ impl Connection {
     /// less.
     fn probe_pad_to(&self) -> usize {
         self.path.amplification_budget().min(MIN_INITIAL_DATAGRAM_SIZE)
+    }
+
+    /// [`Self::handle_datagram_from`], with the ECN bits of the IP header
+    /// the datagram arrived in.
+    pub fn handle_datagram_ecn(&mut self, now: Instant, remote: SocketAddr, ecn: Option<u8>, data: &[u8]) {
+        self.rx_ecn = ecn;
+        self.handle_datagram_from(now, remote, data);
+        self.rx_ecn = None;
+    }
+
+    /// [`Self::handle_packet`] for a datagram that arrived with these ECN
+    /// bits.
+    pub(crate) fn handle_packet_ecn(&mut self, now: Instant, ecn: Option<u8>, data: &[u8]) {
+        self.rx_ecn = ecn;
+        self.handle_packet(now, data);
+        self.rx_ecn = None;
     }
 
     /// Receive a decrypted-path datagram (may contain coalesced packets).
@@ -1857,12 +1890,18 @@ impl Connection {
     /// packet from a 1-RTT one, which share `SpaceId::Data`.
     fn on_decrypted(&mut self, space: SpaceId, zero_rtt: bool, pn: u64, payload: &[u8], now: Instant) {
         {
+            let rx_ecn = self.rx_ecn;
             let sp = self.space_mut(space);
             if sp.largest_received.is_none_or(|l| pn > l) {
                 sp.largest_received = Some(pn);
                 sp.largest_received_at = Some(now);
             }
-            sp.note_received(pn);
+            // RFC 9000 section 13.4.1: each packet is counted once.
+            if sp.note_received(pn) {
+                if let Some(codepoint) = rx_ecn {
+                    ecn::count(&mut sp.ecn.received, codepoint);
+                }
+            }
         }
         // RFC 9000 section 12.4: a malformed frame, or a type this
         // endpoint does not know, is a FRAME_ENCODING_ERROR.
@@ -1913,6 +1952,7 @@ impl Connection {
                 largest,
                 delay,
                 ranges,
+                ecn: counts,
             } => {
                 {
                     let sp = self.space_mut(space);
@@ -1926,7 +1966,10 @@ impl Connection {
                 let ack_delay = Duration::from_micros(delay.saturating_mul(1 << exponent));
                 let peer_validated = self.peer_address_validated();
                 let max_ack_delay = self.peer_max_ack_delay();
-                let result = self.loss.on_ack_received(
+                let index = space_index(space);
+                let ecn_space = &mut self.spaces[index].ecn;
+                let ecn_path = &mut self.path.ecn;
+                let result = self.loss.on_ack_received_ecn(
                     &mut self.path.recovery,
                     space,
                     largest,
@@ -1935,6 +1978,10 @@ impl Connection {
                     max_ack_delay,
                     now,
                     peer_validated,
+                    &mut |acked| {
+                        let marked = acked.iter().filter(|p| p.ecn_marked).count() as u64;
+                        ecn_path.on_ack(ecn_space, largest, counts, marked)
+                    },
                 );
                 self.note_mtu_fates(&result.newly_acked, &result.newly_lost);
                 for lost in result.newly_lost {
@@ -2443,7 +2490,12 @@ impl Connection {
             .map_or(0, |t| now.saturating_duration_since(t).as_micros() as u64);
         let delay = delay_us >> self.local_tp.ack_delay_exponent.min(20);
         let mut payload = Vec::new();
-        writer::ack(&mut payload, delay, &ranges);
+        let counts = self.space(space).ecn.received;
+        if counts == EcnCounts::default() {
+            writer::ack(&mut payload, delay, &ranges);
+        } else {
+            writer::ack_ecn(&mut payload, delay, &ranges, &counts);
+        }
         // ACK-only: not ack-eliciting, not in flight. The marker lets an
         // acknowledgement of this packet prune the ranges it reported.
         if !self.queue_packet(space, payload, vec![RecoverableFrame::Ack { largest }], false, false, now) {
@@ -3214,6 +3266,10 @@ impl Connection {
                 largest_lost = largest_lost.max(Some(packet.sent_bytes));
             }
         }
+        let marked_lost = lost.iter().filter(|p| p.path_id == id && p.ecn_marked).count() as u64;
+        if marked_lost > 0 {
+            self.path.ecn.on_marked_lost(marked_lost);
+        }
         let old = self.path.mtu.current();
         if let Some(size) = self.path.mtu.on_packets(largest_acked, largest_lost) {
             self.datagram_size_changed(old, size);
@@ -3475,6 +3531,12 @@ self.version,
         if self.tx_mtu_probe {
             self.loss.mark_mtu_probe(space, pn);
         }
+        let mark = on_path && self.path.ecn.marking();
+        if mark {
+            self.loss.mark_ecn(space, pn);
+            self.space_mut(space).ecn.marked_sent += 1;
+            self.path.ecn.on_marked_sent();
+        }
 
         if self.qlog_enabled() {
             let long_header = space != SpaceId::Data || use_0rtt;
@@ -3495,7 +3557,7 @@ self.version,
         let destination = self.tx_destination.unwrap_or(self.path.remote);
         let tx = Transmit {
             destination,
-            ecn: None,
+            ecn: mark.then_some(ecn::ECT0),
             size: packet.len(),
             segment_size: None,
             src_ip: None,
@@ -4147,7 +4209,7 @@ self.version,
 
     #[cfg(test)]
     pub(crate) fn path_mtu_reset_for_tests(&mut self) {
-        self.path.reset_mtu();
+        self.path.forget_capabilities();
     }
 
     /// The current path's congestion window.
@@ -4214,7 +4276,7 @@ self.version,
         let max_gso = if seg > size_limit { 1 } else { max_gso };
         let alone = max_gso == 1
             || self.transmits.front().is_none_or(|(next_tx, next)| {
-                next_tx.destination != first_tx.destination || next.len() > seg
+                next_tx.destination != first_tx.destination || next_tx.ecn != first_tx.ecn || next.len() > seg
             });
         if alone {
             *buf = first_data;
@@ -4228,7 +4290,7 @@ self.version,
             let Some((next_tx, next_data)) = self.transmits.front() else {
                 break;
             };
-            if next_tx.destination != first_tx.destination {
+            if next_tx.destination != first_tx.destination || next_tx.ecn != first_tx.ecn {
                 break;
             }
             let next_len = next_data.len();
@@ -4905,7 +4967,7 @@ mod tests {
         drain_frames(&mut server, now);
         server.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)], ecn: None },
             now + Duration::from_millis(20),
         );
         assert_eq!(grants(&drain_frames(&mut server, now)), 1, "not sent again");
@@ -4942,7 +5004,7 @@ mod tests {
         drain_frames(&mut server, now);
         server.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(fin_pn, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(fin_pn, largest)], ecn: None },
             now + Duration::from_millis(20),
         );
         let again = drain_frames(&mut server, now);
@@ -4985,6 +5047,7 @@ mod tests {
                 largest: 3,
                 delay: 0,
                 ranges: vec![(3, 3)],
+                ecn: None,
             },
             now + Duration::from_millis(10),
         );
@@ -5017,7 +5080,7 @@ mod tests {
         assert_eq!(drain_frames(&mut conn, now).len(), 3);
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest: 3, delay: 0, ranges: vec![(3, 3)] },
+            Frame::Ack { largest: 3, delay: 0, ranges: vec![(3, 3)], ecn: None },
             now + Duration::from_millis(10),
         );
         let again = drain_frames(&mut conn, now + Duration::from_millis(10));
@@ -5395,7 +5458,7 @@ mod tests {
         let before = conn.path.recovery.congestion().congestion_window();
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)] },
+            Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)], ecn: None },
             now + Duration::from_millis(20),
         );
         let after = conn.path.recovery.congestion().congestion_window();
@@ -5415,7 +5478,7 @@ mod tests {
         let before = conn.path.recovery.congestion().congestion_window();
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)] },
+            Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)], ecn: None },
             now + Duration::from_millis(20),
         );
         assert!(conn.path.recovery.congestion().congestion_window() > before);
@@ -5788,7 +5851,7 @@ mod tests {
         drain_frames(&mut conn, now);
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)], ecn: None },
             now + Duration::from_millis(20),
         );
         assert!(largest >= blocked_pn + 3);
@@ -5807,7 +5870,7 @@ mod tests {
         drain_frames(&mut conn, now);
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)], ecn: None },
             now + Duration::from_millis(40),
         );
         assert!(largest >= newer + 3);
@@ -6044,7 +6107,7 @@ mod tests {
         drain_frames(&mut conn, now);
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)], ecn: None },
             now + Duration::from_millis(20),
         );
         assert_eq!(stream_limits_sent(&mut conn, id, now), vec![8192], "sent again after loss");
@@ -6577,7 +6640,7 @@ mod tests {
         let largest = conn.space(SpaceId::Data).next_pn.saturating_sub(1);
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(0, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(0, largest)], ecn: None },
             now + Duration::from_millis(20),
         );
     }
@@ -6675,7 +6738,7 @@ mod tests {
         drain_frames(&mut conn, now);
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] },
+            Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)], ecn: None },
             now + Duration::from_millis(20),
         );
         let again = drain_frames(&mut conn, now);
@@ -6750,13 +6813,13 @@ mod tests {
         // data packet is not declared lost by this acknowledgement.)
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest: ping_pn, delay: 0, ranges: vec![(ping_pn, ping_pn)] },
+            Frame::Ack { largest: ping_pn, delay: 0, ranges: vec![(ping_pn, ping_pn)], ecn: None },
             now + Duration::from_millis(20),
         );
         assert!(conn.streams.contains_key(&id), "released with data in flight");
         conn.handle_frame(
             SpaceId::Data,
-            Frame::Ack { largest: ping_pn, delay: 0, ranges: vec![(data_pn, ping_pn)] },
+            Frame::Ack { largest: ping_pn, delay: 0, ranges: vec![(data_pn, ping_pn)], ecn: None },
             now + Duration::from_millis(21),
         );
         assert!(!conn.streams.contains_key(&id), "not released after the ack");
@@ -6835,12 +6898,12 @@ mod tests {
         let id = conn.open_bi().expect("stream");
         conn.write_stream(id, b"one").unwrap();
         drain_frames(&mut conn, now);
-        conn.handle_frame(SpaceId::Data, Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)] }, now + Duration::from_millis(100));
+        conn.handle_frame(SpaceId::Data, Frame::Ack { largest: 0, delay: 0, ranges: vec![(0, 0)], ecn: None }, now + Duration::from_millis(100));
         let t1 = now + Duration::from_millis(100);
         conn.write_stream(id, b"two").unwrap();
         drain_frames(&mut conn, t1);
         // A delay field of 1000: 32 ms at exponent 5, 8 ms at exponent 3.
-        conn.handle_frame(SpaceId::Data, Frame::Ack { largest: 1, delay: 1000, ranges: vec![(1, 1)] }, t1 + Duration::from_millis(200));
+        conn.handle_frame(SpaceId::Data, Frame::Ack { largest: 1, delay: 1000, ranges: vec![(1, 1)], ecn: None }, t1 + Duration::from_millis(200));
         assert_eq!(conn.path.recovery.rtt().smoothed_rtt(), Duration::from_millis(108), "latest 200 ms less a 32 ms ack delay, smoothed from 100 ms");
     }
 
@@ -6988,7 +7051,7 @@ mod tests {
         let out = drain_frames(&mut conn, now);
         assert!(out.iter().any(|(ty, fr)| *ty == Some(TYPE_HANDSHAKE) && fr.iter().any(|f| matches!(f, Frame::Ack { largest: 7, .. }))), "{out:?}");
 
-        conn.handle_frame(SpaceId::Data, Frame::Ack { largest: done_pn, delay: 0, ranges: vec![(done_pn, done_pn)] }, now + Duration::from_millis(20));
+        conn.handle_frame(SpaceId::Data, Frame::Ack { largest: done_pn, delay: 0, ranges: vec![(done_pn, done_pn)], ecn: None }, now + Duration::from_millis(20));
         assert!(conn.spaces[1].secrets.is_none(), "Handshake keys kept after HANDSHAKE_DONE was acknowledged");
         assert!(conn.spaces[0].secrets.is_none(), "Initial keys kept after the handshake");
     }
@@ -7233,7 +7296,7 @@ mod tests {
         }
         let largest = conn.space(SpaceId::Data).next_pn - 1;
         drain_frames(&mut conn, now);
-        conn.handle_frame(SpaceId::Data, Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)] }, now + Duration::from_millis(20));
+        conn.handle_frame(SpaceId::Data, Frame::Ack { largest, delay: 0, ranges: vec![(largest, largest)], ecn: None }, now + Duration::from_millis(20));
         let again = new_cids_sent(&drain_frames(&mut conn, now));
         assert_eq!(again, expected, "lost NEW_CONNECTION_ID frames not sent again");
     }
@@ -7313,6 +7376,159 @@ mod tests {
         conn.handshake_done = true;
         drain_to(&mut conn, now);
         conn
+    }
+
+    const ECT0: u8 = 0b10;
+    const ECT1: u8 = 0b01;
+    const CE: u8 = 0b11;
+
+    /// The codepoints of everything `conn` sends.
+    fn drain_marks(conn: &mut Connection, now: Instant) -> Vec<Option<u8>> {
+        let mut buf = Vec::new();
+        std::iter::from_fn(|| conn.poll_transmit(now, &mut buf).map(|tx| tx.ecn)).collect()
+    }
+
+    /// A server that marks, as `established_server` leaves it.
+    fn ecn_server(now: Instant) -> Connection {
+        let mut conn = established_server(now);
+        conn.peer_max_datagram = 65535;
+        conn.local_tp.max_datagram_frame_size = Some(65535);
+        conn
+    }
+
+    /// Send one DATAGRAM frame and return its packet number and codepoint.
+    fn send_one(conn: &mut Connection, now: Instant) -> (u64, Option<u8>) {
+        let pn = conn.spaces[2].next_pn;
+        conn.send_datagram(Bytes::from_static(b"x")).unwrap();
+        conn.flush_pending_packets(now);
+        let marks = drain_marks(conn, now);
+        assert_eq!(marks.len(), 1);
+        (pn, marks[0])
+    }
+
+    /// Acknowledge `ranges` to `conn`, with ECN counts if given.
+    fn peer_ack(conn: &mut Connection, now: Instant, pn: u64, ranges: &[(u64, u64)], counts: Option<(u64, u64, u64)>) {
+        let mut payload = Vec::new();
+        writer::ack(&mut payload, 0, ranges);
+        if let Some((ect0, ect1, ce)) = counts {
+            payload[0] = 0x03;
+            for count in [ect0, ect1, ce] {
+                crate::transport::varint::encode(count, &mut payload);
+            }
+        }
+        let packet = peer_1rtt_packet(conn, pn, &payload, 60);
+        let from = conn.remote_address();
+        conn.handle_datagram_from(now, from, &packet);
+    }
+
+    #[test]
+    fn outgoing_packets_are_marked_ect0() {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let now = Instant::now();
+        let mut conn = ecn_server(now);
+        assert_eq!(send_one(&mut conn, now).1, Some(ECT0));
+    }
+
+    /// RFC 9000 section 13.4.1: each packet is counted once, by codepoint.
+    #[test]
+    fn received_codepoints_are_reported_in_ack_ecn() {
+        let now = Instant::now();
+        let mut conn = ecn_server(now);
+        let from = conn.remote_address();
+        for (pn, mark) in [(1, ECT0), (2, ECT0), (3, ECT1), (4, CE), (4, CE)] {
+            let packet = peer_1rtt_packet(&conn, pn, &ping_frame(), 60);
+            conn.handle_datagram_ecn(now, from, Some(mark), &packet);
+        }
+        let counts = drain_to(&mut conn, now)
+            .iter()
+            .flat_map(|(_, _, frames)| frames.iter())
+            .filter_map(|f| match f {
+                Frame::Ack { ecn, .. } => Some(*ecn),
+                _ => None,
+            })
+            .next_back()
+            .expect("an ACK");
+        let counts = counts.expect("ECN counts");
+        assert_eq!((counts.ect0, counts.ect1, counts.ce), (2, 1, 1));
+    }
+
+    /// Marking goes on for as long as the counts account for what was sent,
+    /// past the packets used to test the path (RFC 9000 appendix A.4).
+    #[test]
+    fn a_path_that_reports_counts_stays_marked() {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let now = Instant::now();
+        let mut conn = ecn_server(now);
+        let mut acked = 0;
+        for i in 1..=30 {
+            let (pn, mark) = send_one(&mut conn, now);
+            assert_eq!(mark, Some(ECT0), "packet {i}");
+            acked += 1;
+            peer_ack(&mut conn, now, i, &[(pn, pn)], Some((acked, 0, 0)));
+            drain_marks(&mut conn, now);
+        }
+    }
+
+    /// RFC 9000 section 13.4.2: counts that do not add up end marking.
+    #[test]
+    fn inconsistent_counts_end_marking() {
+        for (what, counts) in [
+            ("no counts", None),
+            ("too few", Some((0, 0, 0))),
+            ("remarked to ECT(1)", Some((0, 1, 0))),
+            ("more than were sent", Some((1000, 0, 0))),
+        ] {
+            let now = Instant::now();
+            let mut conn = ecn_server(now);
+            let (pn, _) = send_one(&mut conn, now);
+            peer_ack(&mut conn, now, 1, &[(pn, pn)], counts);
+            drain_marks(&mut conn, now);
+            assert_eq!(send_one(&mut conn, now).1, None, "{what}");
+        }
+    }
+
+    /// A path that drops marked packets must not stop the connection.
+    #[test]
+    fn a_path_that_loses_every_marked_packet_is_no_longer_marked() {
+        let now = Instant::now();
+        let mut conn = ecn_server(now);
+        conn.datagram_tx.push_back(Bytes::from_static(b"x"));
+        conn.flush_pending_packets(now);
+        let mut later = now;
+        for _ in 0..4 {
+            later += Duration::from_secs(5);
+            drain_marks(&mut conn, later);
+            conn.handle_timeout(later);
+        }
+        drain_marks(&mut conn, later);
+        assert_eq!(send_one(&mut conn, later).1, None);
+    }
+
+    /// RFC 9002 section 7.1: a new CE mark is a congestion event.
+    #[test]
+    fn a_new_ce_mark_reduces_the_window() {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let now = Instant::now();
+        let mut conn = ecn_server(now);
+        let (first, _) = send_one(&mut conn, now);
+        peer_ack(&mut conn, now, 1, &[(first, first)], Some((1, 0, 0)));
+        drain_marks(&mut conn, now);
+        let before = conn.congestion_window_for_tests();
+        let (second, _) = send_one(&mut conn, now);
+        peer_ack(&mut conn, now, 2, &[(second, second)], Some((1, 0, 1)));
+        let after = conn.congestion_window_for_tests();
+        assert!(after < before, "{after} not below {before}");
+        // The same count again is not another mark.
+        drain_marks(&mut conn, now);
+        let (third, _) = send_one(&mut conn, now);
+        peer_ack(&mut conn, now, 3, &[(third, third)], Some((2, 0, 1)));
+        assert!(conn.congestion_window_for_tests() >= after);
     }
 
     /// RFC 9000 section 9.3: a 1-RTT packet from a new address starts path

@@ -81,6 +81,8 @@ pub enum Frame {
         delay: u64,
         /// Ranges.
         ranges: Vec<(u64, u64)>,
+        /// The ECN counts of an ACK_ECN frame (type 0x03).
+        ecn: Option<EcnCounts>,
     },
     /// CRYPTO.
     Crypto {
@@ -211,6 +213,17 @@ pub enum Frame {
     },
 }
 
+/// The counts an ACK_ECN frame reports (RFC 9000 section 19.3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EcnCounts {
+    /// Packets received marked ECT(0).
+    pub ect0: u64,
+    /// Packets received marked ECT(1).
+    pub ect1: u64,
+    /// Packets received marked CE.
+    pub ce: u64,
+}
+
 fn parse_ack(buf: &mut &[u8], with_ecn: bool) -> Result<Frame, ()> {
     let largest = varint::decode(buf).ok_or(())?;
     let delay = varint::decode(buf).ok_or(())?;
@@ -227,15 +240,20 @@ fn parse_ack(buf: &mut &[u8], with_ecn: bool) -> Result<Frame, ()> {
         low = high.checked_sub(range_len).ok_or(())?;
         ranges.push((low, high));
     }
-    if with_ecn {
-        let _ = varint::decode(buf).ok_or(())?;
-        let _ = varint::decode(buf).ok_or(())?;
-        let _ = varint::decode(buf).ok_or(())?;
-    }
+    let ecn = if with_ecn {
+        Some(EcnCounts {
+            ect0: varint::decode(buf).ok_or(())?,
+            ect1: varint::decode(buf).ok_or(())?,
+            ce: varint::decode(buf).ok_or(())?,
+        })
+    } else {
+        None
+    };
     Ok(Frame::Ack {
         largest,
         delay,
         ranges,
+        ecn,
     })
 }
 
@@ -490,7 +508,7 @@ mod tests {
         let mut buf = Vec::new();
         writer::ack(&mut buf, 5, &[(7, 7), (4, 5), (1, 2)]);
         let frames = parse_all(&buf).unwrap();
-        assert!(matches!(&frames[0], Frame::Ack { largest: 7, delay: 5, ranges } if *ranges == vec![(7, 7), (4, 5), (1, 2)]));
+        assert!(matches!(&frames[0], Frame::Ack { largest: 7, delay: 5, ranges, ecn: None } if *ranges == vec![(7, 7), (4, 5), (1, 2)]));
         let mut buf = Vec::new();
         writer::ack(&mut buf, 0, &[(10, 12)]);
         let frames = parse_all(&buf).unwrap();

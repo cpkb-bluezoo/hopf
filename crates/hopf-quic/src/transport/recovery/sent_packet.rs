@@ -127,6 +127,8 @@ pub struct SentPacket {
     /// A path MTU probe, whose loss is not a sign of congestion (RFC 9000
     /// section 14.4).
     pub mtu_probe: bool,
+    /// Sent marked ECT(0).
+    pub ecn_marked: bool,
 }
 
 impl SentPacket {
@@ -148,6 +150,7 @@ impl SentPacket {
             frames,
             path_id: 0,
             mtu_probe: false,
+            ecn_marked: false,
         }
     }
 }

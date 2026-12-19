@@ -274,6 +274,8 @@ pub enum ConnectionEvent {
         datagram: Bytes,
         /// Source address.
         remote: SocketAddr,
+        /// The ECN bits of the IP header it arrived in, if any were set.
+        ecn: Option<u8>,
     },
     /// Connection IDs the endpoint issued for this connection, each with its
     /// stateless reset token (RFC 9000 section 5.1.1), answering
@@ -317,6 +319,8 @@ pub struct Incoming {
     pub(crate) version: crate::transport::version::QuicVersion,
     /// Raw Initial packet bytes (for accept).
     pub(crate) packet: Bytes,
+    /// ECN bits of the datagram that carried it.
+    pub(crate) ecn: Option<u8>,
     /// Whether the address was already validated (Retry/NEW_TOKEN).
     pub address_validated: bool,
     /// When set, accept must use this as the server's local CID (Retry SCID).

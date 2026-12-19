@@ -6,6 +6,7 @@
 
 pub mod cid;
 pub mod connection;
+pub(crate) mod ecn;
 pub mod endpoint;
 pub mod frame;
 pub(crate) mod mtu;

@@ -2,6 +2,7 @@
 
 //! QUIC frame encode helpers.
 
+use super::parser::EcnCounts;
 use crate::transport::frame::parser::ty;
 use crate::transport::types::{ConnectionId, StreamId};
 use crate::transport::varint;
@@ -55,6 +56,18 @@ pub fn ack(out: &mut Vec<u8>, delay: u64, ranges: &[(u64, u64)]) {
         varint::encode(high - low, out);
         prev_low = low;
     }
+}
+
+/// Encode an ACK_ECN: [`ack`] followed by the three counts (RFC 9000
+/// section 19.3.2).
+pub(crate) fn ack_ecn(out: &mut Vec<u8>, delay: u64, ranges: &[(u64, u64)], counts: &EcnCounts) {
+    let start = out.len();
+    ack(out, delay, ranges);
+    // The type is a one-octet varint: 0x02 for ACK, 0x03 for ACK_ECN.
+    out[start] |= 0x01;
+    varint::encode(counts.ect0, out);
+    varint::encode(counts.ect1, out);
+    varint::encode(counts.ce, out);
 }
 
 /// Encode HANDSHAKE_DONE.

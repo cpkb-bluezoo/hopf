@@ -5,4 +5,4 @@
 pub mod parser;
 pub mod writer;
 
-pub use parser::{parse_all, Frame};
+pub use parser::{parse_all, EcnCounts, Frame};

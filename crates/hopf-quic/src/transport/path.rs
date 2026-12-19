@@ -6,6 +6,7 @@
 
 use std::net::SocketAddr;
 
+use crate::transport::ecn::EcnPath;
 use crate::transport::mtu::{Mtu, BASE_DATAGRAM_SIZE};
 use crate::transport::recovery::{CongestionAlgorithm, CongestionController, Pacer, PathRecovery};
 use crate::transport::types::ConnectionId;
@@ -21,6 +22,8 @@ pub(crate) struct Path {
     pub(crate) pacer: Pacer,
     /// How large a datagram the path is known to carry.
     pub(crate) mtu: Mtu,
+    /// Whether packets on the path are marked for congestion notification.
+    pub(crate) ecn: EcnPath,
     /// The peer is known to receive at this address (RFC 9000 section 8.1).
     /// Only a server ever has a path for which this is `false`.
     pub(crate) validated: bool,
@@ -41,6 +44,7 @@ impl Path {
             recovery: PathRecovery::new(id, max_datagram_size, congestion),
             pacer: Pacer::new(max_datagram_size, CongestionController::initial_window(max_datagram_size)),
             mtu: Mtu::new(),
+            ecn: EcnPath::new(),
             validated: true,
             unvalidated_bytes_received: 0,
             unvalidated_bytes_sent: 0,
@@ -55,8 +59,10 @@ impl Path {
         self.pacer.set_max_datagram_size(size);
     }
 
-    /// Forget what is known about the path's MTU: its address changed.
-    pub(crate) fn reset_mtu(&mut self) {
+    /// Forget what is known about the path's MTU and ECN support: its
+    /// address changed.
+    pub(crate) fn forget_capabilities(&mut self) {
+        self.ecn = EcnPath::new();
         self.mtu = Mtu::new();
         self.set_datagram_size(BASE_DATAGRAM_SIZE);
     }

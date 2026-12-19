@@ -301,7 +301,7 @@ impl Endpoint {
         _now: Instant,
         remote: SocketAddr,
         _local: Option<std::net::IpAddr>,
-        _ecn: Option<u8>,
+        ecn: Option<u8>,
         data: Bytes,
         send_buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
@@ -324,14 +324,14 @@ impl Endpoint {
                 let handle = self.cids.get(&parsed.dst_cid)?;
                 return Some(DatagramEvent::ConnectionEvent(
                     handle,
-                    ConnectionEvent::Datagram { datagram: data, remote },
+                    ConnectionEvent::Datagram { datagram: data, remote, ecn },
                 ));
             }
             let prefix = long_header::parse_prefix(&data)?;
             if let Some(handle) = self.cids.get(&prefix.dst_cid) {
                 return Some(DatagramEvent::ConnectionEvent(
                     handle,
-                    ConnectionEvent::Datagram { datagram: data, remote },
+                    ConnectionEvent::Datagram { datagram: data, remote, ecn },
                 ));
             }
             if prefix.packet_type == TYPE_INITIAL {
@@ -356,6 +356,7 @@ impl Endpoint {
                     orig_dst_cid,
                     version: prefix.version,
                     packet: data,
+                    ecn,
                     address_validated,
                     retry_local_cid,
                 }));
@@ -368,7 +369,7 @@ impl Endpoint {
             if let Some(handle) = self.cids.get(&cid) {
                 return Some(DatagramEvent::ConnectionEvent(
                     handle,
-                    ConnectionEvent::Datagram { datagram: data, remote },
+                    ConnectionEvent::Datagram { datagram: data, remote, ecn },
                 ));
             }
         }
@@ -394,7 +395,7 @@ impl Endpoint {
             // A Version Negotiation packet: only ever for one of our own
             // outbound connections, demultiplexed on its DCID (our SCID).
             let handle = self.cids.get(&ConnectionId::from_slice(dcid))?;
-            return Some(DatagramEvent::ConnectionEvent(handle, ConnectionEvent::Datagram { datagram: data.clone(), remote }));
+            return Some(DatagramEvent::ConnectionEvent(handle, ConnectionEvent::Datagram { datagram: data.clone(), remote, ecn: None }));
         }
         let server = self.server.as_ref()?;
         if data.len() < vn::MIN_INITIAL_DATAGRAM_LEN
@@ -533,7 +534,7 @@ impl Endpoint {
             self.cids.insert(incoming.dst_cid.clone(), handle);
         }
         conn.set_path_mtu_discovery(server.path_mtu_discovery);
-        conn.handle_packet(now, &incoming.packet);
+        conn.handle_packet_ecn(now, incoming.ecn, &incoming.packet);
         Ok((handle, conn))
     }
 
@@ -807,6 +808,7 @@ mod tests {
             orig_dst_cid: ConnectionId::from_slice(&[7u8; 8]),
             version: QuicVersion::V1,
             packet: Bytes::new(),
+            ecn: None,
             address_validated: validated,
             retry_local_cid,
         }
@@ -1327,6 +1329,82 @@ mod tests {
         link.client.path_mtu_reset_for_tests();
         link.run(100);
         assert_eq!(link.transfer(50_000), 1200);
+    }
+
+    /// The codepoints of everything `conn` sends, with each datagram.
+    fn marked_datagrams(conn: &mut Connection, now: Instant) -> Vec<(Option<u8>, Bytes)> {
+        let mut buf = Vec::new();
+        std::iter::from_fn(|| conn.poll_transmit(now, &mut buf).map(|tx| (tx.ecn, Bytes::copy_from_slice(&buf[..tx.size]))))
+            .collect()
+    }
+
+    /// Both ends mark, each validates its path from the other's ACK_ECN
+    /// counts, handshake included, and a router's CE mark slows the sender.
+    #[test]
+    fn two_connections_validate_ecn_and_heed_ce() {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return;
+        }
+        let (config, client_config) = tls_pair();
+        let mut server_endpoint = listening(config);
+        let mut client_endpoint = endpoint(false);
+        let mut now = Instant::now();
+        let (_, mut client) = client_endpoint.connect(now, client_config, remote(), "localhost").unwrap();
+        let mut server: Option<(ConnectionHandle, Connection)> = None;
+        let mut buf = Vec::new();
+        let mut congested = false;
+        let mut stream = None;
+        let mut unmarked = 0;
+        let mut window_before_ce = 0;
+        for round in 0..200 {
+            if round == 20 {
+                let id = client.open_bi().expect("stream");
+                client.write_stream(id, &vec![7; 400_000]).unwrap();
+                window_before_ce = client.congestion_window_for_tests();
+                congested = true;
+            }
+            for (mark, datagram) in marked_datagrams(&mut client, now) {
+                unmarked += usize::from(mark.is_none());
+                // One router on the way marks the first packet after it
+                // becomes congested.
+                let mark = if std::mem::take(&mut congested) { Some(0b11) } else { mark };
+                match server_endpoint.handle(now, remote(), None, mark, datagram.clone(), &mut buf) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        server = Some(server_endpoint.accept(incoming, now, &mut buf, None).unwrap());
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_, event)) => {
+                        server.as_mut().unwrap().1.handle_event(now, event);
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+            let (handle, conn) = server.as_mut().expect("a connection");
+            while let Some(event) = conn.poll_endpoint_events() {
+                if let Some(reply) = server_endpoint.handle_event(*handle, event) {
+                    conn.handle_event(now, reply);
+                }
+            }
+            if stream.is_none() {
+                stream = conn.streams().accept(crate::transport::types::Dir::Bi);
+            }
+            if let Some(id) = stream {
+                while let Ok(Some(_)) = conn.recv_stream(id).read(true).unwrap().next(65_536) {}
+            }
+            for (mark, datagram) in marked_datagrams(conn, now) {
+                unmarked += usize::from(mark.is_none());
+                client.handle_datagram_ecn(now, remote(), mark, &datagram);
+            }
+            if round == 22 {
+                assert!(
+                    client.congestion_window_for_tests() < window_before_ce,
+                    "the CE mark was not heeded"
+                );
+            }
+            now += Duration::from_millis(10);
+            client.handle_timeout(now);
+            conn.handle_timeout(now);
+        }
+        assert_eq!(unmarked, 0, "marking stopped");
     }
 
     /// A listening endpoint and a client configuration that trusts it.

@@ -243,6 +243,8 @@ fn enable_recv_ecn(sock: &std::net::UdpSocket) {
             }
             Ok(SocketAddr::V6(_)) => {
                 let _ = setsockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, one);
+                // A dual-stack socket reports IPv4 datagrams' bits this way.
+                let _ = setsockopt_i32(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, one);
             }
             Err(_) => {}
         }
@@ -289,9 +291,15 @@ fn send_msg(
         let mut used = 0usize;
         if let Some(code) = ecn {
             let tos = code as libc::c_int;
-            let (level, opt) = match dest {
-                SocketAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_TOS),
-                SocketAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+            // To an IPv4-mapped address the datagram is an IPv4 one.
+            let ipv4 = match dest {
+                SocketAddr::V4(_) => true,
+                SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().is_some(),
+            };
+            let (level, opt) = if ipv4 {
+                (libc::IPPROTO_IP, libc::IP_TOS)
+            } else {
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
             };
             unsafe {
                 if cursor.is_null() {
@@ -778,6 +786,38 @@ mod tests {
             };
             assert_eq!(rc, 0, "getsockopt failed: {}", io::Error::last_os_error());
             assert_eq!(val, 1);
+        }
+    }
+
+    /// The codepoint set on a datagram is the one read from it, over IPv4,
+    /// IPv6, and IPv4 through a dual-stack socket.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(feature = "integration")]
+    #[test]
+    fn ecn_bits_cross_the_loopback() {
+        for (from, to, dial) in [
+            ("127.0.0.1:0", "127.0.0.1:0", None),
+            ("[::1]:0", "[::1]:0", None),
+            ("[::]:0", "127.0.0.1:0", Some("[::ffff:127.0.0.1]")),
+            ("127.0.0.1:0", "[::]:0", Some("127.0.0.1")),
+        ] {
+            let (sender, _) = bind_udp(from.parse().unwrap()).unwrap();
+            let (receiver, local) = bind_udp(to.parse().unwrap()).unwrap();
+            let dest = dial.map_or(local, |host| format!("{host}:{}", local.port()).parse().unwrap());
+            send_udp(&sender, dest, b"mark", Some(0b10), None).unwrap();
+            let mut buf = [0u8; 16];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let ecn = loop {
+                match recv_one(&receiver, &mut buf) {
+                    Ok((_, _, ecn)) => break ecn,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "nothing arrived, {from} to {dest}");
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            assert_eq!(ecn, Some(0b10), "{from} to {dest}");
         }
     }
 
