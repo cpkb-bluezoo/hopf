@@ -1,113 +1,98 @@
-name: HTTP/3 benchmark
+name: HTTP benchmark
 
-# Compares the HTTP/3 server of two refs (test/benchmark/compare.py), both
-# measured in the one job, so on the one machine, in alternating rounds. The
-# load client shares that machine. Manual only.
+# Measures hopf beside Gumdrop and other HTTP servers, over HTTP/1.1, HTTP/2
+# and HTTP/3, with the harness in Gumdrop's test/benchmark and hopf added to it
+# (test/benchmark/with_hopf.py). Every server is measured in the one job, so on
+# the one machine. Manual only: the CSV, the charts and the logs are kept as an
+# artifact.
 
 on:
   workflow_dispatch:
     inputs:
-      base:
-        description: 'hopf commit, branch or tag to compare against'
+      servers:
+        description: 'Servers, space-separated (hopf gumdrop netty jetty node spring fastapi laravel)'
+        default: 'hopf gumdrop netty'
+        type: string
+      protocols:
+        description: 'Protocols, space-separated (http1 http2 http3)'
+        default: 'http1 http2 http3'
+        type: string
+      windows:
+        description: 'Measurement windows for each server and protocol'
+        default: '5'
+        type: string
+      gumdrop_ref:
+        description: 'Gumdrop commit, branch or tag'
         default: 'main'
-        type: string
-      head:
-        description: 'hopf commit, branch or tag being measured (empty = this commit)'
-        default: ''
-        type: string
-      rounds:
-        description: 'Rounds of each'
-        default: '7'
-        type: string
-      connections:
-        description: 'Client connections'
-        default: '10'
         type: string
 
 permissions:
   contents: read
 
-env:
-  # The HTTP/3 load client, pinned so that runs stay comparable.
-  LOAD_REPOSITORY: cpkb-bluezoo/gumdrop
-  LOAD_REF: 75faa872890bedf8b2a5281eba7d826da51c793e
-
 jobs:
   benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - name: Checkout the measuring script
+      - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Checkout base
+      - name: Checkout Gumdrop
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.base }}
-          path: base
-
-      - name: Checkout head
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.head || github.sha }}
-          path: head
-
-      - name: Checkout the load client
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ env.LOAD_REPOSITORY }}
-          ref: ${{ env.LOAD_REF }}
-          path: load
-          sparse-checkout: test/benchmark/h3load
+          repository: cpkb-bluezoo/gumdrop
+          ref: ${{ inputs.gumdrop_ref }}
+          path: gumdrop
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build
-        run: |
-          for tree in base head; do
-            cargo build --release --manifest-path "$tree/test/benchmark/server/Cargo.toml"
-          done
-          # Built outside this checkout, whose workspace would claim it.
-          cp -r load/test/benchmark/h3load "$RUNNER_TEMP/h3load"
-          cargo build --release --locked --manifest-path "$RUNNER_TEMP/h3load/Cargo.toml"
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          java-version: '25'
+          distribution: 'temurin'
 
-      - name: Make a certificate
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 'lts/*'
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Build hopf
+        run: cargo build --release --manifest-path test/benchmark/server/Cargo.toml
+
+      - name: Build Gumdrop and the other servers
         run: |
-          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
-            -subj /CN=localhost -addext subjectAltName=DNS:localhost \
-            -keyout key.pem -out cert.pem
+          # Moved out of this checkout, whose cargo workspace would claim its
+          # load client.
+          mv gumdrop "$RUNNER_TEMP/gumdrop"
+          cd "$RUNNER_TEMP/gumdrop"
+          ant jar
+          test/benchmark/setup.sh
 
       - name: Measure
         env:
-          ROUNDS: ${{ inputs.rounds }}
-          CONNECTIONS: ${{ inputs.connections }}
+          SERVERS: ${{ inputs.servers }}
+          PROTOCOLS: ${{ inputs.protocols }}
+          WINDOWS: ${{ inputs.windows }}
         run: |
-          python3 test/benchmark/compare.py \
-            --server base=base/test/benchmark/server/target/release/hopf-bench-server \
-            --server head=head/test/benchmark/server/target/release/hopf-bench-server \
-            --load "$RUNNER_TEMP/h3load/target/release/h3load" \
-            --cert cert.pem --key key.pem \
-            --rounds "$ROUNDS" --connections "$CONNECTIONS" --out results
+          cd "$RUNNER_TEMP/gumdrop/test/benchmark"
+          python3 "$GITHUB_WORKSPACE/test/benchmark/with_hopf.py"
 
-      - name: Summarise
+      - name: Draw the charts
         if: always()
-        env:
-          BASE: ${{ inputs.base }}
-          HEAD: ${{ inputs.head || github.sha }}
         run: |
-          mkdir -p results
-          {
-            echo "base: $BASE $(git -C base rev-parse HEAD)"
-            echo "head: $HEAD $(git -C head rev-parse HEAD)"
-            uname -r
-            nproc
-            grep -m1 'model name' /proc/cpuinfo
-          } > results/environment.txt
-          { sed 's/^/    /' results/environment.txt; echo; cat results/compare.md || true; } >> "$GITHUB_STEP_SUMMARY"
+          cd "$RUNNER_TEMP/gumdrop/test/benchmark"
+          python3 "$GITHUB_WORKSPACE/test/benchmark/with_hopf.py" chart
+          { sed 's/^/    /' results/charts-environment.txt; echo; cat results/charts/medians.md; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: http3-benchmark
-          path: results/
+          name: http-benchmark
+          path: ${{ runner.temp }}/gumdrop/test/benchmark/results/
