@@ -67,7 +67,9 @@ jobs:
           for tree in base head; do
             cargo build --release --manifest-path "$tree/test/benchmark/server/Cargo.toml"
           done
-          cargo build --release --locked --manifest-path load/test/benchmark/h3load/Cargo.toml
+          # Built outside this checkout, whose workspace would claim it.
+          cp -r load/test/benchmark/h3load "$RUNNER_TEMP/h3load"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/h3load/Cargo.toml"
 
       - name: Make a certificate
         run: |
@@ -83,7 +85,7 @@ jobs:
           python3 test/benchmark/compare.py \
             --server base=base/test/benchmark/server/target/release/hopf-bench-server \
             --server head=head/test/benchmark/server/target/release/hopf-bench-server \
-            --load load/test/benchmark/h3load/target/release/h3load \
+            --load "$RUNNER_TEMP/h3load/target/release/h3load" \
             --cert cert.pem --key key.pem \
             --rounds "$ROUNDS" --connections "$CONNECTIONS" --out results
 
