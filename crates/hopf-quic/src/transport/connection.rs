@@ -237,12 +237,23 @@ struct Closing {
 /// The least room left in a packet worth putting part of another stream in.
 const MIN_SHARED_ROOM: usize = 64;
 
+/// The largest ACK frame sent in a packet of stream data.
+const MAX_SHARED_ACK: usize = 256;
+
+/// Control frames waiting for a packet of stream data to take them.
+struct ControlFrames {
+    payload: Vec<u8>,
+    frames: Vec<RecoverableFrame>,
+}
+
 /// A 1-RTT packet being filled with STREAM frames.
 struct StreamPacket {
     /// The frames, behind `headroom` bytes for the header.
     payload: Vec<u8>,
     headroom: usize,
     frames: Vec<RecoverableFrame>,
+    /// What an ACK frame in it covers, to be restored if it is withheld.
+    acked: Option<HashSet<u64>>,
 }
 
 /// In-tree QUIC connection.
@@ -1796,7 +1807,12 @@ impl Connection {
             }
             rest = &rest[consumed..];
         }
-        self.flush_pending_packets(now);
+        // Once the handshake is over, what there is to say waits for the
+        // next poll: by then the application has had the data, and an
+        // acknowledgement and new credit can go with its answer.
+        if !self.loss.handshake_confirmed() {
+            self.flush_pending_packets(now);
+        }
     }
 
     fn handle_one_packet(&mut self, data: &[u8], now: Instant) -> usize {
@@ -2186,7 +2202,9 @@ impl Connection {
             if space == SpaceId::Data {
                 self.schedule_ack(zero_rtt, in_order, now);
             }
-            self.queue_acks(space, now);
+            if space != SpaceId::Data || !self.loss.handshake_confirmed() {
+                self.queue_acks(space, now);
+            }
         }
     }
 
@@ -2755,24 +2773,10 @@ impl Connection {
             // Due. If it is withheld below, the next flush sends it.
             self.ack_deadline = None;
         }
-        let sp = self.space_mut(space);
-        if sp.pending_ack.is_empty() || sp.received.is_empty() {
+        let Some((mut payload, largest)) = self.ack_frame(space, now) else {
             return;
-        }
-        let pending = std::mem::take(&mut sp.pending_ack);
-        let ranges: Vec<(u64, u64)> = sp.received.iter().rev().copied().collect();
-        let largest = ranges[0].1;
-        let delay_us = sp
-            .largest_received_at
-            .map_or(0, |t| now.saturating_duration_since(t).as_micros() as u64);
-        let delay = delay_us >> self.local_tp.ack_delay_exponent.min(20);
-        let mut payload = Vec::new();
-        let counts = self.space(space).ecn.received;
-        if counts == EcnCounts::default() {
-            writer::ack(&mut payload, delay, &ranges);
-        } else {
-            writer::ack_ecn(&mut payload, delay, &ranges, &counts);
-        }
+        };
+        let pending = std::mem::take(&mut self.space_mut(space).pending_ack);
         // ACK-only: not ack-eliciting, not in flight. The marker lets an
         // acknowledgement of this packet prune the ranges it reported.
         let mut frames = vec![RecoverableFrame::Ack { largest }];
@@ -2796,6 +2800,73 @@ impl Connection {
         }
     }
 
+    /// An ACK frame for everything tracked in `space` and the largest packet
+    /// number it reports, if anything there waits to be acknowledged.
+    fn ack_frame(&self, space: SpaceId, now: Instant) -> Option<(Vec<u8>, u64)> {
+        let sp = self.space(space);
+        if sp.pending_ack.is_empty() || sp.received.is_empty() {
+            return None;
+        }
+        let ranges: Vec<(u64, u64)> = sp.received.iter().rev().copied().collect();
+        let largest = ranges[0].1;
+        let delay_us = sp
+            .largest_received_at
+            .map_or(0, |t| now.saturating_duration_since(t).as_micros() as u64);
+        let delay = delay_us >> self.local_tp.ack_delay_exponent.min(20);
+        let mut payload = Vec::new();
+        if sp.ecn.received == EcnCounts::default() {
+            writer::ack(&mut payload, delay, &ranges);
+        } else {
+            writer::ack_ecn(&mut payload, delay, &ranges, &sp.ecn.received);
+        }
+        Some((payload, largest))
+    }
+
+    /// The control frames that 1-RTT stream data is to take with it: an
+    /// acknowledgement, due or not (RFC 9000 section 13.2.1), and the peer's
+    /// new stream limit. Nothing is marked as sent until a packet takes them.
+    fn control_for_data(&self, now: Instant) -> Option<ControlFrames> {
+        self.spaces[2].secrets.as_ref()?;
+        let mut control = ControlFrames { payload: Vec::new(), frames: Vec::new() };
+        // A long list of gaps would crowd the data out: it goes by itself.
+        if let Some((ack, largest)) = self.ack_frame(SpaceId::Data, now).filter(|(ack, _)| ack.len() <= MAX_SHARED_ACK) {
+            control.payload = ack;
+            control.frames.push(RecoverableFrame::Ack { largest });
+        }
+        if let Some(max) = self.pending_max_streams_bidi {
+            writer::max_streams_bidi(&mut control.payload, max);
+            control.frames.push(RecoverableFrame::MaxStreamsBidi { max });
+        }
+        (!control.frames.is_empty()).then_some(control)
+    }
+
+    /// Start a packet for `len` bytes of stream data or more, taking
+    /// `control` with it.
+    fn begin_stream_packet(&mut self, control: Option<ControlFrames>, len: usize) -> StreamPacket {
+        // The data is copied once, into the packet, behind room for the
+        // header, and encrypted where it lies.
+        let headroom = self.short_header_len();
+        let mut payload = Vec::with_capacity(self.max_datagram_size().max(headroom + len + TAG_LEN + 32));
+        payload.resize(headroom, 0);
+        let mut frames = Vec::new();
+        let mut acked = None;
+        if let Some(control) = control {
+            for frame in &control.frames {
+                match frame {
+                    RecoverableFrame::Ack { .. } => {
+                        acked = Some(std::mem::take(&mut self.space_mut(SpaceId::Data).pending_ack));
+                        self.ack_deadline = None;
+                    }
+                    RecoverableFrame::MaxStreamsBidi { .. } => self.pending_max_streams_bidi = None,
+                    _ => {}
+                }
+            }
+            payload.extend_from_slice(&control.payload);
+            frames = control.frames;
+        }
+        StreamPacket { payload, headroom, frames, acked }
+    }
+
     fn flush_pending_packets(&mut self, now: Instant) {
         if self.handshake_done_pending && self.spaces[2].secrets.is_some() {
             let mut payload = Vec::new();
@@ -2815,16 +2886,6 @@ impl Connection {
                 self.handshake_done = true;
                 self.loss.set_handshake_confirmed(true);
                 self.maybe_establish();
-            }
-        }
-
-        if let Some(max) = self.pending_max_streams_bidi.take() {
-            let mut payload = Vec::new();
-            writer::max_streams_bidi(&mut payload, max);
-            if self.spaces[2].secrets.is_none()
-                || !self.queue_packet(SpaceId::Data, payload, vec![RecoverableFrame::MaxStreamsBidi { max }], true, true, now)
-            {
-                self.pending_max_streams_bidi = Some(max);
             }
         }
 
@@ -2921,7 +2982,7 @@ impl Connection {
         self.queue_flow_control_updates(now);
         self.queue_path_and_cid_frames(now);
         self.queue_stream_abort_frames(now);
-        for space in [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data] {
+        for space in [SpaceId::Initial, SpaceId::Handshake] {
             self.queue_acks(space, now);
         }
 
@@ -2933,6 +2994,7 @@ impl Connection {
         let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         // Streams share a packet while it has room (RFC 9000 section 12.4).
         let mut open: Option<StreamPacket> = None;
+        let mut control = self.control_for_data(now);
         'streams: for id in ids {
             loop {
                 // A packet already begun has passed these.
@@ -2954,6 +3016,9 @@ impl Connection {
                 let Some(mut max_chunk) = self.stream_chunk_budget(id) else {
                     break;
                 };
+                if open.is_none() {
+                    max_chunk = max_chunk.saturating_sub(control.as_ref().map_or(0, |c| c.payload.len()));
+                }
                 if let Some(packet) = &open {
                     let room = max_chunk.saturating_sub(packet.payload.len() - packet.headroom);
                     let waiting = self.streams.get(&id).is_some_and(|st| st.send.has_data());
@@ -3022,14 +3087,10 @@ impl Connection {
                     self.conn_data_sent += len as u64;
                     self.send_queued = self.send_queued.saturating_sub(len as u64);
                 }
-                let packet = open.get_or_insert_with(|| {
-                    // The data is copied once, into the packet, behind room
-                    // for the header, and encrypted where it lies.
-                    let headroom = self.short_header_len();
-                    let mut payload = Vec::with_capacity(self.max_datagram_size().max(headroom + len + TAG_LEN + 32));
-                    payload.resize(headroom, 0);
-                    StreamPacket { payload, headroom, frames: Vec::new() }
-                });
+                let mut packet = match open.take() {
+                    Some(packet) => packet,
+                    None => self.begin_stream_packet(control.take(), len),
+                };
                 writer::stream_header(&mut packet.payload, id, offset, len, fin);
                 let last = parts.len() - 1;
                 for (i, (at, part)) in parts.into_iter().enumerate() {
@@ -3054,10 +3115,22 @@ impl Connection {
                         }
                     }
                 }
+                open = Some(packet);
             }
         }
         if open.take().is_some_and(|packet| !self.send_stream_packet(packet, now)) {
             window_limited = true;
+        }
+        // What no stream data took with it goes by itself.
+        self.queue_acks(SpaceId::Data, now);
+        if let Some(max) = self.pending_max_streams_bidi.take() {
+            let mut payload = Vec::new();
+            writer::max_streams_bidi(&mut payload, max);
+            if self.spaces[2].secrets.is_none()
+                || !self.queue_packet(SpaceId::Data, payload, vec![RecoverableFrame::MaxStreamsBidi { max }], true, true, now)
+            {
+                self.pending_max_streams_bidi = Some(max);
+            }
         }
 
         self.loss.set_app_limited(!window_limited);
@@ -3105,7 +3178,7 @@ impl Connection {
     /// Send a packet of STREAM frames. If it is withheld, what it carried is
     /// queued again and `false` returned.
     fn send_stream_packet(&mut self, packet: StreamPacket, now: Instant) -> bool {
-        let StreamPacket { payload, headroom, frames } = packet;
+        let StreamPacket { payload, headroom, frames, mut acked } = packet;
         let carried = frames.clone();
         self.gso_pad_to = self.batch_pad_to;
         let queued = self.queue_packet_behind(SpaceId::Data, payload, headroom, frames, true, true, now);
@@ -3134,6 +3207,21 @@ impl Connection {
                     if fin {
                         self.events.push_back(Event::Stream(StreamEvent::Finished { id }));
                     }
+                }
+                RecoverableFrame::Ack { .. } if queued => {
+                    if let Some(keys) = self.one_rtt.as_deref_mut() {
+                        keys.on_ack_sent();
+                    }
+                }
+                // Withheld: the next flush acknowledges.
+                RecoverableFrame::Ack { .. } => {
+                    if let Some(pending) = acked.take() {
+                        self.space_mut(SpaceId::Data).pending_ack = pending;
+                        self.ack_deadline = Some(now);
+                    }
+                }
+                RecoverableFrame::MaxStreamsBidi { max } if !queued => {
+                    self.pending_max_streams_bidi = Some(max);
                 }
                 RecoverableFrame::StreamDataBlocked { id, max } if queued => {
                     if let Some(st) = self.streams.get_mut(&id) {
@@ -6755,6 +6843,57 @@ mod tests {
         }
     }
 
+    /// RFC 9000 section 13.2.1: an acknowledgement goes with data that is
+    /// leaving anyway, whether or not it is due yet.
+    #[test]
+    fn an_acknowledgement_travels_with_stream_data() {
+        // One packet received leaves the ACK waiting, a second makes it due.
+        for received in [1u64, 2] {
+            let now = Instant::now();
+            let mut conn = confirmed_client(now);
+            let id = conn.open_bi().expect("stream");
+            drain_frames(&mut conn, now);
+            for pn in 0..received {
+                conn.on_decrypted(SpaceId::Data, false, pn, &ping_payload(), now);
+            }
+            conn.write_stream_bytes(id, Bytes::from_static(b"answer")).unwrap();
+            let packets = drain_frames(&mut conn, now);
+            assert_eq!(packets.len(), 1, "{received} received: {packets:?}");
+            assert!(carries(&packets, is_ack), "{received} received: {packets:?}");
+            assert_eq!(carried_on(&packets, id).0, b"answer");
+            assert!(conn.spaces[2].pending_ack.is_empty());
+        }
+    }
+
+    /// What a request calls for, an acknowledgement and new stream credit,
+    /// waits for the application to answer and goes with the answer.
+    #[test]
+    fn max_streams_travels_with_the_response() {
+        let now = Instant::now();
+        let mut server = test_server(QuicVersion::V1, &[QuicVersion::V1]);
+        server.spaces[2].secrets = Some(crate::transport::packet::protection::initial_secrets(
+            QuicVersion::V1,
+            &[1, 2, 3, 4],
+        ));
+        server.path.recovery.congestion_mut().set_congestion_window_for_tests(u64::MAX / 2);
+        let id = peer_stream(Dir::Bi, 0);
+        server.loss.set_handshake_confirmed(true);
+        let mut request = Vec::new();
+        writer::stream(&mut request, id, 0, b"request", true);
+        let packet = peer_1rtt_packet(&server, 0, &request, 100);
+        server.handle_packet(now, &packet);
+        let max = server.local_max_streams_bidi;
+        server.conn_max_data = 1 << 20;
+        server.streams.get_mut(&id).expect("the request's stream").send.max_data = 1 << 20;
+        server.write_stream_bytes(id, Bytes::from_static(b"response")).unwrap();
+        server.finish_stream(id).unwrap();
+        let packets = drain_frames(&mut server, now);
+        assert_eq!(packets.len(), 1, "{packets:?}");
+        assert!(carries(&packets, is_ack), "{packets:?}");
+        assert!(carries(&packets, |f| matches!(f, Frame::MaxStreamsBidi { max: m } if *m == max)), "{packets:?}");
+        assert_eq!(carried_on(&packets, id).0, b"response");
+    }
+
     /// A raw NEW_CONNECTION_ID frame (RFC 9000 section 19.15) as a peer
     /// would send it: sequence 1, nothing retired, an 8-byte ID and a
     /// 16-byte stateless reset token.
@@ -8645,11 +8784,13 @@ mod tests {
         let new_addr = addr("192.0.2.7:50000");
         let old = conn.remote_address();
         conn.handle_datagram_from(now, new_addr, &peer_1rtt_packet(&conn, 1, &ping_frame(), 1200));
-        // The challenge to the old address is the last packet sent.
         let out = drain_to(&mut conn, now);
-        let (last, _, frames) = out.last().expect("nothing sent");
-        assert!(*last == old && frames.iter().any(|f| matches!(f, Frame::PathChallenge { .. })), "{out:?}");
-        let to_old = conn.spaces[2].next_pn - 1;
+        let at = out
+            .iter()
+            .position(|(to, _, frames)| *to == old && frames.iter().any(|f| matches!(f, Frame::PathChallenge { .. })))
+            .unwrap_or_else(|| panic!("{out:?}"));
+        // Numbered consecutively, the last of them one short of the next.
+        let to_old = conn.spaces[2].next_pn - (out.len() - at) as u64;
         let mut ack = Vec::new();
         writer::ack(&mut ack, 0, &[(to_old, to_old)]);
         conn.handle_datagram_from(now + Duration::from_millis(20), new_addr, &peer_1rtt_packet(&conn, 2, &ack, 60));
