@@ -12,12 +12,17 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use hopf_auth::crypto::generate_nonce_hex;
 use hopf_core::{Runtime, RuntimeConfig};
 use hopf_imap::{ImapConfig, ImapService};
 use hopf_mailbox::{AppendGuard, MailboxFactory, MaildirFactory};
+
+/// Made afresh for each run: the server is given it and the client logs in
+/// with it.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| generate_nonce_hex(16));
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -71,7 +76,7 @@ fn a_large_message_is_fetched_by_a_slow_client_in_constant_memory() {
     }
 
     let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
-    let users = Arc::new(hopf_auth::PasswordStore::new().with_user("u", "p"));
+    let users = Arc::new(hopf_auth::PasswordStore::new().with_user("u", PASSWORD.as_str()));
     let config = ImapConfig::new("127.0.0.1:0".parse().unwrap(), "localhost", users, factory);
     let addr = ImapService::new(config, Arc::clone(&rt)).start().unwrap();
 
@@ -81,7 +86,8 @@ fn a_large_message_is_fetched_by_a_slow_client_in_constant_memory() {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    for command in ["a1 LOGIN u p\r\n", "a2 SELECT INBOX\r\n"] {
+    let login = format!("a1 LOGIN u {}\r\n", *PASSWORD);
+    for command in [login.as_str(), "a2 SELECT INBOX\r\n"] {
         writer.write_all(command.as_bytes()).unwrap();
         loop {
             line.clear();

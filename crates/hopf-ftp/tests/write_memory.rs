@@ -11,9 +11,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use hopf_auth::crypto::generate_nonce_hex;
 use hopf_core::{Runtime, RuntimeConfig};
 use hopf_auth::PasswordTrustPolicy;
 use hopf_ftp::{FtpClient, FtpConfig, FtpPut, FtpService};
@@ -38,12 +39,16 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Made afresh for each run: the server is given it and the client logs in
+/// with it.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| generate_nonce_hex(16));
+
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 const SIZE: usize = 64 << 20;
 
 fn start_server(root: &std::path::Path) -> (Arc<Runtime>, SocketAddr) {
-    let policy = PasswordTrustPolicy::default().with_user("u", "p");
+    let policy = PasswordTrustPolicy::default().with_user("u", PASSWORD.as_str());
     let config = FtpConfig::new("127.0.0.1:0".parse().unwrap(), root, policy.shared());
     let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
     let bound = FtpService::new(config).start(Arc::clone(&rt)).unwrap();
@@ -69,7 +74,7 @@ fn session(bound: SocketAddr) -> (TcpStream, TcpStream) {
     let r = command(&mut ctrl, "USER u\r\n");
     assert!(r.starts_with("331") || r.starts_with("230"), "{r}");
     if r.starts_with("331") {
-        let r = command(&mut ctrl, "PASS p\r\n");
+        let r = command(&mut ctrl, &format!("PASS {}\r\n", *PASSWORD));
         assert!(r.starts_with("230"), "{r}");
     }
     assert!(command(&mut ctrl, "TYPE I\r\n").starts_with("200"));

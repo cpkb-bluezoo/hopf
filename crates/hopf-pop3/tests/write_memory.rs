@@ -12,9 +12,10 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use hopf_auth::crypto::generate_nonce_hex;
 use hopf_core::{Runtime, RuntimeConfig};
 use hopf_mailbox::{AppendGuard, MailboxFactory, MaildirFactory};
 use hopf_mailbox::Mailbox;
@@ -48,6 +49,10 @@ static ALLOCATOR: Counting = Counting;
 const LINES: usize = 800_000;
 
 /// The tests count every allocation in this binary, so they take turns.
+/// Made afresh for each run: the server is given it and the client logs in
+/// with it.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| generate_nonce_hex(16));
+
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 #[test]
@@ -82,7 +87,7 @@ fn a_large_message_is_sent_to_a_slow_client_in_constant_memory() {
     }
 
     let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
-    let users = Arc::new(hopf_auth::PasswordStore::new().with_user("u", "p"));
+    let users = Arc::new(hopf_auth::PasswordStore::new().with_user("u", PASSWORD.as_str()));
     let listen = "127.0.0.1:0".parse().unwrap();
     let config = Pop3Config::new(listen, "localhost", users, factory);
     let addr = Pop3Service::new(config, Arc::clone(&rt)).start().unwrap();
@@ -93,7 +98,7 @@ fn a_large_message_is_sent_to_a_slow_client_in_constant_memory() {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    writer.write_all(b"USER u\r\nPASS p\r\n").unwrap();
+    write!(writer, "USER u\r\nPASS {}\r\n", *PASSWORD).unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
     line.clear();
@@ -201,7 +206,7 @@ fn a_listing_of_a_million_messages_is_sent_to_a_slow_client_as_there_is_room() {
     let root = tempfile::tempdir().unwrap();
     let factory = Arc::new(MaildirFactory::new(root.path()));
     let rt = Arc::new(Runtime::start(RuntimeConfig::default()).unwrap());
-    let users = Arc::new(hopf_auth::PasswordStore::new().with_user("u", "p"));
+    let users = Arc::new(hopf_auth::PasswordStore::new().with_user("u", PASSWORD.as_str()));
     let config = Pop3Config::new("127.0.0.1:0".parse().unwrap(), "localhost", users, factory);
     let addr = Pop3Service::with_handler_factory(config, Arc::clone(&rt), Arc::new(BigFactory))
         .start()
@@ -213,7 +218,7 @@ fn a_listing_of_a_million_messages_is_sent_to_a_slow_client_as_there_is_room() {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    writer.write_all(b"USER u\r\nPASS p\r\n").unwrap();
+    write!(writer, "USER u\r\nPASS {}\r\n", *PASSWORD).unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
     line.clear();

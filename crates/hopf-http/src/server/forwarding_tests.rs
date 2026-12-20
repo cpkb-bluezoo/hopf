@@ -2,8 +2,9 @@
 
 //! Every handler decorator passes on every event to the handler it wraps.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use hopf_auth::crypto::{encode_base64, generate_nonce_hex};
 use hopf_auth::{
     CredentialStore, IdentityMaterial, PasswordStore, PasswordTrustPolicy, PeerContext,
     TrustDecision, TrustPolicy,
@@ -97,6 +98,10 @@ fn heard(factory: &dyn ServerHandlerFactory, events: &Events, request: &Headers)
 
 const ALL: [&str; 3] = ["headers", "trailers", "aborted"];
 
+/// Made afresh for each run: a factory is given it and the request presents
+/// it.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| generate_nonce_hex(16));
+
 struct AnyToken;
 
 impl TrustPolicy for AnyToken {
@@ -108,7 +113,7 @@ impl TrustPolicy for AnyToken {
 fn basic(events: &Events) -> BasicAuthFactory {
     BasicAuthFactory::new(
         Arc::new(Recording(Arc::clone(events))),
-        PasswordTrustPolicy::new().with_user("alice", "s3cret").shared(),
+        PasswordTrustPolicy::new().with_user("alice", PASSWORD.as_str()).shared(),
         BasicAuthConfig::new("test"),
     )
 }
@@ -116,7 +121,8 @@ fn basic(events: &Events) -> BasicAuthFactory {
 #[test]
 fn basic_auth_forwards_every_event() {
     let events = Events::default();
-    let got = heard(&basic(&events), &events, &request(Some("Basic YWxpY2U6czNjcmV0")));
+    let credentials = encode_base64(format!("alice:{}", *PASSWORD).as_bytes());
+    let got = heard(&basic(&events), &events, &request(Some(&format!("Basic {credentials}"))));
     assert_eq!(got, ALL);
 }
 
@@ -138,7 +144,7 @@ fn bearer_auth_forwards_every_event() {
 fn digest_auth_forwards_every_event() {
     let events = Events::default();
     let store: Arc<dyn CredentialStore> =
-        Arc::new(PasswordStore::new().with_digest_realm("test").with_user("alice", "s3cret"));
+        Arc::new(PasswordStore::new().with_digest_realm("test").with_user("alice", PASSWORD.as_str()));
     let factory = DigestAuthFactory::new(
         Arc::new(Recording(Arc::clone(&events))),
         store,
@@ -155,7 +161,7 @@ fn digest_auth_forwards_every_event() {
     let creds = build_digest_authorization(
         DigestAlgorithm::Sha256,
         "alice",
-        "s3cret",
+        &PASSWORD,
         "test",
         nonce,
         "GET",
