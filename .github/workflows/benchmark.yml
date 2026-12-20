@@ -1,0 +1,111 @@
+name: HTTP/3 benchmark
+
+# Compares the HTTP/3 server of two refs (test/benchmark/compare.py), both
+# measured in the one job, so on the one machine, in alternating rounds. The
+# load client shares that machine. Manual only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'hopf commit, branch or tag to compare against'
+        default: 'main'
+        type: string
+      head:
+        description: 'hopf commit, branch or tag being measured (empty = this commit)'
+        default: ''
+        type: string
+      rounds:
+        description: 'Rounds of each'
+        default: '7'
+        type: string
+      connections:
+        description: 'Client connections'
+        default: '10'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # The HTTP/3 load client, pinned so that runs stay comparable.
+  LOAD_REPOSITORY: cpkb-bluezoo/gumdrop
+  LOAD_REF: 75faa872890bedf8b2a5281eba7d826da51c793e
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the measuring script
+        uses: actions/checkout@v7
+
+      - name: Checkout base
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.base }}
+          path: base
+
+      - name: Checkout head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.head || github.sha }}
+          path: head
+
+      - name: Checkout the load client
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.LOAD_REPOSITORY }}
+          ref: ${{ env.LOAD_REF }}
+          path: load
+          sparse-checkout: test/benchmark/h3load
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: |
+          for tree in base head; do
+            cargo build --release --manifest-path "$tree/test/benchmark/server/Cargo.toml"
+          done
+          cargo build --release --locked --manifest-path load/test/benchmark/h3load/Cargo.toml
+
+      - name: Make a certificate
+        run: |
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+            -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+            -keyout key.pem -out cert.pem
+
+      - name: Measure
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          CONNECTIONS: ${{ inputs.connections }}
+        run: |
+          python3 test/benchmark/compare.py \
+            --server base=base/test/benchmark/server/target/release/hopf-bench-server \
+            --server head=head/test/benchmark/server/target/release/hopf-bench-server \
+            --load load/test/benchmark/h3load/target/release/h3load \
+            --cert cert.pem --key key.pem \
+            --rounds "$ROUNDS" --connections "$CONNECTIONS" --out results
+
+      - name: Summarise
+        if: always()
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD: ${{ inputs.head || github.sha }}
+        run: |
+          mkdir -p results
+          {
+            echo "base: $BASE $(git -C base rev-parse HEAD)"
+            echo "head: $HEAD $(git -C head rev-parse HEAD)"
+            uname -r
+            nproc
+            grep -m1 'model name' /proc/cpuinfo
+          } > results/environment.txt
+          { sed 's/^/    /' results/environment.txt; echo; cat results/compare.md || true; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: http3-benchmark
+          path: results/
