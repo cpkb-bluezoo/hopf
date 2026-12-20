@@ -12,7 +12,7 @@ use bytes::Bytes;
 use hopf_core::tls::HandshakeConfig;
 
 use crate::transport::packet::transport_params::PreferredAddress;
-use crate::transport::cid::CidMap;
+use crate::transport::cid::{CidMap, CidRouter};
 use crate::transport::connection::Connection;
 use crate::transport::packet::long_header::{self, TYPE_INITIAL};
 use crate::transport::frame::writer;
@@ -84,6 +84,9 @@ pub struct ServerConfig {
     /// How long a stream waits on a peer that takes nothing before it is
     /// reset; `None` for no limit.
     pub write_stall_timeout: Option<Duration>,
+    /// How many threads serve a listener (`None` = one for each processor,
+    /// up to 16).
+    pub threads: Option<usize>,
     /// Where server-issued connection IDs come from. `None` = 8 random
     /// octets; set it to issue QUIC-LB IDs (see [`crate::transport::quic_lb`]).
     pub cid_generator: Option<Arc<dyn ConnectionIdGenerator>>,
@@ -121,6 +124,7 @@ impl ServerConfig {
             path_mtu_discovery: true,
             key_update_interval: None,
             write_stall_timeout: Some(hopf_core::DEFAULT_WRITE_STALL_TIMEOUT),
+            threads: None,
             cid_generator: None,
             versions: QuicVersion::ALL.to_vec(),
             allow_migration: true,
@@ -235,6 +239,29 @@ impl Endpoint {
             client_handle: None,
             reset_token_key,
         }
+    }
+
+    /// Serve as thread number `thread` of several that share `router`.
+    pub fn share_cids(&mut self, router: Arc<CidRouter>, thread: usize) {
+        self.cids.share(router, thread);
+    }
+
+    /// Whether another thread has the connection `datagram` is addressed to,
+    /// and which.
+    pub fn owner_elsewhere(&self, datagram: &[u8]) -> Option<usize> {
+        let first = *datagram.first()?;
+        let cid = if first & 0x80 != 0 {
+            // The invariant header of RFC 8999 names it in every version.
+            ConnectionId::from_slice(vn::parse_invariants(datagram)?.1)
+        } else {
+            ConnectionId::from_slice(datagram.get(1..1 + self.config.cid_len)?)
+        };
+        self.cids.owner_elsewhere(&cid)
+    }
+
+    /// Whether this endpoint's connection IDs tell its connections apart.
+    pub fn has_connection_ids(&self) -> bool {
+        self.config.cid_len > 0
     }
 
     /// The stateless reset token for `cid`: the first 16 bytes of an

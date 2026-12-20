@@ -5,21 +5,24 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hopf_core::LoopBuf;
 use mio::net::UdpSocket;
-use mio::{Events, Interest, Poll, Token, Waker};
+use mio::{Events, Interest, Poll, Token};
 use hopf_core::{
     subsystem_log, Endpoint, EndpointTask, ExecuteFn, HandlerFactory, LogLevel, ProtocolHandler,
     SecurityInfo, Task, WRITE_HIGH_WATER,
 };
 
+use crate::transport::cid::CidRouter;
+use crate::transport::endpoint::ServerConfig as TransportServerConfig;
+use crate::waker::DriverWaker;
 use crate::config::{
     apply_listen_hardening, QuicClientConfig, QuicConnectConfig, QuicListenConfig, QuicPreferredAddress,
     QuicListenHooksConfig,
@@ -100,6 +103,13 @@ pub(crate) enum DriverCmd {
     /// file descriptor to register with `mio::Poll` — the push-based
     /// counterpart to the default socket's poll-driven
     /// [`Driver::on_udp_readable`]. See
+    /// A datagram another of the listener's threads received for a
+    /// connection of this one.
+    Forwarded {
+        data: bytes::BytesMut,
+        remote: SocketAddr,
+        ecn: Option<u8>,
+    },
     /// [`QuicDriverHandle::receive_path_datagram`].
     PathDatagram {
         data: Vec<u8>,
@@ -129,7 +139,7 @@ pub struct QuicDriverHandle {
     /// Plain clients: where [`Self::open_bi`] leaves its factories.
     opens: Option<OpenQueue>,
     cmd_tx: Sender<DriverCmd>,
-    waker: Arc<Waker>,
+    waker: Arc<DriverWaker>,
     active: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     /// The driver thread's own id, captured at spawn — lets `shutdown`/
@@ -144,6 +154,8 @@ pub struct QuicDriverHandle {
     driver_thread_id: std::thread::ThreadId,
     /// Local UDP address after bind.
     pub local_addr: SocketAddr,
+    /// A listener's other serving threads.
+    others: Vec<QuicDriverHandle>,
 }
 
 /// Streams asked for through [`QuicDriverHandle::open_bi`] and not yet taken
@@ -177,9 +189,19 @@ impl QuicDriverHandle {
     /// then stop. So do not call this holding a lock those handlers take.
     /// Dropping the handle does the same.
     pub fn shutdown(mut self) {
+        // All asked before any is waited for.
+        for driver in std::iter::once(&self).chain(&self.others) {
+            driver.stop();
+        }
+        self.join_driver_thread();
+        for other in &mut self.others {
+            other.join_driver_thread();
+        }
+    }
+
+    fn stop(&self) {
         let _ = self.cmd_tx.send(DriverCmd::Shutdown);
         let _ = self.waker.wake();
-        self.join_driver_thread();
     }
 
     /// From now on neither [`Self::shutdown`] nor dropping the handle waits
@@ -188,13 +210,14 @@ impl QuicDriverHandle {
     /// handler takes.
     pub fn detach(&mut self) {
         self.join = None;
+        self.others.iter_mut().for_each(Self::detach);
     }
 
     /// Whether the driver thread is still running (not shut down). A live
     /// driver may still have lost its QUIC connection — use [`Self::open_bi`]
     /// to probe that.
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) && self.others.iter().all(Self::is_active)
     }
 
     /// Ask for another bi-directional stream on a client's connection.
@@ -300,8 +323,10 @@ impl QuicDriverHandle {
                 "QUIC driver shut down",
             ));
         }
-        let _ = self.cmd_tx.send(DriverCmd::Task(Box::new(|| {})));
-        let _ = self.waker.wake();
+        for driver in std::iter::once(self).chain(&self.others) {
+            let _ = driver.cmd_tx.send(DriverCmd::Task(Box::new(|| {})));
+            let _ = driver.waker.wake();
+        }
         Ok(())
     }
 
@@ -345,9 +370,10 @@ impl QuicDriverHandle {
 
 impl Drop for QuicDriverHandle {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
-        let _ = self.cmd_tx.send(DriverCmd::Shutdown);
-        let _ = self.waker.wake();
+        for driver in std::iter::once(&*self).chain(&self.others) {
+            driver.active.store(false, Ordering::Release);
+            driver.stop();
+        }
         self.join_driver_thread();
     }
 }
@@ -392,9 +418,10 @@ fn refuse_preferred(addresses: &[QuicPreferredAddress]) -> io::Result<()> {
 }
 
 /// Bind UDP and accept QUIC connections; each bi-stream gets a handler from `config.factory`.
+///
+/// Several threads may serve the listener; see
+/// [`QuicTransportOptions::server_threads`](crate::QuicTransportOptions::server_threads).
 pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
-    let (socket, local_addr) = crate::udp::bind_udp(config.addr)?;
-
     let mut server = config.server;
     apply_listen_hardening(&mut server, &config.hardening);
     let require_address_validation = config.hardening.require_address_validation;
@@ -403,28 +430,72 @@ pub fn listen_quic(config: QuicListenConfig) -> io::Result<QuicDriverHandle> {
     let mut transport_config = server.as_ref().transport();
     transport_config.preferred_address = offered;
 
-    let endpoint = QuicEndpoint::new(
-        EndpointConfig::default(),
-        Some(transport_config),
-        true,
-        None,
-    );
-
-    let write_stall_timeout = server.inner.write_stall_timeout;
-
-    spawn_driver(
+    serve(config.addr, transport_config, require_address_validation, server.inner.write_stall_timeout, preferred, config.qlog_sink_factory, || {
         DriverMode::Server {
-            factory: config.factory,
-        },
-        endpoint,
-        DatagramTransport::Socket(socket),
-        local_addr,
-        None,
-        require_address_validation,
-        config.qlog_sink_factory.clone(),
-        write_stall_timeout,
-        preferred,
-    )
+            factory: Arc::clone(&config.factory),
+        }
+    })
+}
+
+/// How many threads are to serve a listener configured so.
+fn serving_threads(server: &TransportServerConfig) -> usize {
+    // Only Linux spreads a shared port's datagrams; a preferred address has
+    // sockets of its own, which one thread holds.
+    if !cfg!(any(target_os = "linux", target_os = "android")) || server.preferred_address.is_some() {
+        return 1;
+    }
+    server.threads.unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()).min(16))
+}
+
+/// Start a listener's serving threads: a socket, an endpoint and a driver
+/// each, sharing what a connection may need wherever its datagrams arrive.
+fn serve(
+    addr: SocketAddr,
+    server: TransportServerConfig,
+    require_address_validation: bool,
+    write_stall_timeout: Option<Duration>,
+    preferred: Vec<(UdpSocket, SocketAddr)>,
+    qlog_sink_factory: Option<QlogSinkFactory>,
+    mode: impl Fn() -> DriverMode,
+) -> io::Result<QuicDriverHandle> {
+    let endpoint = || QuicEndpoint::new(EndpointConfig::default(), Some(server.clone()), true, None);
+    // Without connection IDs a stray datagram could not be passed on.
+    let count = if endpoint().has_connection_ids() { serving_threads(&server) } else { 1 };
+    let router = Arc::new(CidRouter::default());
+    let peers = Peers::default();
+    let mut preferred = Some(preferred);
+    let mut drivers = Vec::with_capacity(count);
+    let queues: Vec<Arc<AtomicUsize>> = (0..count).map(|_| Arc::default()).collect();
+    for (i, (socket, local_addr)) in crate::udp::bind_udp_shared(addr, count)?.into_iter().enumerate() {
+        let mut endpoint = endpoint();
+        if count > 1 {
+            endpoint.share_cids(Arc::clone(&router), i);
+        }
+        drivers.push(spawn_driver(
+            mode(),
+            endpoint,
+            DatagramTransport::Socket(socket),
+            local_addr,
+            None,
+            require_address_validation,
+            qlog_sink_factory.clone(),
+            write_stall_timeout,
+            preferred.take().unwrap_or_default(),
+            Arc::clone(&peers),
+            Arc::clone(&queues[i]),
+        )?);
+    }
+    let _ = peers.set(
+        drivers
+            .iter()
+            .zip(queues)
+            .map(|(d, queued)| Peer { cmd_tx: d.cmd_tx.clone(), waker: Arc::clone(&d.waker), queued })
+            .collect(),
+    );
+    let mut drivers = drivers.into_iter();
+    let mut first = drivers.next().ok_or_else(|| io::Error::other("no thread to serve with"))?;
+    first.others = drivers.collect();
+    Ok(first)
 }
 
 /// [`listen_quic`], but accepting connections over `path` instead of a
@@ -460,13 +531,13 @@ pub fn listen_quic_with_path(
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
         Vec::new(),
+        Peers::default(),
+        Arc::default(),
     )
 }
 
 /// Bind UDP and accept QUIC connections using connection-level hooks (H3).
 pub fn listen_quic_hooks(config: QuicListenHooksConfig) -> io::Result<QuicDriverHandle> {
-    let (socket, local_addr) = crate::udp::bind_udp(config.addr)?;
-
     let mut server = config.server;
     apply_listen_hardening(&mut server, &config.hardening);
     let require_address_validation = config.hardening.require_address_validation;
@@ -475,28 +546,11 @@ pub fn listen_quic_hooks(config: QuicListenHooksConfig) -> io::Result<QuicDriver
     let mut transport_config = server.as_ref().transport();
     transport_config.preferred_address = offered;
 
-    let endpoint = QuicEndpoint::new(
-        EndpointConfig::default(),
-        Some(transport_config),
-        true,
-        None,
-    );
-
-    let write_stall_timeout = server.inner.write_stall_timeout;
-
-    spawn_driver(
+    serve(config.addr, transport_config, require_address_validation, server.inner.write_stall_timeout, preferred, config.qlog_sink_factory, || {
         DriverMode::ServerHooks {
-            connection_factory: config.connection_factory,
-        },
-        endpoint,
-        DatagramTransport::Socket(socket),
-        local_addr,
-        None,
-        require_address_validation,
-        config.qlog_sink_factory.clone(),
-        write_stall_timeout,
-        preferred,
-    )
+            connection_factory: Arc::clone(&config.connection_factory),
+        }
+    })
 }
 
 /// [`listen_quic_hooks`], but accepting connections over `path` instead of
@@ -532,6 +586,8 @@ pub fn listen_quic_hooks_with_path(
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
         Vec::new(),
+        Peers::default(),
+        Arc::default(),
     )
 }
 
@@ -559,6 +615,8 @@ pub fn connect_quic(config: QuicConnectConfig) -> io::Result<QuicDriverHandle> {
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
         Vec::new(),
+        Peers::default(),
+        Arc::default(),
     )
 }
 
@@ -591,6 +649,8 @@ pub fn connect_quic_with_path(
         config.qlog_sink_factory.clone(),
         write_stall_timeout,
         Vec::new(),
+        Peers::default(),
+        Arc::default(),
     )
 }
 
@@ -623,6 +683,8 @@ pub fn connect_quic_hooks(
         None,
         write_stall_timeout,
         Vec::new(),
+        Peers::default(),
+        Arc::default(),
     )
 }
 
@@ -659,6 +721,8 @@ pub fn connect_quic_hooks_with_path(
         None,
         write_stall_timeout,
         Vec::new(),
+        Peers::default(),
+        Arc::default(),
     )
 }
 
@@ -743,9 +807,11 @@ fn spawn_driver(
     qlog_sink_factory: Option<QlogSinkFactory>,
     write_stall_timeout: Option<Duration>,
     mut preferred: Vec<(UdpSocket, SocketAddr)>,
+    peers: Peers,
+    forwarded_queued: Arc<AtomicUsize>,
 ) -> io::Result<QuicDriverHandle> {
     let mut poll = Poll::new()?;
-    let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+    let waker = Arc::new(DriverWaker::new(poll.registry(), WAKE_TOKEN)?);
     // A `Path` transport has no file descriptor at all — its inbound
     // datagrams arrive via `QuicDriverHandle::receive_path_datagram`
     // instead, so there's nothing to register with `poll` here.
@@ -779,6 +845,7 @@ fn spawn_driver(
     let join = thread::Builder::new()
         .name("hopf-quic".into())
         .spawn(move || {
+            waker2.drive_from_current_thread();
             let mut driver = Driver {
                 mode,
                 opens: opens2,
@@ -801,6 +868,8 @@ fn spawn_driver(
                 require_address_validation,
                 qlog_sink_factory,
                 write_stall_timeout,
+                peers,
+                forwarded_queued,
                 shutting_down: false,
             };
             if let Err(e) = driver.run(&mut poll) {
@@ -822,8 +891,38 @@ fn spawn_driver(
         driver_thread_id: join.thread().id(),
         join: Some(join),
         local_addr,
+        others: Vec::new(),
     })
 }
+
+/// Datagrams that may wait for one serving thread after others received
+/// them; more are dropped, as they would be from a full socket buffer.
+const FORWARD_QUEUE_LIMIT: usize = 1024;
+
+/// How another of a listener's serving threads is reached.
+struct Peer {
+    cmd_tx: Sender<DriverCmd>,
+    waker: Arc<DriverWaker>,
+    /// Datagrams passed to it that it has yet to take.
+    queued: Arc<AtomicUsize>,
+}
+
+impl Peer {
+    /// Pass on a datagram received for a connection this peer holds.
+    fn forward(&self, data: bytes::BytesMut, remote: SocketAddr, ecn: Option<u8>) {
+        if self.queued.fetch_add(1, Ordering::Relaxed) >= FORWARD_QUEUE_LIMIT {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        if self.cmd_tx.send(DriverCmd::Forwarded { data, remote, ecn }).is_ok() {
+            let _ = self.waker.wake();
+        }
+    }
+}
+
+/// How to reach each of a listener's serving threads, in their order; set
+/// once all are running.
+type Peers = Arc<OnceLock<Vec<Peer>>>;
 
 struct PendingTimer {
     when: Instant,
@@ -1096,7 +1195,7 @@ struct Driver {
     migrating: Option<Migrating>,
     cmd_rx: Receiver<DriverCmd>,
     cmd_tx: Sender<DriverCmd>,
-    waker: Arc<Waker>,
+    waker: Arc<DriverWaker>,
     execute: ExecuteFn,
     active: Arc<AtomicBool>,
     timers: Vec<PendingTimer>,
@@ -1111,6 +1210,11 @@ struct Driver {
     qlog_sink_factory: Option<QlogSinkFactory>,
     /// How long a stream waits on a peer that takes nothing.
     write_stall_timeout: Option<Duration>,
+    /// The other serving threads of a listener, for what arrives here but
+    /// is theirs; unset for a driver on its own.
+    peers: Peers,
+    /// Datagrams the others have queued for this one.
+    forwarded_queued: Arc<AtomicUsize>,
     /// Set when a `Shutdown` command has been processed.  The run loop
     /// performs a final flush + CONNECTION_CLOSE pass before exiting.
     shutting_down: bool,
@@ -1239,7 +1343,11 @@ impl Driver {
                 break;
             }
 
-            let timeout = self.next_timeout();
+            let mut timeout = self.next_timeout();
+            // Still polled, for what has arrived meanwhile.
+            if self.waker.take_again() {
+                timeout = Some(Duration::ZERO);
+            }
             poll.poll(&mut events, timeout)?;
 
             let now = Instant::now();
@@ -1485,6 +1593,10 @@ impl Driver {
                     None => self.migrating = Some(Migrating::Asked(migration)),
                     Some(_) => (migration.done)(Err(refusal(MigrationRefused::Busy))),
                 },
+                DriverCmd::Forwarded { data, remote, ecn } => {
+                    self.forwarded_queued.fetch_sub(1, Ordering::Relaxed);
+                    let _ = self.handle_datagram(Instant::now(), 0, remote, ecn, data);
+                }
                 DriverCmd::PathDatagram { data, source, ecn } => {
                     let now = Instant::now();
                     let data = bytes::BytesMut::from(&data[..]);
@@ -1608,6 +1720,12 @@ impl Driver {
                 Err(e) => return Err(e),
             };
             let data = bytes::BytesMut::from(&self.recv_buf[..n]);
+            // The kernel picks the socket by the sender's address, so a
+            // client that changes it can reach another thread.
+            if let Some(peer) = self.endpoint.owner_elsewhere(&data).and_then(|i| self.peers.get()?.get(i)) {
+                peer.forward(data, remote, ecn);
+                continue;
+            }
             self.handle_datagram(now, local, remote, ecn, data)?;
         }
         Ok(())
@@ -3232,6 +3350,239 @@ mod tests {
         assert_eq!(migrate(&server, "127.0.0.1:0").unwrap_err().kind(), io::ErrorKind::Unsupported);
         say(&handle, b"pong");
         assert!(wait_for(|| got.lock().unwrap().as_slice() == b"pingpong"));
+        client.shutdown();
+        server.shutdown();
+    }
+
+    /// The kernel picks a listener's socket by the sender's address, so a
+    /// client that moves can reach a thread that does not have it, which
+    /// passes what it gets to the one that does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_moves_keeps_its_thread() {
+        let (mut server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        crate::apply_server_transport_options(&mut server_cfg, &crate::QuicTransportOptions::new().server_threads(4))
+            .unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        )
+        .with_hardening(crate::QuicListenHardening::permissive().migration(true)))
+        .unwrap();
+        let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let got2 = Arc::clone(&got);
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_cfg,
+            "localhost",
+            Arc::new(move || {
+                Box::new(ClientProbe { sent: false, got: Arc::clone(&got2) }) as Box<dyn ProtocolHandler>
+            }),
+        ))
+        .unwrap();
+        assert!(wait_for(|| got.lock().unwrap().as_slice() == b"ping"), "no echo");
+        // Each new port falls to another of the four sockets three times in
+        // four. A move the server never hears of does not succeed.
+        for _ in 0..6 {
+            // The connection ID the last move used up takes a round trip to
+            // be replaced.
+            eventually("a move", || match migrate(&client, "127.0.0.1:0") {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::Other => false,
+                Err(e) => panic!("{e}"),
+            });
+        }
+        client.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_thread_that_falls_behind_is_not_queued_for_without_limit() {
+        let poll = Poll::new().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let peer = Peer {
+            cmd_tx,
+            waker: Arc::new(DriverWaker::new(poll.registry(), WAKE_TOKEN).unwrap()),
+            queued: Arc::default(),
+        };
+        for _ in 0..FORWARD_QUEUE_LIMIT + 100 {
+            peer.forward(bytes::BytesMut::new(), "127.0.0.1:1".parse().unwrap(), None);
+        }
+        assert_eq!(cmd_rx.try_iter().count(), FORWARD_QUEUE_LIMIT);
+    }
+
+    /// A prompt to run the hooks reaches the connections of every thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_poke_reaches_every_serving_thread() {
+        type Seen = Arc<StdMutex<std::collections::HashSet<thread::ThreadId>>>;
+        struct Poked {
+            armed: Arc<AtomicBool>,
+            connected: Arc<StdMutex<usize>>,
+            seen: Seen,
+        }
+        impl QuicConnection for Poked {
+            fn connected(&mut self, _api: &mut dyn QuicConnApi) {
+                *self.connected.lock().unwrap() += 1;
+            }
+            fn accept_bi(&mut self, _stream_id: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(Echo)
+            }
+            fn accept_uni(&mut self, _stream_id: StreamId) -> Box<dyn ProtocolHandler> {
+                Box::new(NopHandler)
+            }
+            fn drive(&mut self, _api: &mut dyn QuicConnApi) {
+                if self.armed.load(Ordering::Acquire) {
+                    self.seen.lock().unwrap().insert(thread::current().id());
+                }
+            }
+        }
+
+        let (mut server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        crate::apply_server_transport_options(&mut server_cfg, &crate::QuicTransportOptions::new().server_threads(4))
+            .unwrap();
+        let (armed, connected, seen) = (Arc::<AtomicBool>::default(), Arc::<StdMutex<usize>>::default(), Seen::default());
+        let (a, c, s) = (Arc::clone(&armed), Arc::clone(&connected), Arc::clone(&seen));
+        let server = listen_quic_hooks(crate::QuicListenHooksConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(move || {
+                Box::new(Poked { armed: Arc::clone(&a), connected: Arc::clone(&c), seen: Arc::clone(&s) })
+                    as Box<dyn QuicConnection>
+            }),
+        ))
+        .unwrap();
+        let clients: Vec<_> = (0..32)
+            .map(|_| {
+                connect_quic(QuicConnectConfig::new(
+                    server.local_addr,
+                    client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap(),
+                    "localhost",
+                    Arc::new(|| Box::new(NopHandler) as Box<dyn ProtocolHandler>),
+                ))
+                .unwrap()
+            })
+            .collect();
+        assert!(wait_for(|| *connected.lock().unwrap() == 32), "not all connected");
+        // Let the handshakes' own traffic and timers finish.
+        thread::sleep(Duration::from_secs(1));
+        armed.store(true, Ordering::Release);
+        server.poke_hooks().unwrap();
+        assert!(wait_for(|| seen.lock().unwrap().len() > 1), "only one thread ran its hooks");
+        for client in clients {
+            client.shutdown();
+        }
+        server.shutdown();
+    }
+
+    /// Sharing a port between threads admits no other listener to it, and a
+    /// server that has shut down leaves it free.
+    #[test]
+    fn a_shared_port_is_still_one_listeners() {
+        let listen = |addr| {
+            let (server_cfg, _) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+            listen_quic(QuicListenConfig::new(
+                addr,
+                server_cfg,
+                Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+            ))
+        };
+        let first = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = first.local_addr;
+        let error = listen(addr).err().expect("the port is taken");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        first.shutdown();
+        listen(addr).unwrap().shutdown();
+    }
+
+    /// A listener shares its port between several threads, each with the
+    /// connections the kernel sends its way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_serves_connections_from_several_threads() {
+        if thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            return;
+        }
+        struct WhichThread(Arc<StdMutex<std::collections::HashSet<thread::ThreadId>>>);
+
+        impl ProtocolHandler for WhichThread {
+            fn connected(&mut self, _endpoint: &mut dyn Endpoint) {}
+            fn receive(&mut self, endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+                self.0.lock().unwrap().insert(thread::current().id());
+                hopf_core::with_slice(buf, |data| {
+                    endpoint.send(data);
+                    *data = &[];
+                });
+            }
+            fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+            fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &io::Error) {}
+        }
+
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let threads = Arc::new(StdMutex::new(std::collections::HashSet::new()));
+        let threads2 = Arc::clone(&threads);
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(move || Box::new(WhichThread(Arc::clone(&threads2))) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        // Which socket a client reaches depends on its port: with this many
+        // clients, all reaching one of two or more is not a chance worth
+        // allowing for.
+        let clients: Vec<_> = (0..32)
+            .map(|_| {
+                let got = Arc::new(StdMutex::new(Vec::new()));
+                let got2 = Arc::clone(&got);
+                let client = connect_quic(QuicConnectConfig::new(
+                    server.local_addr,
+                    client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap(),
+                    "localhost",
+                    Arc::new(move || {
+                        Box::new(ClientProbe { sent: false, got: Arc::clone(&got2) }) as Box<dyn ProtocolHandler>
+                    }),
+                ))
+                .unwrap();
+                (client, got)
+            })
+            .collect();
+        for (_, got) in &clients {
+            assert!(wait_for(|| got.lock().unwrap().as_slice() == b"ping"), "no echo");
+        }
+        assert!(threads.lock().unwrap().len() > 1, "every connection was served by one thread");
+        for (client, _) in clients {
+            client.shutdown();
+        }
+        server.shutdown();
+    }
+
+    /// A handler answering on the driver's own thread, as a server's does,
+    /// need not signal the driver: a signal costs a system call and cuts the
+    /// next wait short, and the driver has only to go round again.
+    #[test]
+    fn answering_from_a_handler_does_not_signal_the_driver() {
+        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let server = listen_quic(QuicListenConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            server_cfg,
+            Arc::new(|| Box::new(Echo) as Box<dyn ProtocolHandler>),
+        ))
+        .unwrap();
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let got2 = Arc::clone(&got);
+        let client = connect_quic(QuicConnectConfig::new(
+            server.local_addr,
+            client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap(),
+            "localhost",
+            Arc::new(move || {
+                Box::new(ClientProbe { sent: false, got: Arc::clone(&got2) }) as Box<dyn ProtocolHandler>
+            }),
+        ))
+        .unwrap();
+        assert!(wait_for(|| got.lock().unwrap().as_slice() == b"ping"), "no echo");
+        assert_eq!(server.waker.own_signals(), 0, "the server's driver signalled itself");
         client.shutdown();
         server.shutdown();
     }
@@ -5637,6 +5988,7 @@ mod tests {
         handle: &QuicDriverHandle,
         look: impl FnOnce(&mut Driver) -> R + Send + 'static,
     ) -> R {
+        assert!(handle.others.is_empty(), "only the first of several threads would be looked at");
         let (tx, rx) = std::sync::mpsc::channel();
         handle
             .cmd_tx
@@ -5696,8 +6048,16 @@ mod tests {
         client_ended: Ended,
     }
 
+    /// A server configuration for tests that look inside the driver.
+    fn one_thread_server() -> (Arc<crate::QuicServerConfig>, Vec<u8>) {
+        let (mut server, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        crate::apply_server_transport_options(&mut server, &crate::QuicTransportOptions::new().server_threads(1))
+            .unwrap();
+        (server, pem)
+    }
+
     fn pair(server_closes_with: Option<u32>) -> Pair {
-        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let (server_cfg, pem) = one_thread_server();
         let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
         let server_got = Arc::new(StdMutex::new(Vec::new()));
         let server_ended = Ended::default();
@@ -6004,7 +6364,7 @@ mod tests {
             fn error(&mut self, _: &mut dyn Endpoint, _: &io::Error) {}
         }
 
-        let (server_cfg, pem) = server_config_self_signed(&["localhost"], &[b"hq-interop"]).unwrap();
+        let (server_cfg, pem) = one_thread_server();
         let client_cfg = client_config_for_pem_bytes(&pem, &[b"hq-interop"]).unwrap();
         let ended = Ended::default();
         let at_server = Arc::clone(&ended);

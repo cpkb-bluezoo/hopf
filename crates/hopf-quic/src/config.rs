@@ -872,6 +872,7 @@ pub struct QuicTransportOptions {
     write_stall_timeout: Option<Option<Duration>>,
     path_mtu_discovery: Option<bool>,
     key_update_interval: Option<u64>,
+    server_threads: Option<usize>,
     max_concurrent_bidi_streams: Option<u32>,
     max_concurrent_uni_streams: Option<u32>,
     datagram_receive_buffer_size: Option<Option<usize>>,
@@ -942,6 +943,19 @@ impl QuicTransportOptions {
     /// retried as data leaves.
     pub fn send_window(mut self, value: u64) -> Self {
         self.send_window = Some(value);
+        self
+    }
+
+    /// How many threads serve a listener, each with its own socket on the
+    /// shared port and its own connections; handlers of different
+    /// connections then run at the same time. The default is one for each
+    /// processor, up to 16.
+    ///
+    /// Linux and Android only: elsewhere, and for a listener on a custom
+    /// datagram path or offering a preferred address, one thread serves.
+    /// Clients ignore this.
+    pub fn server_threads(mut self, threads: usize) -> Self {
+        self.server_threads = Some(threads.max(1));
         self
     }
 
@@ -1048,6 +1062,9 @@ pub fn apply_server_transport_options(
     }
     if let Some(a) = options.congestion_control {
         cfg.inner.congestion = a;
+    }
+    if let Some(n) = options.server_threads {
+        cfg.inner.threads = Some(n);
     }
     if let Some(on) = options.path_mtu_discovery {
         cfg.inner.path_mtu_discovery = on;

@@ -1,0 +1,14 @@
+# The hopf server for the HTTP throughput benchmark. It is a workspace of its
+# own so that it stays out of the library's builds.
+[package]
+name = "hopf-bench-server"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hopf-core = { path = "../../../crates/hopf-core" }
+hopf-http = { path = "../../../crates/hopf-http", features = ["h3"] }
+hopf-quic = { path = "../../../crates/hopf-quic" }
+
+[workspace]

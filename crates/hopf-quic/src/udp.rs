@@ -22,6 +22,24 @@ pub const UDP_SOCKET_BUFFER_SIZE: usize = 4 << 20;
 /// Bind a non-blocking UDP socket for QUIC, applying RFC 9000 §14 path-MTU
 /// hardening (Do Not Fragment on IPv4; equivalent on IPv6 where supported).
 pub fn bind_udp(addr: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
+    bind_socket(addr, false)
+}
+
+/// `count` sockets on one port, among which the kernel spreads what arrives
+/// by the sender's address. A port that something already holds is refused,
+/// as it is for one socket.
+pub(crate) fn bind_udp_shared(addr: SocketAddr, count: usize) -> io::Result<Vec<(UdpSocket, SocketAddr)>> {
+    if count <= 1 {
+        return Ok(vec![bind_udp(addr)?]);
+    }
+    // Bound alone first: sharing would admit a port another listener of this
+    // user shares, and an ephemeral port has to be chosen once.
+    let (probe, bound) = bind_udp(addr)?;
+    drop(probe);
+    (0..count).map(|_| bind_socket(bound, true)).collect()
+}
+
+fn bind_socket(addr: SocketAddr, shared: bool) -> io::Result<(UdpSocket, SocketAddr)> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -33,6 +51,12 @@ pub fn bind_udp(addr: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
     let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_SIZE);
     set_dont_fragment(&socket, domain)?;
     socket.set_nonblocking(true)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if shared {
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = shared;
     socket.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = socket.into();
     let local_addr = std_sock.local_addr()?;

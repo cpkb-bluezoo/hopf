@@ -1,0 +1,17 @@
+date: 2026-12-20 13:19 UTC
+commit: fatal: not a git repository (or any of the parent directories): .git
+runner: local 
+os: Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39
+cpu: Intel(R) Core(TM) i9-14900F (32 logical processors)
+memory: 32754852 kB
+java: openjdk version "25.0.5.1" 2026-11-17; OpenJDK Runtime Environment (build 25.0.5.1+2-1-24.04.1-Ubuntu); OpenJDK 64-Bit Server VM (build 25.0.5.1+2-1-24.04.1-Ubuntu, mixed mode, sharing)
+netty: 4.1.121.Final
+jetty: 12.1.16
+spring boot: 4.2.1
+tomcat: 11.0.30
+node: v20.20.2
+python: 3.12.3
+python packages: annotated-doc==0.0.7 annotated-types==0.8.0 anyio==4.16.0 click==8.5.1 fastapi==0.168.3 h11==0.16.0 httptools==0.9.0 idna==3.22 opentelemetry-api==1.46.2 pydantic==2.14.4 pydantic_core==2.50.5 starlette==1.11.2 typing-inspection==0.4.5 typing_extensions==4.16.0 uvicorn==0.58.0 uvloop==0.24.0 zttp==0.0.37
+frankenphp: FrankenPHP v1.14.2 PHP 8.6.1 Caddy v2.11.9 h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE=
+laravel: Laravel Framework 13.48.0
+hopf: 8ea2dac8e1ae1ac3d8861e4ef51d0c0a0025a093

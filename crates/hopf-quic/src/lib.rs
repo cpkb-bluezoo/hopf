@@ -24,6 +24,7 @@ mod runtime_ext;
 mod stream;
 mod token_store;
 mod udp;
+mod waker;
 
 pub use crypto::{
     hopf_client_config, hopf_server_config, try_hopf_client_config, try_hopf_server_config, HopfHandshakeData,

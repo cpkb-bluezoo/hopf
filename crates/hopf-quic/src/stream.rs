@@ -14,6 +14,7 @@ use hopf_core::{
 };
 
 use crate::driver::DriverCmd;
+use crate::waker::DriverWaker;
 use crate::transport::types::{ConnectionHandle, StreamId};
 
 /// [`ConnHandleBackend`] for a QUIC stream — routes `with_endpoint` through
@@ -26,7 +27,7 @@ struct QuicStreamBackend {
     conn: ConnectionHandle,
     stream_id: StreamId,
     cmd_tx: std::sync::mpsc::Sender<DriverCmd>,
-    waker: Arc<mio::Waker>,
+    waker: Arc<DriverWaker>,
     execute: ExecuteFn,
 }
 
@@ -108,7 +109,7 @@ pub struct QuicStreamEndpoint {
     closing: bool,
     queues: Arc<Mutex<StreamQueues>>,
     cmd_tx: std::sync::mpsc::Sender<DriverCmd>,
-    waker: Arc<mio::Waker>,
+    waker: Arc<DriverWaker>,
     execute: ExecuteFn,
     write_ready: Option<WriteReadyCallback>,
     read_paused: bool,
@@ -128,7 +129,7 @@ impl QuicStreamEndpoint {
         security: SecurityInfo,
         queues: Arc<Mutex<StreamQueues>>,
         cmd_tx: std::sync::mpsc::Sender<DriverCmd>,
-        waker: Arc<mio::Waker>,
+        waker: Arc<DriverWaker>,
         execute: ExecuteFn,
     ) -> Self {
         Self {
