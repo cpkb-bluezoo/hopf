@@ -15,10 +15,10 @@ pub(crate) struct InvalidHuffman;
 /// Write `value` Huffman-coded if that's shorter, else raw, setting the `H`
 /// bit (`1 << prefix_bits`) accordingly.
 pub(crate) fn write(out: &mut Vec<u8>, value: &[u8], prefix_bits: u8, first_byte_bits: u8) {
-    let encoded = huffman::encode(value);
-    if encoded.len() < value.len() {
-        prefix_int::encode(out, encoded.len() as u64, prefix_bits, first_byte_bits | (1 << prefix_bits));
-        out.extend_from_slice(&encoded);
+    let coded = huffman::encoded_len(value);
+    if coded < value.len() {
+        prefix_int::encode(out, coded as u64, prefix_bits, first_byte_bits | (1 << prefix_bits));
+        huffman::encode_into(out, value);
     } else {
         prefix_int::encode(out, value.len() as u64, prefix_bits, first_byte_bits);
         out.extend_from_slice(value);

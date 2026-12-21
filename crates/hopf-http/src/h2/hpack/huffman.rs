@@ -381,35 +381,40 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Error> {
 ///
 /// The last byte is padded with `1`-bits if necessary (EOS prefix per RFC 7541 §5.2).
 pub fn encode(plaintext: &[u8]) -> Vec<u8> {
-    let mut current_byte: u32 = 0;
-    let mut bits_in_byte: u8 = 0;
     let mut out = Vec::with_capacity(plaintext.len());
+    encode_into(&mut out, plaintext);
+    out
+}
 
+/// Length in bytes of the Huffman coding of `plaintext`, without coding it.
+pub fn encoded_len(plaintext: &[u8]) -> usize {
+    let bits: usize = plaintext
+        .iter()
+        .map(|&b| usize::from(HUFFMAN_CODES[b as usize].1))
+        .sum();
+    bits.div_ceil(8)
+}
+
+/// Append the Huffman coding of `plaintext` to `out`, padded as [`encode`].
+pub fn encode_into(out: &mut Vec<u8>, plaintext: &[u8]) {
+    // Bits not yet written sit in the low `pending` bits of `acc`; codes are
+    // at most 30 bits and fewer than 8 are pending, so `acc` never overflows
+    // into bits that matter.
+    let mut acc: u64 = 0;
+    let mut pending: u32 = 0;
     for &b in plaintext {
         let (code, nbits) = HUFFMAN_CODES[b as usize];
-        let mut remaining = nbits;
-        while remaining > 0 {
-            let space = 8 - bits_in_byte;
-            let take = remaining.min(space);
-            let shift = remaining - take;
-            let bits = (code >> shift) & ((1 << take) - 1);
-            current_byte = (current_byte << take) | bits;
-            bits_in_byte += take;
-            remaining -= take;
-            if bits_in_byte == 8 {
-                out.push(current_byte as u8);
-                current_byte = 0;
-                bits_in_byte = 0;
-            }
+        acc = (acc << nbits) | u64::from(code);
+        pending += u32::from(nbits);
+        while pending >= 8 {
+            pending -= 8;
+            out.push((acc >> pending) as u8);
         }
     }
-
-    if bits_in_byte > 0 {
-        let pad = 8 - bits_in_byte;
-        current_byte = (current_byte << pad) | ((1u32 << pad) - 1);
-        out.push(current_byte as u8);
+    if pending > 0 {
+        let pad = 8 - pending;
+        out.push(((acc << pad) as u8) | ((1u8 << pad) - 1));
     }
-    out
 }
 
 #[cfg(test)]
@@ -431,5 +436,26 @@ mod tests {
         let encoded = &[0x64, 0x02];
         let decoded = decode(encoded).unwrap();
         assert_eq!(decoded, b"302");
+    }
+
+    #[test]
+    fn encoded_len_is_the_length_encode_gives() {
+        let mut all: Vec<u8> = (0..=255).collect();
+        all.extend_from_slice(b"www.example.com");
+        for text in [&b""[..], b"a", b"no-cache", b"custom-key", &all[..]] {
+            assert_eq!(encoded_len(text), encode(text).len(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn encode_into_appends_what_encode_returns() {
+        let mut all: Vec<u8> = (0..=255).collect();
+        all.extend_from_slice(b"Mon, 21 Dec 2026 10:00:00 GMT");
+        for text in [&b""[..], b"a", b"custom-value", &all[..]] {
+            let mut out = vec![0xaa, 0xbb];
+            encode_into(&mut out, text);
+            assert_eq!(&out[..2], &[0xaa, 0xbb]);
+            assert_eq!(&out[2..], &encode(text)[..], "{text:?}");
+        }
     }
 }

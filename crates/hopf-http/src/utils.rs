@@ -221,11 +221,33 @@ pub fn http_request_method_must_not_have_content(method: &str) -> bool {
 /// Current time as a `Date` response header value: IMF-fixdate, always GMT
 /// (RFC 9110 §5.6.7, §6.6.1).
 pub fn http_date_now() -> String {
-    let secs = std::time::SystemTime::now()
+    date_for(unix_now())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64;
-    format_http_date(secs)
+        .as_secs() as i64
+}
+
+/// The date for `secs`, formatted once for each second a thread asks for it:
+/// every response carries one, and a busy server sends many in a second.
+fn date_for(secs: i64) -> String {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(i64, String)>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        match &*last {
+            Some((at, date)) if *at == secs => date.clone(),
+            _ => {
+                let date = format_http_date(secs);
+                *last = Some((secs, date.clone()));
+                date
+            }
+        }
+    })
 }
 
 /// Format a Unix timestamp as IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
@@ -569,6 +591,25 @@ mod tests {
             t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
             784111777
         );
+    }
+
+    #[test]
+    fn the_date_header_follows_the_clock_to_the_second() {
+        assert_eq!(date_for(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        // The same second again, then the next, then back: the cache must
+        // never hand out the date of another second.
+        assert_eq!(date_for(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(date_for(784_111_778), "Sun, 06 Nov 1994 08:49:38 GMT");
+        assert_eq!(date_for(784_111_777), "Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(date_for(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+    }
+
+    #[test]
+    fn http_date_now_is_the_current_second() {
+        let before = format_http_date(unix_now());
+        let date = http_date_now();
+        let after = format_http_date(unix_now());
+        assert!(date == before || date == after, "{date} not within {before}..{after}");
     }
 }
 
