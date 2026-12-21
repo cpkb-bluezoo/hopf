@@ -23,7 +23,7 @@ use hopf_http::{
 use hopf_quic::{
     CongestionAlgorithm,
     apply_client_transport_options, apply_server_transport_options, client_config_from_pem_with, connect_quic, hopf_server_config,
-    listen_quic, server_config_from_pem_with, HopfTlsBuildParams, QuicConnectConfig,
+    listen_quic, HopfTlsBuildParams, QuicConnectConfig,
     QuicDriverHandle, QuicListenConfig, QuicListenHardening, QuicPreferredAddress, QuicTlsOptions, QuicTransportOptions, QuicVersion,
 };
 
@@ -250,13 +250,19 @@ fn run_hq_server(interop: &InteropEnv, case: TestCase) -> io::Result<()> {
     Ok(())
 }
 
+fn build_h3_server(interop: &InteropEnv) -> io::Result<Arc<hopf_quic::QuicServerConfig>> {
+    // The credentials every case loads: the runner's key is SEC1, which the
+    // PEM loader of the configuration helpers does not take.
+    let mut params = HopfTlsBuildParams::server(load_server_creds(interop)?, vec![Bytes::from_static(hopf_quic::ALPN_H3)])
+        .with_tls(QuicTlsOptions::default());
+    if let Ok(Some(log)) = KeyLogFile::from_environment() {
+        params = params.with_key_log(Some(log));
+    }
+    Ok(hopf_server_config(params))
+}
+
 fn run_h3_server(interop: &InteropEnv) -> io::Result<()> {
-    let server = server_config_from_pem_with(
-        &interop.cert_file(),
-        &interop.key_file(),
-        &[hopf_quic::ALPN_H3],
-        QuicTlsOptions::default(),
-    )?;
+    let server = build_h3_server(interop)?;
     let www = interop.www.clone();
     let factory: Arc<dyn ServerHandlerFactory> = Arc::new(WwwFactory { www });
     let addr = bind_wildcard(interop.port)?;
@@ -812,6 +818,7 @@ impl DownloadTracker {
 #[cfg(all(test, feature = "integration"))]
 mod tests {
     use super::*;
+    use hopf_quic::server_config_from_pem_with;
     use std::collections::HashSet;
 
     /// Answers like [`WwwHandler`], noting the address each request came from.
@@ -939,5 +946,30 @@ mod key_tests {
         let creds = creds.expect("credentials");
         hopf_core::crypto::signature::EcdsaP256PrivateKey::from_pkcs8(&creds.signing_key_pkcs8)
             .expect("a key that can sign");
+    }
+
+    /// The HTTP/3 case reads the same key the other cases do.
+    #[test]
+    fn the_http3_server_loads_the_server_key_the_runner_generates() {
+        let dir = std::env::temp_dir().join(format!("hopf-interop-h3-key-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let openssl = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"])
+            .args(["-subj", "/CN=server", "-days", "1", "-keyout", "pkcs8.key", "-out", "cert.pem"])
+            .current_dir(&dir)
+            .output()
+            .expect("openssl");
+        assert!(openssl.status.success(), "{openssl:?}");
+        let openssl = std::process::Command::new("openssl")
+            .args(["ecparam", "-name", "prime256v1", "-genkey", "-out", "priv.key"])
+            .current_dir(&dir)
+            .output()
+            .expect("openssl");
+        assert!(openssl.status.success(), "{openssl:?}");
+        let mut interop = InteropEnv::from_env();
+        interop.certs = dir.clone();
+        let server = build_h3_server(&interop);
+        fs::remove_dir_all(&dir).unwrap();
+        server.expect("a server configuration");
     }
 }
