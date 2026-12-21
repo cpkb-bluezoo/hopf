@@ -337,7 +337,9 @@ fn build_trie() -> Trie {
 /// padding longer than 7 bits / with non-EOS bits.
 pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Error> {
     let trie = trie();
-    let mut out = Vec::with_capacity(encoded.len());
+    // Text of the kind sent in headers comes out about a third longer, so
+    // this is room for it without growing.
+    let mut out = Vec::with_capacity(encoded.len() + encoded.len() / 2 + 1);
     let mut cur: usize = 0; // node index
     let mut last_sym_bit_end: usize = 0; // bit position after last decoded symbol
 
@@ -457,5 +459,18 @@ mod tests {
             assert_eq!(&out[..2], &[0xaa, 0xbb]);
             assert_eq!(&out[2..], &encode(text)[..], "{text:?}");
         }
+    }
+
+    #[test]
+    fn every_byte_value_and_long_runs_round_trip() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(decode(&encode(&all)).unwrap(), all);
+        // Long runs of the shortest codes expand the most on decoding.
+        for run in [&b"0"[..], b"e", b"a", b"x"] {
+            let text = run.repeat(200);
+            assert_eq!(decode(&encode(&text)).unwrap(), text);
+        }
+        let date = b"Mon, 21 Dec 2026 10:00:00 GMT".to_vec();
+        assert_eq!(decode(&encode(&date)).unwrap(), date);
     }
 }

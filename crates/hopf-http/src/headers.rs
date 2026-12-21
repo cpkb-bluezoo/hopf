@@ -35,6 +35,13 @@ impl Headers {
         Self::default()
     }
 
+    /// Empty header set with room for `capacity` fields.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            fields: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Number of fields.
     pub fn len(&self) -> usize {
         self.fields.len()
@@ -206,6 +213,17 @@ mod tests {
         h.add_pseudo(":path", "/");
         let names: Vec<&str> = h.iter().map(|hd| hd.name.as_str()).collect();
         assert_eq!(names, [":method", ":path"]);
+    }
+
+    #[test]
+    fn with_capacity_starts_empty_and_keeps_order() {
+        let mut h = Headers::with_capacity(2);
+        assert!(h.is_empty());
+        for n in 0..10 {
+            h.add(format!("x-{n}"), "v");
+        }
+        assert_eq!(h.len(), 10);
+        assert_eq!(h.iter().next().unwrap().name, "x-0");
     }
 }
 

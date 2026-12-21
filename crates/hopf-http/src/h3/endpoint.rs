@@ -297,6 +297,7 @@ impl H3Writer {
             let block = self
                 .qpack
                 .encode_field_section(self.stream_id, headers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
+            out.reserve(block.len() + 8);
             frame::write_headers(&mut out, &block);
             self.control.shared.lock().unwrap().headers_sent = true;
             // Apply RFC 9218 urgency to the QUIC stream send scheduler.
@@ -900,7 +901,7 @@ impl H3FrameHandler for H3RequestStream {
 
         // The length is read from the fields before they move into `headers`.
         let content_length = crate::utils::parse_content_length_from_pairs(&pairs);
-        let mut headers = Headers::new();
+        let mut headers = Headers::with_capacity(pairs.len());
         for (name, value) in pairs {
             headers.add(name, value);
         }

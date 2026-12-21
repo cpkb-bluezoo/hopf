@@ -162,7 +162,7 @@ impl Decoder {
         };
 
         let mut at = a + b;
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(8);
         while at < block.len() {
             let first = block[at];
             if first & 0x80 != 0 {

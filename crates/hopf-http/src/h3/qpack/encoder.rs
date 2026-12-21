@@ -72,7 +72,9 @@ impl Encoder {
         fields: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> (Vec<u8>, Vec<u8>) {
         let base = self.known_received_count; // non-blocking policy: Base = KRC
-        let mut field_lines = Vec::new();
+        // A response's fields come to a few dozen bytes, so these start with
+        // room for them rather than growing one push at a time.
+        let mut field_lines = Vec::with_capacity(64);
         let mut instructions = Vec::new();
         let mut referenced = Vec::new();
         // One more than the largest absolute index referenced, 0 if none.
@@ -136,7 +138,7 @@ impl Encoder {
         // Base stays the Known Received Count the relative indices were
         // taken against, so Delta Base (sign 0) is the difference - and 0
         // when the section has no dynamic references (Base is then 0 too).
-        let mut section = Vec::new();
+        let mut section = Vec::with_capacity(field_lines.len() + 4);
         let encoded_ric = insert_count::encode(required_insert_count, self.table.capacity());
         prefix_int::encode(&mut section, encoded_ric, 8, 0);
         let delta_base = if required_insert_count == 0 { 0 } else { base - required_insert_count };
