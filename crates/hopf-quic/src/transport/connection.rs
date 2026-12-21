@@ -1253,7 +1253,16 @@ impl Connection {
                     // (Appendix A.9). The packet is not declared lost: that
                     // still waits for the acknowledgement the probe elicits.
                     match self.loss.oldest_ack_eliciting_frames(probe) {
-                        Some(frames) => self.requeue_probe_frames(probe, frames),
+                        Some(frames) => {
+                            // Two datagrams while the handshake is under
+                            // way (section 6.2.4 allows it): a loss of the
+                            // one would cost a timeout twice as long, and
+                            // the handshake is where each one is seconds.
+                            if probe != SpaceId::Data {
+                                self.requeue_probe_frames(probe, frames.clone());
+                            }
+                            self.requeue_probe_frames(probe, frames);
+                        }
                         None => self.pto_ping_pending[space_index(probe)] = true,
                     }
                     if probe == SpaceId::Data {
@@ -6158,6 +6167,49 @@ mod tests {
             probe.iter().any(|(ty, fr)| *ty == Some(TYPE_INITIAL) && fr.iter().any(|f| matches!(f, Frame::Crypto { offset: 0, .. }))),
             "probe does not repeat the CRYPTO data: {probe:?}"
         );
+    }
+
+    /// RFC 9002 section 6.2.4: a probe sent while the handshake is under way
+    /// is two datagrams, so that one loss does not cost another, longer
+    /// timeout: every doubling of the timeout is a wait of seconds, and at 30%
+    /// loss four in a row are lost often enough to stall a handshake for
+    /// longer than a peer waits for it.
+    #[test]
+    fn a_handshake_probe_is_two_datagrams() {
+        let now = Instant::now();
+        let mut conn = Connection::new_client(
+            now,
+            "127.0.0.1:4433".parse().unwrap(),
+            "localhost",
+            HandshakeConfig {
+                role: HandshakeRole::Client,
+                mode: HandshakeMode::Quic,
+                alpn: vec![Bytes::from_static(b"hq-interop")],
+                kx_policy: KxPolicy::classical_only(),
+                ..Default::default()
+            },
+            ConnectionId::from_slice(&[1; 8]),
+            ConnectionId::from_slice(&[2; 8]),
+            &[QuicVersion::V1],
+            QuicVersion::V1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            FlowControlLimits::default(),
+            CongestionAlgorithm::default(),
+        );
+        let first = drain_frames(&mut conn, now);
+        assert!(carries(&first, |f| matches!(f, Frame::Crypto { .. })), "first flight");
+        let later = now + Duration::from_secs(2);
+        conn.handle_timeout(later);
+        let probe = drain_frames(&mut conn, later);
+        let copies = probe
+            .iter()
+            .filter(|(ty, fr)| *ty == Some(TYPE_INITIAL) && fr.iter().any(|f| matches!(f, Frame::Crypto { offset: 0, .. })))
+            .count();
+        assert_eq!(copies, 2, "the probe was {copies} datagram(s) carrying the ClientHello: {probe:?}");
     }
 
     /// RFC 9002 section 7.5: the one packet a Probe Timeout sends may exceed
