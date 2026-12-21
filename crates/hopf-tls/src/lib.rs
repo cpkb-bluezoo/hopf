@@ -844,6 +844,193 @@ mod integration_tests {
         rt.shutdown();
     }
 
+    /// The TLS 1.3 counterpart of the test above. A `rustls` client reusing
+    /// one `ClientConfig` must have its second connection accepted as a
+    /// resumption by a Hopf TLS 1.3 server holding a ticket key. A Hopf
+    /// client and server agreeing with each other proves nothing here: the
+    /// pre-shared key and its binder are derived on both sides by the same
+    /// code, so a shared mistake in them would go unseen.
+    #[test]
+    fn rustls_tls13_client_resumes_second_connection_against_hopf_tls13_ticket_server() {
+        let (_dir, cert_path, key_path, certified) = write_temp_pem("tls13-resume");
+        let creds = hopf_core::server_credentials_from_pem(&cert_path, &key_path).unwrap();
+
+        struct Tls13TicketAcceptor {
+            config: hopf_core::tls::HandshakeConfig,
+        }
+        impl hopf_core::TlsAcceptor for Tls13TicketAcceptor {
+            fn accept(&self) -> hopf_core::TlsVariant {
+                hopf_core::TlsVariant::V13(hopf_core::tls::TlsRecordEngine::new(self.config.clone()))
+            }
+        }
+        let acceptor: hopf_core::SharedTlsAcceptor = Arc::new(Tls13TicketAcceptor {
+            config: hopf_core::tls::HandshakeConfig {
+                role: hopf_core::tls::HandshakeRole::Server,
+                mode: hopf_core::tls::HandshakeMode::TcpRecordLayer,
+                server: Some(creds),
+                ticket_key: Some(hopf_core::TicketKeys::single([0x42u8; 32])),
+                ..Default::default()
+            },
+        });
+
+        let rt = Runtime::start(RuntimeConfig { worker_threads: 1, ..Default::default() }).unwrap();
+        let (addr, _) = rt
+            .add_tcp_listener(
+                TcpListenerConfig::new("127.0.0.1:0".parse().unwrap(), || {
+                    Box::new(TlsEcho { alpn_seen: Arc::new(Mutex::new(None)), ready: Arc::new(Mutex::new(false)) })
+                        as Box<dyn ProtocolHandler>
+                })
+                .with_tls(acceptor),
+            )
+            .unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3 is a valid restricted version list")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let round_trip = |payload: &[u8]| -> rustls::HandshakeKind {
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let conn = ClientConnection::new(Arc::clone(&client_cfg), server_name).unwrap();
+            let sock = StdTcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut tls = StreamOwned::new(conn, sock);
+            tls.write_all(payload).unwrap();
+            tls.flush().unwrap();
+            let mut buf = [0u8; 32];
+            let n = tls.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], payload);
+            tls.conn.handshake_kind().expect("handshake completed")
+        };
+
+        assert_eq!(round_trip(b"first"), rustls::HandshakeKind::Full, "first connection has no ticket to offer yet");
+        assert_eq!(
+            round_trip(b"second"),
+            rustls::HandshakeKind::Resumed,
+            "second connection should resume via the ticket issued on the first"
+        );
+
+        rt.shutdown();
+    }
+
+    /// The other half of the TLS 1.3 resumption proof: a Hopf client that
+    /// keeps the ticket a `rustls` server issued must have it accepted when
+    /// it offers it on a second connection. The binder a client computes is
+    /// checked only by the server, so only an independent server shows it to
+    /// be right.
+    #[test]
+    fn hopf_tls13_client_resumes_second_connection_against_rustls_server() {
+        let (_dir, _cert_path, _key_path, certified) = write_temp_pem("tls13-resume-rev");
+
+        let server_certs = vec![certified.cert.der().clone()];
+        let server_key = rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(server_certs, server_key)
+                .unwrap(),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let mut kinds = Vec::new();
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let conn = rustls::ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+                let mut tls = StreamOwned::new(conn, sock);
+                let mut buf = [0u8; 64];
+                let n = tls.read(&mut buf).unwrap();
+                tls.write_all(&buf[..n]).unwrap();
+                tls.flush().unwrap();
+                kinds.push(tls.conn.handshake_kind().expect("handshake completed"));
+            }
+            kinds
+        });
+
+        // One connector, and so one ticket store, for both connections.
+        struct ResumingConnector {
+            trust: hopf_core::crypto::trust::TrustStore,
+            tickets: Arc<hopf_core::tls::ClientTicketStore>,
+        }
+        impl hopf_core::TlsConnector for ResumingConnector {
+            fn connect(&self, server_name: &str) -> std::io::Result<hopf_core::TlsVariant> {
+                Ok(hopf_core::TlsVariant::V13(hopf_core::tls::TlsRecordEngine::new(
+                    hopf_core::tls::HandshakeConfig {
+                        role: hopf_core::tls::HandshakeRole::Client,
+                        mode: hopf_core::tls::HandshakeMode::TcpRecordLayer,
+                        server_name: Some(server_name.to_string()),
+                        trust_store: Some(self.trust.clone()),
+                        ticket_store: Some(Arc::clone(&self.tickets)),
+                        ..Default::default()
+                    },
+                )))
+            }
+        }
+        let mut trust = hopf_core::crypto::trust::TrustStore::new();
+        trust.add_anchor(hopf_core::Bytes::copy_from_slice(certified.cert.der().as_ref()));
+        let connector: hopf_core::SharedTlsConnector =
+            Arc::new(ResumingConnector { trust, tickets: hopf_core::tls::ClientTicketStore::shared() });
+
+        struct EchoProbe {
+            payload: &'static [u8],
+            echoed: Arc<Mutex<Vec<u8>>>,
+        }
+        impl ProtocolHandler for EchoProbe {
+            fn connected(&mut self, _endpoint: &mut dyn Endpoint) {}
+            fn security_established(&mut self, endpoint: &mut dyn Endpoint, _info: &SecurityInfo) {
+                endpoint.send(self.payload);
+            }
+            fn receive(&mut self, _endpoint: &mut dyn Endpoint, buf: &mut hopf_core::LoopBuf) {
+                hopf_core::with_slice(buf, |data| {
+                    self.echoed.lock().unwrap().extend_from_slice(data);
+                    *data = &[];
+                });
+            }
+            fn disconnected(&mut self, _endpoint: &mut dyn Endpoint) {}
+            fn error(&mut self, _endpoint: &mut dyn Endpoint, _err: &std::io::Error) {}
+        }
+
+        let rt = Runtime::start(RuntimeConfig { worker_threads: 1, ..Default::default() }).unwrap();
+        for payload in [&b"first"[..], &b"second"[..]] {
+            let echoed = Arc::new(Mutex::new(Vec::new()));
+            let echoed2 = Arc::clone(&echoed);
+            let payload: &'static [u8] = Box::leak(payload.to_vec().into_boxed_slice());
+            rt.connect(
+                TcpConnectorConfig::new(addr, move || {
+                    Box::new(EchoProbe { payload, echoed: Arc::clone(&echoed2) }) as Box<dyn ProtocolHandler>
+                })
+                .with_tls(Arc::clone(&connector), "localhost"),
+            )
+            .unwrap();
+            for _ in 0..150 {
+                if echoed.lock().unwrap().as_slice() == payload {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(echoed.lock().unwrap().as_slice(), payload);
+            // Let the client take the server's ticket off the wire before
+            // the next connection looks for it.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        rt.shutdown();
+
+        let kinds = server_thread.join().unwrap();
+        assert_eq!(kinds[0], rustls::HandshakeKind::Full, "first connection has no ticket to offer yet");
+        assert_eq!(kinds[1], rustls::HandshakeKind::Resumed, "second connection should resume via the ticket from the first");
+    }
+
     // -------------------------------------------------------------------
     // mTLS (client certificate authentication) — real interop, both TLS
     // versions and both directions, matching the rigor of the server-cert

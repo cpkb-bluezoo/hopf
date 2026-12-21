@@ -1644,9 +1644,12 @@ impl HandshakeEngine {
             // carries no key ID, so there's no cheaper way to tell which
             // one sealed it.
             if let Some(payload) = ticket_keys.decrypt_candidates().find_map(|key| open_ticket(key, identity)) {
-                // Verify binder over truncated ClientHello (drop last binder entry = 33 bytes).
-                if encoded.len() > 33 && binder.len() == 32 {
-                    let truncated = &encoded[..encoded.len() - 33];
+                // Verify the binder over the ClientHello as far as the end of the
+                // identities: the binders list goes, with its 2-byte length (a
+                // single 32-byte binder is 1 + 32 bytes) (RFC 8446 section 4.2.11.2).
+                const BINDERS_LIST_LEN: usize = 2 + 1 + 32;
+                if encoded.len() > BINDERS_LIST_LEN && binder.len() == 32 {
+                    let truncated = &encoded[..encoded.len() - BINDERS_LIST_LEN];
                     let trunc_hash = TranscriptHash::from_bytes(PSK_HASH.hash(truncated));
                     let expected = compute_psk_binder(PSK_HASH, &payload.psk, &trunc_hash, dtls);
                     if binder.as_ref() == expected.as_bytes() {

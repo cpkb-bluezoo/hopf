@@ -453,19 +453,21 @@ fn build_client_hello_inner(
         let binders_vector_len = binder_entries_len as u16; // length of binder entries only
         let ext_payload_len = id_list.len() + 2 + binder_entries_len;
 
-        // Truncated CH includes binders' 2-byte length but not the binder bytes
-        // (RFC 8446 §4.2.11.2). Length fields still cover the binders.
+        // The partial ClientHello ends where the binders list begins, so it
+        // leaves out the list's own 2-byte length as well as the binders
+        // (RFC 8446 section 4.2.11.2). The length fields in it still count
+        // the whole list.
+        let binders_list_len = 2 + binder_entries_len;
         let mut trunc_ext = extensions.clone();
         trunc_ext.extend_from_slice(&ext::PRE_SHARED_KEY.to_be_bytes());
         trunc_ext.extend_from_slice(&(ext_payload_len as u16).to_be_bytes());
         trunc_ext.extend_from_slice(&id_list);
-        trunc_ext.extend_from_slice(&binders_vector_len.to_be_bytes());
 
-        let full_ext_len = trunc_ext.len() + binder_entries_len;
+        let full_ext_len = trunc_ext.len() + binders_list_len;
         let mut trunc_body = body.clone();
         trunc_body.extend_from_slice(&(full_ext_len as u16).to_be_bytes());
         trunc_body.extend_from_slice(&trunc_ext);
-        let full_body_len = trunc_body.len() + binder_entries_len;
+        let full_body_len = trunc_body.len() + binders_list_len;
         let mut trunc_msg = BytesMut::with_capacity(4 + trunc_body.len());
         trunc_msg.extend_from_slice(&[HandshakeType::ClientHello as u8]);
         trunc_msg.extend_from_slice(&[
