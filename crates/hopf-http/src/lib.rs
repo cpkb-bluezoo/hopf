@@ -30,6 +30,7 @@ mod dispatch;
 mod integration;
 
 mod error;
+mod fasthash;
 mod headers;
 mod limits;
 mod pseudo_headers;

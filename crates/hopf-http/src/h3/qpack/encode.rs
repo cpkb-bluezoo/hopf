@@ -25,10 +25,10 @@ fn integer(out: &mut Vec<u8>, value: u64, prefix: u8, bits: u8) {
 /// (RFC 9204 §4.1.2 references RFC 7541 Appendix B).
 fn string(out: &mut Vec<u8>, value: &str) {
     let raw = value.as_bytes();
-    let encoded = huffman::encode(raw);
-    if encoded.len() < raw.len() {
-        integer(out, encoded.len() as u64, 7, 0x80);
-        out.extend_from_slice(&encoded);
+    let coded = huffman::encoded_len(raw);
+    if coded < raw.len() {
+        integer(out, coded as u64, 7, 0x80);
+        huffman::encode_into(out, raw);
     } else {
         integer(out, raw.len() as u64, 7, 0);
         out.extend_from_slice(raw);

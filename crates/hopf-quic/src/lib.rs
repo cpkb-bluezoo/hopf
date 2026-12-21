@@ -14,6 +14,7 @@ mod driver;
 mod transport;
 mod error;
 mod hooks;
+mod idmap;
 mod qlog;
 mod qlog_events;
 mod qlog_frames;

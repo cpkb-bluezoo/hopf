@@ -34,8 +34,21 @@ impl MessageBodyTracker {
         if self.skip {
             return Ok(());
         }
+        self.begin_message_with(parse_content_length_from_pairs(pairs), forbid_body)
+    }
+
+    /// [`Self::begin_message`] for a caller that has read the Content-Length
+    /// from the fields already, and has no further use for them here.
+    pub fn begin_message_with(
+        &mut self,
+        content_length: Result<Option<u64>, ()>,
+        forbid_body: bool,
+    ) -> Result<(), ()> {
+        if self.skip {
+            return Ok(());
+        }
         self.finish_message()?;
-        let cl = parse_content_length_from_pairs(pairs)?;
+        let cl = content_length?;
         if forbid_body {
             if cl.is_some_and(|n| n > 0) {
                 return Err(());
@@ -146,5 +159,28 @@ mod tests {
         );
         t.begin_message(&pairs(&[]), true).unwrap();
         assert!(t.add_data(1).is_err());
+    }
+
+    #[test]
+    fn a_length_read_beforehand_opens_the_message_as_the_fields_would() {
+        let fields = pairs(&[(":method", "POST"), ("content-length", "5")]);
+        let mut from_fields = MessageBodyTracker::default();
+        from_fields.begin_message(&fields, false).unwrap();
+        let mut beforehand = MessageBodyTracker::default();
+        beforehand.begin_message_with(parse_content_length_from_pairs(&fields), false).unwrap();
+        assert!(from_fields.add_data(5).is_ok() && beforehand.add_data(5).is_ok());
+        assert_eq!(from_fields.finish_message(), beforehand.finish_message());
+
+        // A length that cannot be read is refused the same way.
+        let bad = pairs(&[("content-length", "5"), ("content-length", "6")]);
+        let mut a = MessageBodyTracker::default();
+        let mut b = MessageBodyTracker::default();
+        assert_eq!(a.begin_message(&bad, false), b.begin_message_with(parse_content_length_from_pairs(&bad), false));
+        assert!(b.begin_message_with(parse_content_length_from_pairs(&bad), false).is_err());
+
+        // And a tunnel does not mind it, as before.
+        let mut skipping = MessageBodyTracker::default();
+        skipping.set_skip(true);
+        assert!(skipping.begin_message_with(parse_content_length_from_pairs(&bad), false).is_ok());
     }
 }

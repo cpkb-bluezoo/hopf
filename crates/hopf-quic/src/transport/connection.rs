@@ -3,11 +3,12 @@
 //! QUIC connection state machine (minimal echo subset).
 
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::idmap::{IdMap, IdSet};
 use crate::qlog::QlogSink;
 use crate::token_store::TokenStore;
 use crate::qlog_events::{INITIATOR_LOCAL, INITIATOR_REMOTE};
@@ -99,7 +100,7 @@ struct Space {
     /// Lost CRYPTO chunks to resend at their original offsets (before new data).
     crypto_retransmit: VecDeque<(u64, Bytes)>,
     /// Ack-eliciting packets received since the last ACK was sent.
-    pending_ack: HashSet<u64>,
+    pending_ack: IdSet<u64>,
     /// Packet numbers received and still to be reported in ACK frames, as
     /// `(low, high)` inclusive ranges in ascending order.
     received: Vec<(u64, u64)>,
@@ -122,7 +123,7 @@ impl Space {
             crypto_send_offset: 0,
             crypto_pending: VecDeque::new(),
             crypto_retransmit: VecDeque::new(),
-            pending_ack: HashSet::new(),
+            pending_ack: IdSet::default(),
             received: Vec::new(),
             largest_received_at: None,
             forgotten_up_to: None,
@@ -253,7 +254,7 @@ struct StreamPacket {
     headroom: usize,
     frames: Vec<RecoverableFrame>,
     /// What an ACK frame in it covers, to be restored if it is withheld.
-    acked: Option<HashSet<u64>>,
+    acked: Option<IdSet<u64>>,
 }
 
 /// In-tree QUIC connection.
@@ -306,7 +307,7 @@ pub struct Connection {
     local_idle_timeout_ms: u64,
     last_activity: Instant,
     security_info: Option<SecurityInfo>,
-    streams: HashMap<StreamId, StreamState>,
+    streams: IdMap<StreamId, StreamState>,
     next_local_bi: u64,
     next_local_uni: u64,
     next_remote_bi_expected: u64,
@@ -715,7 +716,7 @@ impl Connection {
             local_idle_timeout_ms,
             last_activity: now,
             security_info: None,
-            streams: HashMap::new(),
+            streams: IdMap::default(),
             next_local_bi: 0,
             next_local_uni: 0,
             next_remote_bi_expected: 0,
@@ -898,7 +899,7 @@ impl Connection {
             local_idle_timeout_ms,
             last_activity: now,
             security_info: None,
-            streams: HashMap::new(),
+            streams: IdMap::default(),
             next_local_bi: 0,
             next_local_uni: 0,
             next_remote_bi_expected: 0,
@@ -2991,7 +2992,14 @@ impl Connection {
         // section 7.8: only the former lets acknowledgements grow the window).
         let mut window_limited = false;
         let mut conn_blocked = false;
-        let ids: Vec<StreamId> = self.streams.keys().copied().collect();
+        // Only streams with something to send: the rest would find nothing
+        // to take, and most streams are idle at any one time.
+        let ids: Vec<StreamId> = self
+            .streams
+            .iter()
+            .filter(|(_, st)| st.send.has_data())
+            .map(|(id, _)| *id)
+            .collect();
         // Streams share a packet while it has room (RFC 9000 section 12.4).
         let mut open: Option<StreamPacket> = None;
         let mut control = self.control_for_data(now);
@@ -6303,6 +6311,37 @@ mod tests {
         conn.streams.get_mut(&id).unwrap().send.max_data = u64::MAX;
         conn.write_stream(id, &vec![0xab; 200_000]).unwrap();
         assert_within_max_datagram(&drain_lens(&mut conn, now));
+    }
+
+    #[test]
+    fn flush_sends_only_the_streams_with_something_to_send() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let mut ids = Vec::new();
+        while ids.len() < 50 {
+            let Some(id) = conn.open_bi() else { break };
+            conn.streams.get_mut(&id).unwrap().send.max_data = u64::MAX;
+            ids.push(id);
+        }
+        assert!(ids.len() >= 20, "only {} streams opened", ids.len());
+        // Most streams are idle: a stream with data, one with only a FIN,
+        // and the rest with nothing queued.
+        conn.write_stream(ids[7], b"hello").unwrap();
+        conn.finish_stream(ids[7]).unwrap();
+        conn.finish_stream(ids[13]).unwrap();
+        let packets = drain_frames(&mut conn, now);
+        let mut sent = Vec::new();
+        for (_, frames) in &packets {
+            for frame in frames {
+                if let Frame::Stream { id, data, fin, .. } = frame {
+                    sent.push((*id, data.to_vec(), *fin));
+                }
+            }
+        }
+        sent.sort_by_key(|(id, _, _)| id.as_u64());
+        let mut expected = vec![(ids[7], b"hello".to_vec(), true), (ids[13], Vec::new(), true)];
+        expected.sort_by_key(|(id, _, _)| id.as_u64());
+        assert_eq!(sent, expected);
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 //! RFC 9204 Appendix A — QPACK static table (indices 0–98).
 
+use std::sync::OnceLock;
+
+use crate::fasthash::FastMap;
+
 /// A QPACK static-table entry (indices are zero-based).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticEntry {
@@ -147,17 +151,34 @@ pub static STATIC_TABLE: &[StaticEntry] = &[
     StaticEntry { name: "x-frame-options", value: "sameorigin" },                // 98
 ];
 
+/// The static table by name: for each name, the index of its first entry,
+/// and the (value, index) of each of its entries. The table is searched on
+/// every response, and a scan of all 99 entries per header showed up in
+/// profiles.
+fn by_name() -> &'static FastMap<&'static str, Vec<(&'static str, usize)>> {
+    static MAP: OnceLock<FastMap<&'static str, Vec<(&'static str, usize)>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map: FastMap<&'static str, Vec<(&'static str, usize)>> = FastMap::default();
+        for (index, entry) in STATIC_TABLE.iter().enumerate() {
+            map.entry(entry.name).or_default().push((entry.value, index));
+        }
+        map
+    })
+}
+
 /// Look up an exact static entry.
 pub fn find(name: &str, value: &str) -> Option<usize> {
-    STATIC_TABLE
+    by_name()
+        .get(name)?
         .iter()
-        .position(|entry| entry.name == name && entry.value == value)
+        .find(|(v, _)| *v == value)
+        .map(|(_, index)| *index)
 }
 
 /// Look up a static name (first matching index; any index with that name is
 /// valid for an Indexed Name With Literal Value reference).
 pub fn find_name(name: &str) -> Option<usize> {
-    STATIC_TABLE.iter().position(|entry| entry.name == name)
+    by_name().get(name)?.first().map(|(_, index)| *index)
 }
 
 /// RFC 9204 §3.2.1 dynamic-table entry size: name+value lengths plus 32
@@ -318,5 +339,20 @@ mod tests {
         assert_eq!(find("server", ""), Some(92));
         assert_eq!(find("user-agent", ""), Some(95));
         assert_eq!(find_name("content-type"), Some(44));
+    }
+
+    #[test]
+    fn lookups_give_the_first_matching_entry() {
+        for entry in STATIC_TABLE {
+            let exact = STATIC_TABLE
+                .iter()
+                .position(|e| e.name == entry.name && e.value == entry.value);
+            assert_eq!(find(entry.name, entry.value), exact, "{entry:?}");
+            let named = STATIC_TABLE.iter().position(|e| e.name == entry.name);
+            assert_eq!(find_name(entry.name), named, "{entry:?}");
+        }
+        assert_eq!(find(":status", "299"), None);
+        assert_eq!(find("x-not-in-the-table", ""), None);
+        assert_eq!(find_name("x-not-in-the-table"), None);
     }
 }

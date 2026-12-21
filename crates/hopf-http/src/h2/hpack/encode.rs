@@ -91,10 +91,10 @@ impl Encoder {
 
 /// Write `value` as a Huffman-or-raw string literal, choosing whichever is shorter.
 fn encode_string(out: &mut Vec<u8>, raw: &[u8]) {
-    let huffman = huffman::encode(raw);
-    if huffman.len() < raw.len() {
-        encode_int(out, huffman.len(), 7, 0x80);
-        out.extend_from_slice(&huffman);
+    let coded = huffman::encoded_len(raw);
+    if coded < raw.len() {
+        encode_int(out, coded, 7, 0x80);
+        huffman::encode_into(out, raw);
     } else {
         encode_int(out, raw.len(), 7, 0x00);
         out.extend_from_slice(raw);

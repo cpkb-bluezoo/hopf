@@ -2,7 +2,7 @@
 
 //! HTTP/3 server connection and request-stream adapters.
 
-use std::collections::HashMap;
+use crate::fasthash::FastMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -297,6 +297,7 @@ impl H3Writer {
             let block = self
                 .qpack
                 .encode_field_section(self.stream_id, headers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
+            out.reserve(block.len() + 8);
             frame::write_headers(&mut out, &block);
             self.control.shared.lock().unwrap().headers_sent = true;
             // Apply RFC 9218 urgency to the QUIC stream send scheduler.
@@ -898,9 +899,11 @@ impl H3FrameHandler for H3RequestStream {
             return;
         }
 
-        let mut headers = Headers::new();
-        for (name, value) in &pairs {
-            headers.add(name.clone(), value.clone());
+        // The length is read from the fields before they move into `headers`.
+        let content_length = crate::utils::parse_content_length_from_pairs(&pairs);
+        let mut headers = Headers::with_capacity(pairs.len());
+        for (name, value) in pairs {
+            headers.add(name, value);
         }
         self.capsule_mode = crate::capsule::capsule_protocol_enabled(&headers);
         {
@@ -928,7 +931,7 @@ impl H3FrameHandler for H3RequestStream {
             let forbid = headers
                 .method()
                 .is_some_and(crate::utils::http_request_method_must_not_have_content);
-            if self.body_tracker.begin_message(&pairs, forbid).is_err() {
+            if self.body_tracker.begin_message_with(content_length, forbid).is_err() {
                 self.malformed = true;
                 return;
             }
@@ -1138,14 +1141,14 @@ pub(crate) struct H3PeerState {
     /// [`crate::h3::client::H3ClientConnection`] `open_bi` calls.
     pub(crate) goaway_received: Option<u64>,
     /// PRIORITY_UPDATE / Priority header — latest signal per request stream.
-    pub(crate) stream_priority: HashMap<u64, PriorityParams>,
+    pub(crate) stream_priority: FastMap<u64, PriorityParams>,
     /// Per-urgency active non-incremental stream (RFC 9218 §4.2 / §10).
     pub(crate) non_inc_active: [Option<u64>; 8],
     /// Request streams whose response body is held back because another
     /// stream owns the non-incremental slot, by stream id: the handle to
     /// poke when a slot is released, so the stream's `receive` runs again
     /// and its flush retries the claim.
-    pub(crate) non_inc_waiters: HashMap<u64, ConnHandle>,
+    pub(crate) non_inc_waiters: FastMap<u64, ConnHandle>,
 }
 
 fn claim_non_inc_slot(state: &mut H3PeerState, stream_id: u64, p: PriorityParams) -> bool {

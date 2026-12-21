@@ -9,7 +9,7 @@
 //! hopf's own decoder can safely advertise `SETTINGS_QPACK_BLOCKED_STREAMS
 //! = 0`.
 
-use std::collections::HashMap;
+use crate::fasthash::FastMap;
 
 use super::dynamic::DynamicTable;
 use super::encoder_stream;
@@ -29,12 +29,12 @@ pub(crate) struct Encoder {
     /// Streams whose last encoded field section had a non-zero Required
     /// Insert Count and are still awaiting a Section Acknowledgment
     /// (RFC 9204 §4.4.1).
-    pending_section_ack: HashMap<u64, u64>,
+    pending_section_ack: FastMap<u64, u64>,
     /// Per-outstanding (not yet acknowledged/cancelled) stream: the
     /// Required Insert Count it was encoded with, and the absolute indices
     /// it references, so [`Self::on_section_acknowledgment`] /
     /// [`Self::on_stream_cancellation`] can release the right table refs.
-    outstanding: HashMap<u64, (u64, Vec<u64>)>,
+    outstanding: FastMap<u64, (u64, Vec<u64>)>,
 }
 
 impl Encoder {
@@ -43,8 +43,8 @@ impl Encoder {
             table: DynamicTable::new(capacity),
             known_received_count: 0,
             sent_insert_count: 0,
-            pending_section_ack: HashMap::new(),
-            outstanding: HashMap::new(),
+            pending_section_ack: FastMap::default(),
+            outstanding: FastMap::default(),
         }
     }
 
@@ -72,7 +72,9 @@ impl Encoder {
         fields: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> (Vec<u8>, Vec<u8>) {
         let base = self.known_received_count; // non-blocking policy: Base = KRC
-        let mut field_lines = Vec::new();
+        // A response's fields come to a few dozen bytes, so these start with
+        // room for them rather than growing one push at a time.
+        let mut field_lines = Vec::with_capacity(64);
         let mut instructions = Vec::new();
         let mut referenced = Vec::new();
         // One more than the largest absolute index referenced, 0 if none.
@@ -136,7 +138,7 @@ impl Encoder {
         // Base stays the Known Received Count the relative indices were
         // taken against, so Delta Base (sign 0) is the difference - and 0
         // when the section has no dynamic references (Base is then 0 too).
-        let mut section = Vec::new();
+        let mut section = Vec::with_capacity(field_lines.len() + 4);
         let encoded_ric = insert_count::encode(required_insert_count, self.table.capacity());
         prefix_int::encode(&mut section, encoded_ric, 8, 0);
         let delta_base = if required_insert_count == 0 { 0 } else { base - required_insert_count };
