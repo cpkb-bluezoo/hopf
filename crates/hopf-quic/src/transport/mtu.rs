@@ -24,6 +24,10 @@ const MAX_PROBES: u32 = 3;
 const BLACK_HOLE_LOSS_EVENTS: u32 = 3;
 /// Probe Timeouts in a row, with nothing acknowledged, that mean the same.
 const BLACK_HOLE_TIMEOUTS: u32 = 2;
+/// How long a search waits before its first probe. A probe is a full-size
+/// packet of padding, which a connection that is over in a few round trips
+/// would pay for and never gain from.
+pub(crate) const FIRST_PROBE_DELAY: Duration = Duration::from_secs(1);
 /// How long after a search ends below the ceiling to look again
 /// (RFC 8899 `PMTU_RAISE_TIMER`).
 const RAISE_INTERVAL: Duration = Duration::from_secs(600);
@@ -88,6 +92,8 @@ pub(crate) struct Mtu {
     raise_at: Option<Instant>,
     large_loss_events: u32,
     timeouts: u32,
+    /// When the first probe may be sent; set by [`Self::may_start`].
+    start_at: Option<Instant>,
 }
 
 impl Mtu {
@@ -101,7 +107,14 @@ impl Mtu {
             raise_at: None,
             large_loss_events: 0,
             timeouts: 0,
+            start_at: None,
         }
+    }
+
+    /// Whether the search may begin at `now`. The wait for the first probe
+    /// starts the first time this is asked.
+    pub(crate) fn may_start(&mut self, now: Instant) -> bool {
+        now >= *self.start_at.get_or_insert(now + FIRST_PROBE_DELAY)
     }
 
     /// The largest datagram the path is known to carry.

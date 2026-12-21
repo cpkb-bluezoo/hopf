@@ -3740,6 +3740,9 @@ impl Connection {
         {
             return;
         }
+        if !self.path.mtu.may_start(now) {
+            return;
+        }
         let Some(peer_max) = self.peer_tp.as_ref().map(|t| t.max_udp_payload_size) else {
             return;
         };
@@ -4703,6 +4706,12 @@ self.version,
     #[cfg(test)]
     pub(crate) fn path_mtu_reset_for_tests(&mut self) {
         self.path.forget_capabilities();
+    }
+
+    /// The largest datagram this connection is sending now.
+    #[cfg(test)]
+    pub(crate) fn datagram_size_for_tests(&self) -> usize {
+        self.max_datagram_size()
     }
 
     /// The current path's congestion window.

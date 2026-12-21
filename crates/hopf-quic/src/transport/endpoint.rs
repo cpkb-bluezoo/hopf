@@ -1365,6 +1365,23 @@ mod tests {
         assert_eq!(link.transfer(100_000), 1452);
     }
 
+    /// A short connection never gains from a larger datagram, and a probe is
+    /// a full-size packet of padding, so the search waits until the
+    /// connection has lasted a while.
+    #[test]
+    fn a_young_connection_sends_no_mtu_probe() {
+        let mut link = Link::new(9000);
+        let id = link.client.open_bi().expect("stream");
+        link.client.write_stream(id, &[7; 500]).unwrap();
+        link.run(50);
+        assert!(link.read >= 500, "the request did not arrive");
+        assert_eq!(link.client.datagram_size_for_tests(), 1200, "a probe within the first half second");
+        assert!(link.carried.iter().all(|&len| len <= 1200), "a probe was sent: {:?}", link.carried);
+
+        link.run(60);
+        assert_eq!(link.client.datagram_size_for_tests(), 1452, "no probe once the connection was a second old");
+    }
+
     #[test]
     fn the_datagram_size_converges_on_a_smaller_path_mtu() {
         let mut link = Link::new(1350);
@@ -1402,7 +1419,8 @@ mod tests {
         assert!(matches!(narrow.client.send_datagram(payload.clone()), Err(SendDatagramError::TooLarge)));
 
         let mut wide = Link::new(9000);
-        wide.run(100);
+        // The search for a larger size starts a second into the connection.
+        wide.run(200);
         wide.client.send_datagram(payload.clone()).unwrap();
         wide.run(5);
         assert_eq!(wide.server.recv_datagram(), Some(payload));
