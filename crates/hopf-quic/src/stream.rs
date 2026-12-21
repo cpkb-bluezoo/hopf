@@ -104,7 +104,7 @@ pub struct QuicStreamEndpoint {
     conn: ConnectionHandle,
     local: SocketAddr,
     remote: SocketAddr,
-    security: SecurityInfo,
+    security: Arc<SecurityInfo>,
     open: bool,
     closing: bool,
     queues: Arc<Mutex<StreamQueues>>,
@@ -120,13 +120,18 @@ pub struct QuicStreamEndpoint {
 }
 
 impl QuicStreamEndpoint {
+    /// The security info, shared with the connection's other streams.
+    pub(crate) fn security_arc(&self) -> Arc<SecurityInfo> {
+        Arc::clone(&self.security)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         stream_id: StreamId,
         conn: ConnectionHandle,
         local: SocketAddr,
         remote: SocketAddr,
-        security: SecurityInfo,
+        security: Arc<SecurityInfo>,
         queues: Arc<Mutex<StreamQueues>>,
         cmd_tx: std::sync::mpsc::Sender<DriverCmd>,
         waker: Arc<DriverWaker>,

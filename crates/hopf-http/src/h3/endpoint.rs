@@ -898,9 +898,11 @@ impl H3FrameHandler for H3RequestStream {
             return;
         }
 
+        // The length is read from the fields before they move into `headers`.
+        let content_length = crate::utils::parse_content_length_from_pairs(&pairs);
         let mut headers = Headers::new();
-        for (name, value) in &pairs {
-            headers.add(name.clone(), value.clone());
+        for (name, value) in pairs {
+            headers.add(name, value);
         }
         self.capsule_mode = crate::capsule::capsule_protocol_enabled(&headers);
         {
@@ -928,7 +930,7 @@ impl H3FrameHandler for H3RequestStream {
             let forbid = headers
                 .method()
                 .is_some_and(crate::utils::http_request_method_must_not_have_content);
-            if self.body_tracker.begin_message(&pairs, forbid).is_err() {
+            if self.body_tracker.begin_message_with(content_length, forbid).is_err() {
                 self.malformed = true;
                 return;
             }

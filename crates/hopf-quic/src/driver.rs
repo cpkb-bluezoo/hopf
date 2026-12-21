@@ -55,6 +55,24 @@ fn security_info_from_conn(conn: &Connection) -> SecurityInfo {
     SecurityInfo::secure(None, Some("TLSv1.3".into()), None)
 }
 
+/// The security info every stream of a connection shares, kept once the
+/// handshake has produced it: building and copying one for each stream cost
+/// several allocations a request. Before the handshake is done the guess
+/// from [`security_info_from_conn`] is given and not kept.
+fn security_for(kept: &mut Option<Arc<SecurityInfo>>, negotiated: Option<&SecurityInfo>) -> Arc<SecurityInfo> {
+    if let Some(info) = kept {
+        return Arc::clone(info);
+    }
+    match negotiated {
+        Some(info) => {
+            let info = Arc::new(info.clone());
+            *kept = Some(Arc::clone(&info));
+            info
+        }
+        None => Arc::new(SecurityInfo::secure(None, Some("TLSv1.3".into()), None)),
+    }
+}
+
 pub(crate) enum DriverCmd {
     /// Look into the driver, from a test.
     #[cfg(all(test, feature = "integration"))]
@@ -796,6 +814,14 @@ struct ConnSlot {
     /// The connection is over and its streams have been told. The slot stays
     /// while the transport is still closing.
     ended: bool,
+    /// What the handshake negotiated, once known; see [`security_for`].
+    security: Option<Arc<SecurityInfo>>,
+}
+
+impl ConnSlot {
+    fn security(&mut self) -> Arc<SecurityInfo> {
+        security_for(&mut self.security, self.conn.security_info())
+    }
 }
 
 fn spawn_driver(
@@ -1297,6 +1323,7 @@ impl Driver {
                             local_keys: HashMap::new(),
                             pending_app_datagrams: std::collections::VecDeque::new(),
                             ended: false,
+                            security: None,
                         },
                     );
                     // 0-RTT: open the first bi stream (and any queued
@@ -1642,7 +1669,7 @@ impl Driver {
                 ch,
                 self.local_addr,
                 remote,
-                security.clone(),
+                Arc::new(security.clone()),
                 Arc::new(Mutex::new(StreamQueues::new())),
                 self.cmd_tx.clone(),
                 Arc::clone(&self.waker),
@@ -1812,6 +1839,7 @@ impl Driver {
                         local_keys: HashMap::new(),
                         pending_app_datagrams: std::collections::VecDeque::new(),
                         ended: false,
+                            security: None,
                     },
                 );
             }
@@ -2024,7 +2052,7 @@ impl Driver {
                     };
                     let remote = slot.remote;
                     let local = socket_address(&self.preferred, self.local_addr, slot.local_socket);
-                    let security = security_info_from_conn(&slot.conn);
+                    let security = slot.security();
                     let queues = stream_queues(&slot.conn, id);
                     let mut endpoint = QuicStreamEndpoint::new(
                         id,
@@ -2042,7 +2070,7 @@ impl Driver {
                         Dir::Uni => Box::new(hopf_core::NopHandler),
                     };
                     handler.connected(&mut endpoint);
-                    let sec = endpoint.security_info().clone();
+                    let sec = endpoint.security_arc();
                     handler.security_established(&mut endpoint, &sec);
                     slot.streams.insert(
                         id,
@@ -2365,8 +2393,8 @@ impl Driver {
     }
 
     fn attach_stream_dir(&mut self, ch: ConnectionHandle, id: StreamId, dir: Dir) {
-        let (remote, local, security) = match self.connections.get(&ch) {
-            Some(s) => (s.remote, socket_address(&self.preferred, self.local_addr, s.local_socket), security_info_from_conn(&s.conn)),
+        let (remote, local, security) = match self.connections.get_mut(&ch) {
+            Some(s) => (s.remote, socket_address(&self.preferred, self.local_addr, s.local_socket), s.security()),
             None => return,
         };
         let Some(queues) = self.connections.get(&ch).map(|s| stream_queues(&s.conn, id)) else {
@@ -2410,7 +2438,7 @@ impl Driver {
             };
 
         handler.connected(&mut endpoint);
-        let sec = endpoint.security_info().clone();
+        let sec = endpoint.security_arc();
         handler.security_established(&mut endpoint, &sec);
 
         if let Some(slot) = self.connections.get_mut(&ch) {
@@ -2447,8 +2475,8 @@ impl Driver {
         id: StreamId,
         factory: HandlerFactory,
     ) {
-        let (remote, local, security) = match self.connections.get(&ch) {
-            Some(s) => (s.remote, socket_address(&self.preferred, self.local_addr, s.local_socket), security_info_from_conn(&s.conn)),
+        let (remote, local, security) = match self.connections.get_mut(&ch) {
+            Some(s) => (s.remote, socket_address(&self.preferred, self.local_addr, s.local_socket), s.security()),
             None => return,
         };
         let Some(queues) = self.connections.get(&ch).map(|s| stream_queues(&s.conn, id)) else {
@@ -2467,7 +2495,7 @@ impl Driver {
         );
         let mut handler = factory();
         handler.connected(&mut endpoint);
-        let sec = endpoint.security_info().clone();
+        let sec = endpoint.security_arc();
         handler.security_established(&mut endpoint, &sec);
         if let Some(slot) = self.connections.get_mut(&ch) {
             slot.streams.insert(
@@ -6388,5 +6416,28 @@ mod tests {
         });
         client.shutdown();
         server.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod security_sharing_tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn streams_of_one_connection_share_its_security_info() {
+        let handshake = SecurityInfo::secure(Some(Bytes::from_static(b"h3")), Some("TLSv1.3".into()), None)
+            .with_sni(Some("localhost".into()));
+        let mut cache = None;
+        // Before the handshake is done there is nothing to keep.
+        let early = security_for(&mut cache, None);
+        assert!(cache.is_none(), "a guess was kept as if it were the handshake");
+        assert_eq!(early.protocol(), Some("TLSv1.3"));
+        // Once it is, every stream gets the one value.
+        let first = security_for(&mut cache, Some(&handshake));
+        let second = security_for(&mut cache, Some(&handshake));
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.sni(), Some("localhost"));
+        assert_eq!(first.alpn(), Some(&b"h3"[..]));
     }
 }
