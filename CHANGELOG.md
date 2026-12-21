@@ -3,6 +3,193 @@
 All notable changes to hopf are recorded here. The workspace crates are
 versioned together. Changes before 0.7.0 are in the git history and tags.
 
+## 0.9.0 - 2026-12-21
+
+### Breaking changes
+
+- **Write backpressure (#558, #559, #560, #561, #562, #563, #564).** Senders now
+  learn how far ahead of their peer they are and are held back, instead of
+  queuing without limit until a connection is closed for exceeding its outbound
+  limit. The changes are the same shape in every crate; each is described here
+  once, with what implementations must provide.
+  - **hopf-core:** `Endpoint` implementations must provide `write_room`, and
+    gain `send_bytes`, which queues a buffer by reference (plaintext
+    connections write the segments with vectored writes; TLS seals them as the
+    socket takes what is ahead). `on_write_ready` now runs when there is room,
+    not when the queue is empty, so it may run while data is still queued.
+    `TcpConnParams` and the listener and connector configurations gain a
+    `write_stall_timeout`, and a connection whose peer stops reading is closed
+    by default.
+  - **hopf-quic:** `write_room` on a QUIC stream reflects the peer's flow
+    control, and a stream whose peer stops reading is reset after 60 s by
+    default.
+  - **hopf-http:** `ServerWriter::response_body_content`, `end_response_body`
+    and `complete` are replaced by `body_content`, `on_writable` and
+    `end_message`; `ClientWriter::request_body_content`, `end_request_body` and
+    `complete_request` likewise. `body_content` takes a `&mut Bytes` and leaves
+    in it what there was no room for, so a caller that ignored the result must
+    carry on from `on_writable`. On HTTP/2 and HTTP/3 a body is taken only as
+    far as the stream has room, and `write_room` on the `ConnHandle` of an
+    upgraded stream is the stream's room, no longer the connection's.
+    `ServerWriter::pause_request_body` and `resume_request_body`, and the same
+    on `ServerResponseHandle`, are renamed `pause_body` and `resume_body`;
+    `ClientWriter` gains the required methods `pause_body` and `resume_body`,
+    so every implementation and wrapper must provide them. Upgraded-stream
+    sends are paced to the transport. `ConnectUdpSession::send_datagram`,
+    `ConnectIpSession::send_packet` and `ConnectIpClientSession::send_packet`
+    return `bool`, and `WsSession::new` is no longer public.
+  - **hopf-grpc:** `GrpcResponseChannel` and `GrpcClientCall` gain `write_room`
+    and `on_writable`; a stream that sends faster than its peer reads should
+    use them. Code that ignores them keeps working.
+  - **hopf-ftp:** `StorReady` is given `&mut dyn FtpStorWriter` instead of an
+    `FtpStorHandle`, and `FtpStorHandle::feed` and `finish` are replaced by
+    `with_writer`. `OutboundTransfer::Listing` holds a source to read, not the
+    whole body, and `DataBridge::on_data_connected` returns the number its
+    `on_data_closed` takes. Uploads are written at the disk's pace and a client
+    that outruns it is held back.
+  - **hopf-imap, hopf-pop3, hopf-mailbox:** `Mailbox` gains the required method
+    `open_reader`. A `RETR`, `TOP` or `FETCH` that fails part of the way through
+    now closes the connection where it used to end the message or send a tagged
+    `NO`. `PendingKind::Search`, `Sort` and `Thread` are removed from the IMAP
+    server, and an empty `SEARCH` or `SORT` reply no longer ends in a space. The
+    connection is no longer read while an `APPEND` literal's backlog is above
+    256 KiB.
+  - **hopf-smtp:** `DeliveryStatusNotification::original_message` is a
+    `DsnOriginal` instead of a `Vec<u8>`; a `Vec` converts with `into()`.
+    Message data is sent and received at the peer's pace.
+  - **hopf-nntp:** `ReaderHandler::read_article` is replaced by `open_article`,
+    which returns a `Read`, and `groups` and `new_groups` return a page of
+    results from a cursor instead of calling a sink. No storage thread is held
+    for a slow reader.
+  - **hopf-redis:** a command issued while 16 MiB is already waiting now fails
+    with `RedisError::Overloaded`; `max_pending_bytes(0)` removes the bound.
+  - **hopf-amqp:** `basic_publish` takes `Bytes` instead of a slice, and
+    `basic_publish_body` takes `&mut Bytes` and may not take all of it.
+    `AmqpClientControl` implementations need `write_room` and `on_writable`.
+  - **hopf-amqp1:** `Amqp1ClientControl::send` takes the body as `Bytes`, and the
+    trait has four new methods. `detach_link`, `end_session` and `close` wait
+    for the messages already given to `send`.
+  - **hopf-mqtt:** `MqttClientControl::publish` takes `Bytes` and returns a
+    `Result`, and the trait has new required methods. `BrokerState::register`
+    no longer takes `atomic_send`, and `PublishFanout::feed` needs a mutable
+    fanout, followed by `complete`. A broker session has a bounded queue drained
+    at the subscriber's pace; new messages for a full session are dropped.
+  - **hopf-socks, hopf-dns:** a SOCKS relay stops reading a sender while the
+    receiver has no room, instead of closing past 4 MiB, and AXFR and IXFR
+    messages are produced as the connection takes them, so zones of any size can
+    be transferred. A TCP zone transfer client must now keep its sending side
+    open until the transfer is complete.
+- **hopf-core:** certificate chain building checks who may issue a certificate.
+  An intermediate must be a certificate authority (RFC 5280 sections 4.2.1.3
+  and 4.2.1.9), within its path length and validity, and a trust anchor is
+  preferred to a certificate of the same name offered by the peer. Before, the
+  holder of an ordinary certificate could sign one for any other name and have
+  it verify. `VerifyError` has a new variant, `IssuerNotPermitted`, and
+  `ParsedCertificate` has new fields.
+- **hopf-core, hopf-amqp, hopf-amqp1:** `Amqp1ClientParams` has a new
+  `implicit_tls` field, and the AMQP clients send their protocol header once the
+  connection is secure, so they connect over implicit TLS. Sending on a
+  negotiating TLS connection before its handshake has picked a version now
+  closes the connection with an error.
+- **Asynchronous writes stay in their framing:** the handler wrappers (HTTP
+  authentication, header hook, conditional, content coding and telemetry) pass
+  every event on, and a write through a `ConnHandle` goes through the framing
+  that should carry it. Implementations that wrapped these must forward aborted
+  and request trailers.
+- **hopf-quic:** `CongestionAlgorithm` has a new variant (`Bbr3`) and is
+  `#[non_exhaustive]`. `QuicServerConfig::validation_token_config` is removed;
+  use `validation_token_lifetime` and `validation_tokens_sent`.
+
+### Added
+
+- **hopf-quic:** BBRv3 congestion control (draft-ietf-ccwg-bbr-07), opt in as
+  `CongestionAlgorithm::Bbr3`, parsed from `bbr` or `bbr3` (#553). CUBIC and
+  NewReno now sit behind an internal controller interface, the pacer covers
+  DATAGRAM frames, and each in-flight packet records the path's delivery state
+  (#552).
+- **hopf-quic:** Explicit Congestion Notification (#549). Received codepoints
+  are counted per space and reported in `ACK_ECN`, outgoing packets are marked
+  `ECT(0)` on Linux and Apple platforms, each path is validated from the peer's
+  counts (RFC 9000 appendix A.4), and a new CE mark is a congestion event.
+- **hopf-quic:** path MTU discovery (#548) with padded PING probes (RFC 8899,
+  RFC 9000 section 14.3), on by default and turned off with
+  `QuicTransportOptions::path_mtu_discovery(false)`. A DATAGRAM that does not
+  fit the current size is refused instead of being sent in an oversized packet.
+  The first probe waits a second after the connection starts.
+- **hopf-quic:** a server can offer a preferred address
+  (`QuicListenConfig::with_preferred_address`, #550), a client can migrate to a
+  new local address (`QuicDriverHandle::migrate`, #551), and a server follows a
+  migrating client as RFC 9000 section 9 requires (#546).
+- **hopf-quic:** a server sends `NEW_TOKEN` address validation tokens and a
+  client keeps them in a `TokenStore` and presents one in the next connection's
+  first flight, saving a Retry round trip (#547). The sealing key can be
+  configured so that tokens survive a restart and work across a cluster.
+- **hopf-quic:** 1-RTT key updates are followed and initiated (#566), at a
+  configured interval (`QuicTransportOptions::key_update_interval`) or before the
+  AEAD confidentiality limit.
+- **hopf-quic:** a listener runs on several threads, one `SO_REUSEPORT` socket
+  and driver for each processor on Linux and Android, up to 16 or
+  `QuicTransportOptions::server_threads` (#572). HTTP/3 requests per second on 32
+  processors rose from about 70,000 to about 177,000.
+- **hopf-quic, hopf-http:** an HTTP/3 request costs about a quarter of the
+  processor time it did: streams are flushed only when they have data, STREAM
+  frames of several streams and the ACK share a packet, and the request path's
+  buffers, QPACK table, Huffman coding and date are cheaper (#573, #574).
+- **hopf-socks:** a relay paces each direction to the slower side.
+- **CI:** the QUIC interop endpoint image is published to the GitHub Container
+  Registry, and the interop workflow can measure throughput.
+
+### Fixed
+
+- **hopf-core, hopf-tls:** the TLS 1.3 PSK binder is computed over the
+  ClientHello up to the identities, as RFC 8446 section 4.2.11.2 has it, with
+  the binders list and its length left out. Resumption against another stack
+  failed in both directions.
+- **hopf-quic:** a resumed connection sends 0-RTT (the limits remembered with a
+  ticket were decoded wrongly), and omitted transport parameters are read as
+  their RFC 9000 defaults.
+- **hopf-quic:** frames are refused in packet types that may not carry them (RFC
+  9000 sections 12.4 and 12.5), and a client discards 0-RTT packets.
+- **hopf-quic:** streams are no longer lost: one arriving after a higher-numbered
+  one is delivered, the peer's stream limit is enforced, a lost `MAX_STREAMS` is
+  sent again, and a stream is not released while lost data waits to be resent.
+- **hopf-quic:** stream data that overflowed the 64 KiB read buffer was
+  discarded while the stream finished normally, truncating transfers under
+  ordinary packet loss.
+- **hopf-quic:** handshake data is split to fit a datagram, small handshake
+  packets are padded so a server at its amplification limit can answer, a probe
+  with nothing in flight comes due, and a handshake probe is two datagrams so
+  one loss does not cost another, longer timeout.
+- **hopf-quic:** a client sends its spare connection IDs before moving to a
+  preferred address, and the `migration` option controls
+  `disable_active_migration` (it was always sent).
+- **hopf-quic:** the peer is told when a handshake fails or is closed, client
+  handlers are told when a connection fails, closed connections are discarded
+  and every stream is told, and connection settings survive a version restart.
+- **hopf-quic:** short packets are padded so their header can be protected, and
+  only data packets are padded for segmented sends; ACKs are delayed and blocked
+  hints sent with data.
+- **hopf-http:** a response completed from another thread reaches an HTTP/3
+  client, a body over 16 MiB arrives, and a response cut short is reported as
+  failed on both sides (`H3_FRAME_ERROR`).
+- **hopf-http, hopf-ftp, hopf-smtp:** cut-off transfers are reported as failures:
+  uploads over 256 KiB (HTTP/1.1) or 128 KiB (HTTP/2) were truncated, FTP `RETR`
+  and `LIST` answered 226 after the data connection dropped (now 426), and the
+  SMTP client sent a truncated message as complete.
+- **hopf-otel:** every request is recorded, however it ends, with status 499 when
+  cut off before a response was started.
+- **hopf-dns:** a DoQ stream finishes after its answer.
+- **hopf-imap:** results written to a COMPRESS DEFLATE connection go through the
+  compressor.
+- **hopf-mqtt:** a session resumed as it expires is not removed, and an expiring
+  session sending its Will no longer deadlocks.
+- **hopf-amqp1:** what a broker sends is decoded without panicking or hanging,
+  and the work a disposition's range can ask for is bounded.
+- **hopf-imap, hopf-mqtt, hopf-smtp:** spool files left by abandoned messages
+  are removed, and spool locks are not held while writing to disk.
+- **hopf-dns:** the `hopf-otel` dev-dependency is left out of the published
+  manifest, so `cargo publish` of `hopf-dns` resolves.
+
 ## 0.8.0 - 2026-11-22
 
 ### Breaking changes
