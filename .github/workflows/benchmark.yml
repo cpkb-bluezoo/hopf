@@ -37,13 +37,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Checkout Gumdrop
-        uses: actions/checkout@v7
-        with:
-          repository: cpkb-bluezoo/gumdrop
-          ref: ${{ inputs.gumdrop_ref }}
-          path: gumdrop
-
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Set up JDK 25
@@ -64,6 +57,16 @@ jobs:
 
       - name: Build hopf
         run: cargo build --release --manifest-path test/benchmark/server/Cargo.toml
+
+      # Last of the checkouts, and after everything that is built from this
+      # repository alone: the ref is whatever the dispatcher typed, so no step
+      # before this one runs alongside code from it.
+      - name: Checkout Gumdrop
+        uses: actions/checkout@v7
+        with:
+          repository: cpkb-bluezoo/gumdrop
+          ref: ${{ inputs.gumdrop_ref }}
+          path: gumdrop
 
       - name: Build Gumdrop and the other servers
         run: |
