@@ -20,6 +20,7 @@ use hopf_core::{
     SecurityInfo, Task, WRITE_HIGH_WATER,
 };
 
+use crate::idmap::IdMap;
 use crate::transport::cid::CidRouter;
 use crate::transport::endpoint::ServerConfig as TransportServerConfig;
 use crate::waker::DriverWaker;
@@ -775,7 +776,7 @@ struct ConnSlot {
     remote: SocketAddr,
     /// Which of our sockets the application was last told it is on.
     local_socket: usize,
-    streams: HashMap<StreamId, StreamSlot>,
+    streams: IdMap<StreamId, StreamSlot>,
     /// Client: still waiting to open the first bi stream (and drain any
     /// queued [`DriverCmd::OpenBi`]s). Cleared once that stream is queued -
     /// either immediately after `connect()` when [`Connection::has_0rtt`]
@@ -853,7 +854,7 @@ fn spawn_driver(
                 transport,
                 local_addr,
                 preferred,
-                connections: HashMap::new(),
+                connections: IdMap::default(),
                 migrating: None,
                 cmd_rx,
                 cmd_tx: cmd_tx2,
@@ -1191,7 +1192,7 @@ struct Driver {
     /// `Transmit::local` 1 onwards: the sockets serving a server's preferred
     /// addresses, or the one a client is migrating to.
     preferred: Vec<(UdpSocket, SocketAddr)>,
-    connections: HashMap<ConnectionHandle, ConnSlot>,
+    connections: IdMap<ConnectionHandle, ConnSlot>,
     migrating: Option<Migrating>,
     cmd_rx: Receiver<DriverCmd>,
     cmd_tx: Sender<DriverCmd>,
@@ -1289,7 +1290,7 @@ impl Driver {
                             conn,
                             local_socket: 0,
                             remote: peer,
-                            streams: HashMap::new(),
+                            streams: IdMap::default(),
                             client_pending_open: pending_open,
                             pending_open_bi: std::collections::VecDeque::new(),
                             app: None,
@@ -1804,7 +1805,7 @@ impl Driver {
                         local_socket: conn.local_socket(),
                         conn,
                         remote,
-                        streams: HashMap::new(),
+                        streams: IdMap::default(),
                         client_pending_open: false,
                         pending_open_bi: std::collections::VecDeque::new(),
                         app: None,
