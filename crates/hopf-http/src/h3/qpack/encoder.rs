@@ -9,7 +9,7 @@
 //! hopf's own decoder can safely advertise `SETTINGS_QPACK_BLOCKED_STREAMS
 //! = 0`.
 
-use std::collections::HashMap;
+use crate::fasthash::FastMap;
 
 use super::dynamic::DynamicTable;
 use super::encoder_stream;
@@ -29,12 +29,12 @@ pub(crate) struct Encoder {
     /// Streams whose last encoded field section had a non-zero Required
     /// Insert Count and are still awaiting a Section Acknowledgment
     /// (RFC 9204 §4.4.1).
-    pending_section_ack: HashMap<u64, u64>,
+    pending_section_ack: FastMap<u64, u64>,
     /// Per-outstanding (not yet acknowledged/cancelled) stream: the
     /// Required Insert Count it was encoded with, and the absolute indices
     /// it references, so [`Self::on_section_acknowledgment`] /
     /// [`Self::on_stream_cancellation`] can release the right table refs.
-    outstanding: HashMap<u64, (u64, Vec<u64>)>,
+    outstanding: FastMap<u64, (u64, Vec<u64>)>,
 }
 
 impl Encoder {
@@ -43,8 +43,8 @@ impl Encoder {
             table: DynamicTable::new(capacity),
             known_received_count: 0,
             sent_insert_count: 0,
-            pending_section_ack: HashMap::new(),
-            outstanding: HashMap::new(),
+            pending_section_ack: FastMap::default(),
+            outstanding: FastMap::default(),
         }
     }
 

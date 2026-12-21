@@ -2,8 +2,9 @@
 
 //! RFC 9204 Appendix A — QPACK static table (indices 0–98).
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
+
+use crate::fasthash::FastMap;
 
 /// A QPACK static-table entry (indices are zero-based).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,10 +155,10 @@ pub static STATIC_TABLE: &[StaticEntry] = &[
 /// and the (value, index) of each of its entries. The table is searched on
 /// every response, and a scan of all 99 entries per header showed up in
 /// profiles.
-fn by_name() -> &'static HashMap<&'static str, Vec<(&'static str, usize)>> {
-    static MAP: OnceLock<HashMap<&'static str, Vec<(&'static str, usize)>>> = OnceLock::new();
+fn by_name() -> &'static FastMap<&'static str, Vec<(&'static str, usize)>> {
+    static MAP: OnceLock<FastMap<&'static str, Vec<(&'static str, usize)>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let mut map: HashMap<&'static str, Vec<(&'static str, usize)>> = HashMap::new();
+        let mut map: FastMap<&'static str, Vec<(&'static str, usize)>> = FastMap::default();
         for (index, entry) in STATIC_TABLE.iter().enumerate() {
             map.entry(entry.name).or_default().push((entry.value, index));
         }

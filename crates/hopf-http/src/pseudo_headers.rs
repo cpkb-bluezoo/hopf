@@ -6,8 +6,6 @@
 //! Protocol-specific rules (H2's connection-specific-header/TE rejection)
 //! stay with their own transport.
 
-use std::collections::HashSet;
-
 /// Pseudo-headers a server recognizes on inbound requests, including
 /// `:protocol` for Extended CONNECT.
 const KNOWN_REQUEST_PSEUDO_HEADERS: &[&str] =
@@ -18,7 +16,11 @@ const KNOWN_REQUEST_PSEUDO_HEADERS: &[&str] =
 /// Extended CONNECT pseudo-header set. `Err(())` means the request is
 /// malformed and must be rejected with a stream error.
 pub(crate) fn validate_request_pseudo_headers(pairs: &[(String, String)]) -> Result<(), ()> {
-    let mut seen_pseudo: HashSet<&str> = HashSet::new();
+    // One bit for each known pseudo-header, by position in the list above:
+    // a request has at most five, so a set of strings is not needed.
+    let mut seen_pseudo: u8 = 0;
+    let bit = |name: &str| KNOWN_REQUEST_PSEUDO_HEADERS.iter().position(|k| *k == name).map(|i| 1u8 << i);
+    let has = |seen: u8, name: &str| bit(name).is_some_and(|b| seen & b != 0);
     let mut seen_regular = false;
     let mut method: Option<&str> = None;
 
@@ -27,12 +29,13 @@ pub(crate) fn validate_request_pseudo_headers(pairs: &[(String, String)]) -> Res
             if seen_regular {
                 return Err(()); // pseudo-header after a regular header
             }
-            if !KNOWN_REQUEST_PSEUDO_HEADERS.contains(&name.as_str()) {
+            let Some(bit) = bit(name) else {
                 return Err(()); // unknown pseudo-header
-            }
-            if !seen_pseudo.insert(name.as_str()) {
+            };
+            if seen_pseudo & bit != 0 {
                 return Err(()); // duplicated pseudo-header
             }
+            seen_pseudo |= bit;
             if pseudo == "method" {
                 method = Some(value.as_str());
             }
@@ -42,21 +45,21 @@ pub(crate) fn validate_request_pseudo_headers(pairs: &[(String, String)]) -> Res
     }
 
     let is_connect = method.is_some_and(|m| m.eq_ignore_ascii_case("CONNECT"));
-    let is_extended_connect = is_connect && seen_pseudo.contains(":protocol");
+    let is_extended_connect = is_connect && has(seen_pseudo, ":protocol");
 
     if is_connect && !is_extended_connect {
         // Plain CONNECT: only :method and :authority, no :scheme/:path.
-        if !seen_pseudo.contains(":method") || !seen_pseudo.contains(":authority") {
+        if !has(seen_pseudo, ":method") || !has(seen_pseudo, ":authority") {
             return Err(());
         }
-        if seen_pseudo.contains(":scheme") || seen_pseudo.contains(":path") {
+        if has(seen_pseudo, ":scheme") || has(seen_pseudo, ":path") {
             return Err(());
         }
     } else {
         // Regular requests and Extended CONNECT both require :method,
         // :scheme, :path.
         for required in [":method", ":scheme", ":path"] {
-            if !seen_pseudo.contains(required) {
+            if !has(seen_pseudo, required) {
                 return Err(());
             }
         }
@@ -186,5 +189,22 @@ mod tests {
             ("host", "example.com"),
         ]);
         assert!(validate_request_pseudo_headers(&p).is_ok());
+    }
+
+    #[test]
+    fn each_pseudo_header_may_appear_only_once() {
+        let base = [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "x")];
+        assert!(validate_request_pseudo_headers(&pairs(&base)).is_ok());
+        for (name, value) in base {
+            let mut doubled = base.to_vec();
+            doubled.push((name, value));
+            assert!(validate_request_pseudo_headers(&pairs(&doubled)).is_err(), "{name} twice");
+        }
+        let mut with_protocol = base.to_vec();
+        with_protocol.push((":protocol", "websocket"));
+        // :protocol is known but a GET with it is not CONNECT, so it needs the usual three only.
+        assert!(validate_request_pseudo_headers(&pairs(&with_protocol)).is_ok());
+        with_protocol.push((":protocol", "websocket"));
+        assert!(validate_request_pseudo_headers(&pairs(&with_protocol)).is_err());
     }
 }
