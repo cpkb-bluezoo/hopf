@@ -374,6 +374,9 @@ pub struct Connection {
     next_local_cid_seq: u64,
     /// IDs asked of the endpoint but not yet delivered.
     local_cids_requested: usize,
+    /// A client with a server's preferred address to move to, waiting for
+    /// its spare connection IDs to be sent first.
+    preferred_move_due: bool,
     /// Sequence numbers whose NEW_CONNECTION_ID is due (new or lost).
     pending_new_cids: Vec<u64>,
     /// Server: NEW_TOKEN tokens not yet sent (or lost).
@@ -749,6 +752,7 @@ impl Connection {
             local_cids: vec![LocalCid { seq: 0, cid: local_cid.clone(), reset_token: None, retired: false }],
             next_local_cid_seq: 1,
             local_cids_requested: 0,
+            preferred_move_due: false,
             pending_new_cids: Vec::new(),
             pending_new_tokens: Vec::new(),
             endpoint_events: VecDeque::new(),
@@ -932,6 +936,7 @@ impl Connection {
             local_cids,
             next_local_cid_seq,
             local_cids_requested: 0,
+            preferred_move_due: false,
             pending_new_cids: Vec::new(),
             pending_new_tokens: Vec::new(),
             endpoint_events: VecDeque::new(),
@@ -1469,6 +1474,18 @@ impl Connection {
         self.rx_len = data.len();
         self.handle_packet(now, data);
         self.rx_remote = None;
+    }
+
+    /// Move to the server's preferred address once the spare connection IDs
+    /// are on their way. A server that follows a migrating client needs one
+    /// of the client's IDs for the new path (RFC 9000 section 9.5), and a
+    /// peer that has none may refuse the move, so they go out on the
+    /// handshake path first.
+    fn maybe_start_preferred_address_migration(&mut self) {
+        if self.preferred_move_due && self.local_cids_requested == 0 && self.pending_new_cids.is_empty() {
+            self.preferred_move_due = false;
+            self.start_preferred_address_migration();
+        }
     }
 
     /// RFC 9000 section 9.6: a client offered a preferred_address moves to
@@ -2735,7 +2752,8 @@ impl Connection {
             self.qlog_maybe_connection_started();
             self.events.push_back(Event::Connected);
             self.request_spare_cids();
-            self.start_preferred_address_migration();
+            self.preferred_move_due = true;
+            self.maybe_start_preferred_address_migration();
         }
     }
 
@@ -3552,6 +3570,7 @@ impl Connection {
                 self.pending_new_cids.clear();
             }
         }
+        self.maybe_start_preferred_address_migration();
     }
 
     /// Send due RESET_STREAM and STOP_SENDING frames (new, or lost and
@@ -8944,6 +8963,41 @@ mod tests {
         assert_eq!(conn.remote_address(), preferred);
         assert_ne!(conn.remote_address(), old);
         assert!(out.iter().flat_map(|(_, _, fr)| fr.iter()).any(|f| matches!(f, Frame::RetireConnectionId { seq: 0 })), "old connection ID not retired: {out:?}");
+    }
+
+    /// RFC 9000 section 9.5: a peer that follows a migrating client needs a
+    /// connection ID of the client's to use on the new path, so the spare
+    /// IDs go out on the handshake path first, and the move to the preferred
+    /// address waits for them.
+    #[test]
+    fn client_issues_spare_cids_before_moving_to_the_preferred_address() {
+        let now = Instant::now();
+        let mut conn = test_client(now);
+        let preferred: SocketAddr = "127.0.0.1:50009".parse().unwrap();
+        let pa = PreferredAddress {
+            v4: match preferred { SocketAddr::V4(a) => Some(a), _ => None },
+            v6: None,
+            cid: ConnectionId::from_slice(&[0x77; 8]),
+            reset_token: [3; 16],
+        };
+        conn.spaces[1].secrets = Some(test_secrets());
+        conn.spaces[2].secrets = Some(test_secrets());
+        conn.security_info = Some(SecurityInfo::plaintext());
+        receive_peer_tp(&mut conn, &TransportParameters { preferred_address: Some(pa), active_connection_id_limit: 4, ..tp_with(V1, &[V1]) });
+        conn.loss.set_handshake_confirmed(true);
+        conn.handshake_done = true;
+        conn.maybe_establish();
+        assert!(conn.established);
+        let early = drain_to(&mut conn, now);
+        assert!(early.iter().all(|(d, _, _)| *d != preferred), "moved before the spare connection IDs were issued: {early:?}");
+        assert_eq!(conn.poll_endpoint_events(), Some(EndpointEvent::NeedConnectionIds(3)));
+        let issued: Vec<(ConnectionId, [u8; 16])> = (1u8..=3).map(|i| (ConnectionId::from_slice(&[i; 8]), [i; 16])).collect();
+        conn.handle_event(now, ConnectionEvent::LocalConnectionIds(issued));
+        let out = drain_to(&mut conn, now);
+        let first_new_cid = out.iter().position(|(_, _, fr)| fr.iter().any(|f| matches!(f, Frame::NewConnectionId { .. }))).expect("no NEW_CONNECTION_ID sent");
+        let first_to_preferred = out.iter().position(|(d, _, _)| *d == preferred).expect("never moved to the preferred address");
+        assert!(first_new_cid < first_to_preferred, "NEW_CONNECTION_ID came after the first packet to the preferred address: {out:?}");
+        assert_ne!(out[first_new_cid].0, preferred, "the spare connection IDs were sent on the new path");
     }
 
     /// RFC 9000 section 8.2.4: an unanswered challenge is sent again after
